@@ -48,6 +48,12 @@ Families (all keep the meaning of the program):
           leave a reference at allocation time and no code
   reread  after `X = p->m;`, a later use of X (before the next call or write) is spelled `(p->m)` again; the
           meaning is kept only if nothing stores to that memory in between, so check the hits by eye
+  mix     one value that is tested and read again: each read is spelled as a local or as the member, in every mix (up
+          to 5 reads; one or all-but-one of each kind above). `int was = p->m;` is written before the first read, or
+          the local that is there is used; through `T* k = &a[i];` a read may also be spelled `a[i].m`. For
+          an original that tests a value again where the answer is known: cl drops the second test when both read one
+          local, and keeps it when one reads the local and one the member (docs/c2/loadcse.md 10). The meaning is kept only if nothing
+          writes the member between the reads; a variant whose reads have a call between them says so
   unalias  a reference or pointer alias of a member chain (`T& r = p->m;`, `T* q = &p->m;`, `T*& pf = flags;`)
           removed, its uses spelled as the chain: such an alias, used twice or more, is a variable c2 does not
           copy-propagate, so its reads never share a load with the chain's own reads (docs/c2/loadcse.md R2, R3)
@@ -268,6 +274,26 @@ def _lvalue_arg(B, i, j):
     return bool(ca) and ca[1] in ref_params(B.text, ca[0])
 
 
+def copy_loses(B, i, j):
+    """Would a by-value copy of the object at tokens [i, j) lose a write? `r.q.x *= k;` as `hs_id(r).q.x *= k;` writes
+    to a temporary and r keeps its value (Mount & Blade 0x471040); the same for a method, which may write its object
+    (`r.set()`), for `&r.q`, and for a member passed to a `T&` parameter. Past a `->`, and past the `[` of a pointer
+    or an array, the copy names the same memory."""
+    nxt = B.toks[j][0] if j < len(B.toks) else ""
+    if nxt == "[":
+        ty, decl = B.vars.get(B.toks[i][0], ("", -1))
+        if ty.rstrip().endswith("*") or (decl >= 0 and decl + 1 < len(B.toks) and B.toks[decl + 1][0] == "["):
+            return False
+    elif nxt != ".":
+        return False
+    z, d = B.chain_end(i), 0
+    for k in range(j, z):
+        d += (B.toks[k][0] == "[") - (B.toks[k][0] == "]")
+        if d == 0 and B.toks[k][0] == "->":
+            return False
+    return B.written(i, z) or _lvalue_arg(B, i, z) or (z < len(B.toks) and B.toks[z][0] == ".")
+
+
 def gen_wrap(B):
     seen = set()
     for v, uses in B.uses.items():
@@ -276,7 +302,7 @@ def gen_wrap(B):
                 if (i, j) in seen:
                     continue
                 seen.add((i, j))
-                expr, w = B.src(i, j), B.written(i, j) or _lvalue_arg(B, i, j)
+                expr, w = B.src(i, j), B.written(i, j) or _lvalue_arg(B, i, j) or copy_loses(B, i, j)
                 decl = j < len(B.toks) and B.toks[j][0] in ASSIGN and i in B.starts and v == "this"
                 for h in (("hs_bind",) if w else ("hs_id", "hs_cp", "hs_bind")):
                     if (h == "hs_bind" and expr == "this") or decl:
@@ -473,7 +499,7 @@ def gen_alias(B):
             inside = [i for i in B.uses[v] if st <= i < end]
             if not inside or B.toks[st][0] in ("case", "default"):
                 continue
-            wr = any(B.written(i, i + 1) for i in inside)
+            wr = any(B.written(i, i + 1) or _lvalue_arg(B, i, i + 1) or copy_loses(B, i, i + 1) for i in inside)
             pos = B.toks[st][1]
             ren = [(B.toks[i][1], B.toks[i][2], "rw_a") for i in inside]
             line = B.text.count("\n", B.b, pos)
@@ -588,6 +614,153 @@ def gen_reread(B):
             if t == x and q in B.uses[x]:
                 line = B.text.count("\n", B.b, B.toks[q][1])
                 yield ("reread", "%s -> (%s) at body line %d" % (x, expr, line), [(B.toks[q][1], B.toks[q][2], "(" + expr + ")")])
+
+
+def header_texts(snap, tu, text, cl):
+    """The unit's own headers as texts (--list has no snapshot: their paths are looked up)."""
+    import incsnap
+    files = list(snap.map.values()) if snap else \
+        [f for f in incsnap.closure(tu, text, [d for d in map(incsnap._idir, cl) if d]) if f != os.path.abspath(tu)]
+    return [open(f, encoding="latin-1").read() for f in files if os.path.exists(f)]
+
+
+HEADERS = []        # texts of the unit's headers (set by main): where gen_mix finds a member's type
+
+
+def _decl_type(B, name):
+    """The type a member or global `name` is declared with in the unit or its headers (the first found), or None."""
+    pat = re.compile(r"(?:^|[;{}:])\s*((?:(?:const|volatile|unsigned|signed|extern|static)\s+)*[A-Za-z_]\w*(?:\s+(?:int|char|short|long))?(?:\s*\*+\s*|\s+))"
+                     r"(?:\w+(?:\[\w*\])?\s*,\s*)*%s\s*((?:\[[^\]]*\]\s*)*)(?=[;,=])" % re.escape(name))
+    for text in [B.text] + HEADERS:
+        for m in pat.finditer(re.sub(r"//[^\n]*|/\*.*?\*/", " ", text, flags=re.S)):
+            ty = re.sub(r"\b(?:extern|static|volatile|const)\s+", "", m.group(1)).strip()
+            if ty and ty.split()[0] not in KEYWORDS - {"unsigned", "signed"}:
+                return ty
+    return None
+
+
+def gen_mix(B):
+    """One value read several times, at least once in a test: every mix of a local and the member (see the usage)."""
+    toks, n = B.toks, len(B.toks)
+    cond = [False] * n
+    for i in range(n - 1):
+        if toks[i][0] in ("if", "while", "switch") and toks[i + 1][0] == "(":
+            q, e = i + 2, _pclose(B, i + 1)
+            while q < e:                                          # (a call's arguments are passed, not tested)
+                if toks[q][0] == "(" and re.match(r"[A-Za-z_]", toks[q - 1][0]) and toks[q - 1][0] not in KEYWORDS:
+                    q = _pclose(B, q)
+                cond[q] = True
+                q += 1
+    norm = lambda i, j: tuple(t for t, _s, _e in toks[i:j] if t != "this")[1 if toks[i][0] == "this" and j - i > 2 else 0:]
+    # every chain that is read: {spelling without this->: [(i, j)]}, and where it is written
+    chains, writes, i = {}, {}, 1
+    while i < n - 1:
+        t = toks[i][0]
+        if not re.match(r"[A-Za-z_]", t) or t in KEYWORDS - {"this"} or toks[i - 1][0] in (".", "->", "::") or \
+                toks[i + 1][0] in ("(", "::", "<") or re.match(r"[A-Za-z_]", toks[i + 1][0]):
+            i += 1
+            continue
+        j = B.chain_end(i)
+        if t == "this" and j == i + 1 or j < n and toks[j][0] in ("(", "->", ".") or (j == i + 1 and t in B.vars):
+            i += 1
+            continue
+        if any(x[0] in ASSIGN or x[0] in ("++", "--", "(") for x in toks[i:j]):
+            i += 1
+            continue
+        (writes if B.written(i, j) else chains).setdefault(norm(i, j), []).append((i, j))
+        i += 1                                                    # (an index inside the chain is a read of its own)
+    # locals that hold one: {name: (first token after the statement, block end, chain)}
+    holds, direct = [], {}
+    for k in range(len(B.starts)):
+        s = _stmt(B, k)
+        if not s:
+            continue
+        a, b = s
+        eq = next((q for q in range(a, b) if toks[q][0] == "="), None)
+        if eq is None or eq == a or toks[eq - 1][0] not in B.vars or toks[eq - 1][0] == "this" or toks[eq - 2][0] in ("->", ".", "]"):
+            continue
+        x, r = toks[eq - 1][0], eq + 1
+        end = B.close.get(B.block[a], n - 1)
+        if toks[r][0] == "&" and B.chain_end(r + 1) == b - 1 and "*" in B.vars[x][0]:
+            direct[x] = (b, end, r + 1, b - 1)
+        elif B.chain_end(r) == b - 1 and b - 1 > r and toks[r][0] not in KEYWORDS - {"this"} and "&" not in B.vars[x][0]:
+            holds.append((x, b, end, norm(r, b - 1), (r, b - 1)))
+    done, found = 0, []
+    for key, reads in sorted(chains.items(), key=lambda kv: kv[1][0]):
+        ids = {t for t in key if t in B.vars}
+        stops = sorted([w[0] for w in writes.get(key, ())] +
+                       [q for v in ids for q in B.uses[v] if B.written(q, q + 1)])
+        mine = [h for h in holds if h[3] == key]
+        used = set()
+        for h in mine + [None]:
+            if h:
+                x, lo, hi, _k, src = h
+                stop = min([q for q in stops + [q for q in B.uses[x] if B.written(q, q + 1)] if lo <= q < hi] or [hi])
+                occ = [(q, q + 1, "local") for q in B.uses[x] if lo <= q < stop] + \
+                      [(i, j, "member") for i, j in reads if lo <= i < stop]
+                used |= {o[0] for o in occ} | {src[0]}
+                member, first = B.src(*src), None
+            else:
+                occ = [(i, j, "member") for i, j in reads if i not in used]
+                stop = min([q for q in stops if occ and q > occ[0][0]] or [n])      # (up to the first write behind a read)
+                occ = [o for o in occ if o[0] < stop]
+                if not occ:
+                    continue
+                member, x = B.src(occ[0][0], occ[0][1]), "mx_%d" % done
+                # the statement holding the first read, in the innermost block holding them all
+                blk = B.block[occ[0][0]]
+                while blk and B.close[blk] < occ[-1][0]:
+                    blk = B.block[blk]
+                first = max([q for q in B.starts if B.block[q] == blk and q <= occ[0][0]] or [0])
+                while first and toks[first][0] in ("case", "default"):
+                    first = next(q for q in range(first, n) if toks[q][0] == ":") + 1
+                if not first or first > occ[0][0]:
+                    continue
+            occ.sort()
+            p = direct.get(key[0]) if len(key) > 2 and key[1] == "->" else None
+            p = p if p and p[0] <= occ[0][0] < p[1] else None
+            if len(occ) < 2 and not (p and len(reads) > 1) or not any(cond[o[0]] for o in occ) and not p:
+                continue
+            if not h:
+                m = [t for t in key if re.match(r"[A-Za-z_]", t)]
+                last = key[-1] if key[-1] != "]" else key[len(key) - 1 - next(
+                    q for q in range(len(key)) if key[len(key) - 1 - q] == "[") - 1]
+                ty = _decl_type(B, last)
+                if not ty and (len(m) == 1 or len(key) == 1):     # a bare name nothing declares: a constant, a type
+                    continue
+                ty = ty or "int"
+            done += 1
+            call = any(re.match(r"[A-Za-z_]", toks[q][0]) and toks[q][0] not in KEYWORDS | NOCALL and toks[q + 1][0] == "("
+                       for q in range(occ[0][0], occ[-1][0]))
+            note = ", a call between the reads: check that it does not write it" if call else ""
+            line = lambda q: B.text.count("\n", B.b, toks[q][1])
+            old = "".join({"local": "L", "member": "m"}[o[2]] for o in occ)
+            k = len(occ)
+            if k == 1 or not any(cond[o[0]] for o in occ):
+                mixes = []
+            elif k <= 5:
+                mixes = ["".join(z) for z in itertools.product("mL", repeat=k)]
+            else:
+                mixes = [b * q + a * 1 + b * (k - q - 1) for a, b in ("mL", "Lm") for q in range(k)] + ["m" * k, "L" * k]
+            if p:                                                 # one read through the pointer's own path
+                now = old if "L" in old or h else "m" * k
+                mixes += [now[:q] + "d" + now[q + 1:] for q in range(k)]
+            for mix in dict.fromkeys(mixes):
+                if mix == old:
+                    continue
+                edits = []
+                for (i, j, _w), c, o in zip(occ, mix, old):
+                    if c == o:
+                        continue
+                    new = x if c == "L" else member if c == "m" else "%s.%s" % (B.src(p[2], p[3]), "".join(key[2:]))
+                    edits.append((toks[i][1], toks[j - 1][2], new))
+                if "L" in mix and not h:
+                    edits.append((toks[first][1], toks[first][1], "%s %s = %s; " % (ty, x, member)))
+                found.append((-sum(cond[o[0]] for o in occ), done, "mix", "%s %s: %s at body lines %s (L the local, m the member%s; was %s)%s" % (
+                    member, x, mix, ",".join(str(line(o[0])) for o in occ), ", d the pointer's own path" if "d" in mix else "",
+                    old, note), sorted(edits)))
+    for f in sorted(found, key=lambda f: f[:2]):                  # the value tested most often first
+        yield f[2:]
 
 
 def _pclose(B, i):
@@ -1213,7 +1386,7 @@ def gen_repair(B):
                [(B.toks[q][1], B.toks[q][2], CMP_EDGE[op])])
 
 
-FAMILIES = {"const": gen_const, "guard": gen_guard, "paren": gen_paren, "cflow": gen_cflow, "touch": gen_touch, "wrap": gen_wrap, "alias": gen_alias, "swap": gen_swap, "split": gen_split, "reread": gen_reread, "recompute": gen_recompute, "cmp": gen_cmp, "unalias": gen_unalias, "byval": gen_byval, "subst": gen_subst, "repair": gen_repair}
+FAMILIES = {"const": gen_const, "guard": gen_guard, "paren": gen_paren, "cflow": gen_cflow, "touch": gen_touch, "wrap": gen_wrap, "alias": gen_alias, "swap": gen_swap, "split": gen_split, "reread": gen_reread, "mix": gen_mix, "recompute": gen_recompute, "cmp": gen_cmp, "unalias": gen_unalias, "byval": gen_byval, "subst": gen_subst, "repair": gen_repair}
 
 
 def explicit_this(text, fn, cls):
@@ -1797,6 +1970,8 @@ def main():
         snap = incsnap.Snapshot(a.tu, cl, incsnap.new_dest("rwsweep_inc_"), text=text)
         atexit.register(shutil.rmtree, snap.dest, True)
         text, cl = snap.text(text), snap.cl
+    if "mix" in a.families.split(","):
+        HEADERS[:] = header_texts(snap, a.tu, text, cl)
     a.func = c2trace.func_decl(a.func)         # Class::method or method@Class -> ?method@Class@ (any namespace)
     # a full decorated `?method@Class@@..` given by hand: one @ fewer also selects a class inside a namespace
     tfunc = a.func[:-1] if re.fullmatch(r"\?\w+@\w+@@", a.func) else a.func

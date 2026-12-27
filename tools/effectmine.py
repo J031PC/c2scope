@@ -553,6 +553,8 @@ def gen_wrapx(c):
                 seen.add((i, j))
                 expr = B.src(i, j)
                 what = "this" if expr == "this" else ("chain" if j > i + 1 else "var")
+                if rwsweep.copy_loses(B, i, j):                  # a write to the copy: another program
+                    continue
                 for nm, fmt in (("em_cr", "em_cr(%s)"), ("em_mkv", "em_mkv(%s).get()"), ("em_idr", "em_idr(%s)"),
                                 ("hs_id2", "hs_id(hs_id(%s))")):
                     yield ("wrapx.%s.%s" % (what, nm), "%s at line +%d" % (fmt % expr[:30], c.lineoff(i)),

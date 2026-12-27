@@ -1710,6 +1710,7 @@ instructions (1 to 10 on the benchmark drafts). Code-neutral variants that help 
 | `guard` | `delete p; p = 0;` <-> `if (p) { delete p; p = 0; }` |
 | `swap` | two adjacent independent statements exchanged |
 | `split` | `T x = e;` as `T x; x = e;` |
+| `mix` | a value tested and read again: each read spelled as a local or as the member, every mix (for a second test the original keeps and ours drops; loadcse.md 10) |
 | `reread` | a use of X after `X = p->m;` spelled `(p->m)` again (check by eye: only safe if nothing stores there in between) |
 | `subst` | `T v = E;` (scalar or pointer T) read once afterwards in the same block, with no call, store, step or loop in between: the declaration removed and the read spelled `((T)(E))`. One variable and one front-end assignment fewer; c2's copy propagation usually removes such a local anyway, so an unchanged result shows the extra comes from E itself (effectmine.md §7) |
 | `repair` | (not in the default set) rewrites that CHANGE the meaning, for a draft whose statement differs from the original's (icount `structure`): a simple statement or an early `if (..) return;` removed, `L = C` as `L |= C` / `L &= C` and back, `<` <-> `<=` / `>` <-> `>=` in a condition, a local's signedness flipped, `X = --N` as `X = N - 1`, `X = N--` as `X = N`. A hit is a hypothesis about the original's source: check it against what the function must do |

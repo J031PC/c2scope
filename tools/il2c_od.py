@@ -1112,12 +1112,17 @@ def selfcheck(src, flags="/Od /Ob1 /MD /Gy /TP /EHsc", only=()):
                 os.environ.pop("L2C_REGCALLEE", None)
             else:
                 os.environ["L2C_REGCALLEE"] = rc
-        p = os.path.join(scratch, "gen_%s.cpp" % hashlib.md5(nm.encode()).hexdigest()[:8])
         # a lift that had a goto: its structured rewrites in order until one matches (lift2il.md "No goto")
         cands = [t_ for _n, t_ in getattr(_lf, "goto_variants", None) or getattr(_lf, "alt_variants", None) or []] or [text]
         for text in cands:
-            open(p, "w").write(text)
-            o2, log2 = w8_score.compile_one((p, flags, "odg_" + hashlib.md5(text.encode()).hexdigest()[:10]))
+            # a name of its own for each text, moved into place whole: two runs side by side shared one file, and a compile
+            # that read it half written put an object without the function into the compile cache
+            h = hashlib.md5(text.encode()).hexdigest()[:10]
+            p = os.path.join(scratch, "gen_%s_%s.cpp" % (hashlib.md5(nm.encode()).hexdigest()[:8], h))
+            with open(p + ".%d" % os.getpid(), "w") as f:
+                f.write(text)
+            os.replace(p + ".%d" % os.getpid(), p)
+            o2, log2 = w8_score.compile_one((p, flags, "odg_" + h))
             if not o2:
                 out[nm] = "CL-ERR " + (log2 or "")[-120:]
                 continue

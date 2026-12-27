@@ -3573,6 +3573,19 @@ def toolgap_tests():
     call = text.index("touch_ref(k, any)") - B.b
     check("rwsweep wrap: an argument to a `bool&` parameter only through hs_bind (C2664 otherwise)",
           sorted(v[1].split("(")[0] for v in rwsweep.gen_wrap(B) if "(any) @%d" % (call + 13) in v[1]), ["hs_bind"])
+    tw = ("struct Q { float x; void set(); }; struct R { Q q; Q* p; float v[4]; }; void h(float& f);\n"
+          "void f(R& r, float* a, float k) { r.q.x *= k; r.q.set(); h(r.q.x); r.p->x = k; r.v[1] = k; k += r.q.x; a[2] = k; }\n"
+          "void g(R r, float k) { r.q.x *= k; h(r.q.x); }\nvoid e(R r, float k) { k = r.q.x; h(k); }")
+    bw = rwsweep.Body(tw, rwsweep.body_of(tw, "f"), None)
+    out = [rwsweep.apply(tw, v[2]) for v in rwsweep.gen_wrap(bw)]
+    check("rwsweep wrap: no copy of an object that is then written (a member, a method, a `float&`, an array member); "
+          "a read, a write through its pointer and through a pointer variable stay",
+          [any(s in o for o in out) for s in ("hs_id(r).q.x *=", "hs_cp(r).q.x *=", "hs_id(r).q.set", "hs_id(r.q).set",
+                                              "h(hs_id(r).q.x)", "hs_id(r).v[1] =", "hs_bind(r).q.x *=", "+= hs_id(r).q.x",
+                                              "hs_id(r).p->x =", "hs_id(a)[2] =")], [False] * 6 + [True] * 4)
+    vals = [[v[1].split()[:2] for v in rwsweep.gen_alias(rwsweep.Body(tw, rwsweep.body_of(tw, f), None))] for f in "ge"]
+    check("rwsweep alias: no value copy of an object whose member is written after it",
+          [["val", "r"] in v for v in vals], [False, True])
     t2 = "struct S { int a; }; void f(const int c, S s) { int x = c; x++; (void)x; }"
     forms = {tuple(v[1].split()[:2]) for v in rwsweep.gen_touch(rwsweep.Body(t2, rwsweep.body_of(t2, "f"), None))}
     check("rwsweep touch: no `c = c` for a const c, no if/__assume on a struct",

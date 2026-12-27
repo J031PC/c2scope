@@ -47,7 +47,7 @@ import corpus as corpusmod
 
 OUT = os.path.join(ROOT, "work", "converge")
 # rewrite families by how readable the result is (a plain alias or reordering beats a helper template or __assume)
-READABLE = ["swap", "split", "cmp", "cflow", "subst", "unalias", "reread", "alias", "paren", "const", "guard", "byval",
+READABLE = ["swap", "split", "cmp", "cflow", "subst", "unalias", "reread", "mix", "alias", "paren", "const", "guard", "byval",
             "touch", "wrap"]
 
 
@@ -87,7 +87,7 @@ def family_of(rewrite_line):
 # the baseline's): when no single rewrite of a family helps, wider families rarely do. That stop is a heuristic, not a
 # proof (a later family can match where no earlier one helped): --all-stages runs every stage. A stage with no
 # variant at all is no evidence and never stops the row.
-STAGES = ["alias", "split,subst,swap,cmp,unalias,reread", "touch,wrap,paren,cflow,const,guard,byval"]
+STAGES = ["alias", "split,subst,swap,cmp,unalias,reread,mix", "touch,wrap,paren,cflow,const,guard,byval"]
 
 
 # rwsweep lines relayed to converge's own output while a row runs (the rest goes to <va>.log)

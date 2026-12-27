@@ -417,3 +417,36 @@ such accessors is **[I]**: only the code they give is known.
 call in between, in 1,398 of its functions and cold parts, trained or not. Only 160 of them are in the 4,669 functions the project has
 exact, forced or layout. The scan does not say why each is there, but in an open function a repeated load is worth
 an accessor with `__assume` before `volatile`, `_ReadWriteBarrier()` or `cse .. off`.
+
+## 10. A test of a value that is already known: one spelling folds, two do not (13.10, 14.00, 15.00)
+
+**Symptom.** The original loads a field once, keeps it in a register and tests it again where the answer is already known
+(`test eax, eax / jne L / .. / L: test eax, eax`). Ours drops the second test, or merges two arms.
+
+**Rule. [M: `tests/data/mixread.cpp`, same on 13.10.3052, 14.00.50727.762 and 15.00.30729.1]** For
+`if (V == 0 && a) .. else if (V == 0 && b) ..`:
+
+| the two reads of V | second test |
+|---|---|
+| both a local (`int k = p->kind;`) | dropped |
+| both `g.kind`, a global's member, with no call between | dropped |
+| both `g.kind`, a call between | kept, loaded again |
+| both `p->kind`, through a pointer | kept, one load |
+| one the local, one the member (either order) | kept; one load where no call lies between |
+
+**Why. [C trace, 14.00]** A jump whose target tests the same condition again is sent past that test before
+FgCoalesceLabels, at the start of the pipeline (`c2trace.py il SRC --func F --count cc=`: four branches, then three). At
+that point the local and the member are still two values. The CSE that makes them one load comes later (section 0, 1), and
+nothing looks at the jumps' conditions in that way again.
+
+**Tool.** `rwsweep.py SRC --func F --families mix --asm-vs orig.s` finds the values that are tested and read again and compiles
+every mix. It keeps the meaning only if nothing writes the member between the reads; it says where a call lies between.
+On three Mount & Blade functions solved by hand before (bdiff before and after):
+
+| function | variants | before | after |
+|---|---|---|---|
+| `GameApp::FrameMove` 0x50ec40 | 23 | 13 | 0 |
+| `Party::update_nav` 0x4b7460 | 24 | 74 | 25 |
+| `GameData::pick_random_item` 0x48ca30 | 23 | 36 | 14 |
+
+The idea and the three functions are from the Mount & Blade decompilation.

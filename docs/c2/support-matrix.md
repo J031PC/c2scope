@@ -143,3 +143,5 @@ has no table: every tool was written for it first.
   started from an order or priority that was not the traced one); tested on 12.00.8966, 13.00.9044 and 13.00.9466 too.
 - 2026-12-26: `ncolsteps` (17.00 x86 only): NColor step by step, who lost which register to whom, the flow graph; `c2force` on 17.00
   ends with a summary of the lines that did nothing.
+- 2026-12-27: `rwsweep --families mix` (13.10, 14.00, 15.00 checked): a value tested and read again, every mix of a local and the member (loadcse.md 10).
+  `wrap`, `alias` and effectmine's `wrapx` no longer copy an object whose member is then written.
