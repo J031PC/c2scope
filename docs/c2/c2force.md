@@ -4231,6 +4231,11 @@ step. Sources **[C]**: TLS f610 block records (0x34 bytes: +0x24 first tuple, +0
 `ncolsteps FUNC` (nothing is forced); on other builds it is `bad`. "Nobody held" in `--lost` counts the values of the log
 only: a register that a call destroys there is listed as well.
 
+A whole-program build (`/GL`, linked) is not compiled by the tool itself: add the line `ncolsteps FUNC` to the directives of
+your own forced link (`prove_layout.compile_ltcg(repo, path, lines, keep)` returns the log), save the log and read it with
+`--log`. On RdrFunction (9,827 bytes, 138 directive lines): 696 steps, 509 values, 660 blocks, 2,935 rows, none cut, and the
+traced link took seconds.
+
 **`spill VAR` can cost a neighbour its register** (reported from RdrFunction, 17.00 x86, not reproduced on our probes): the
 line clears the pick of a region, c2 goes on to NColTryToImproveAllocation / NColMakePhysregAvail for it, and these may
 take a register from an allocated value although others are free. A report with an applied `spill` line ends with a note
