@@ -5347,6 +5347,9 @@ def _unit1(img, va, size, mask=None, flags=None, partial=None, od=None):
         except Exception:
             if os.environ.get("GF2_DEBUG"):
                 raise
+    if os.environ.get("L2C_PUSHBACK", "1") == "1" and not _late(42):       # a vector's inlined push_back / empty (pushback.py)
+        import pushback
+        vs = vs + pushback.variants(vs, {t for _n, t in vs})
     _SOFAR[0] = (va, vs, getattr(lf, "goto_shapes", None))
     if os.environ.get("L2C_WIDE", "24") != "0" and size <= 4000 and not _late(10):
         vs = vs + _wider(bases, {t_ for _n, t_ in vs}, fold_, 3)

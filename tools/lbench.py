@@ -1067,7 +1067,7 @@ def emitter_state():
              "tools/objforms.py", "tools/exprform.py", "tools/stmtorder.py", "tools/keptfold.py",
              "tools/structfix.py", "tools/argref.py", "tools/second.py", "tools/regfix2.py", "tools/schedfix2.py",
              "tools/firstpick.py", "tools/structfix2.py", "tools/regcallee.py", "tools/nullout.py", "tools/c89.py",
-             "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/copyfix2.py",
+             "tools/grown.py", "tools/eh_scopes.py", "tools/flagfix.py", "tools/gotofix2.py", "tools/pushback.py", "tools/copyfix2.py",
              "tools/textmemo.py", "tools/textre.py", "tools/callregs.py", "tools/calleefacts.py", "tools/callees.py",
              "tools/crtfp.py", "tools/class_forms.py", "tools/xmmregs.py", "tools/x87flow.py", "tools/simd.py",
              "tools/sysins.py", "tools/flowform.py", "tools/iterform.py", "tools/lastform.py", "tools/stepbase.py", "tools/tailscope.py", "tools/valform.py", "tools/fpool.py", "tools/fltform.py", "tools/valplace.py", "tools/basearg.py", "tools/ilcopy.py", "tools/callfold.py", "tools/objvals.py", "tools/calleebody.py", "tools/stubregs.py", "tools/condtemp.py", "tools/insertform.py", "tools/libforms.py", "tools/vecinsert.py", "tools/vecone.py", "tools/vecrange.py", "tools/hashins.py", "tools/leafbody.py", "tools/regionjoin.py", "tools/vorder.py", "tools/vorder.json", "tools/clbatch.py"]
@@ -1081,7 +1081,7 @@ LIFTER_FILES = ["nearmiss.py", "rereads.py", "structret.py", "framesplit.py", "w
                 "degoto.py", "branchform.py", "srcflow.py", "rejoin.py", "loopform.py", "loopturn.py", "loopcall.py", "refptr.py", "vtstores.py", "iterparam.py", "grouped.py", "argobj.py", "objforms.py", "exprform.py",
                 "stmtorder.py", "keptfold.py", "structfix.py", "argref.py", "second.py", "regfix2.py", "nullout.py",
                 "schedfix2.py", "firstpick.py", "structfix2.py", "regcallee.py", "c89.py", "grown.py", "eh_scopes.py",
-                "flagfix.py", "gotofix2.py", "copyfix2.py", "textmemo.py", "textre.py", "callregs.py",
+                "flagfix.py", "gotofix2.py", "pushback.py", "copyfix2.py", "textmemo.py", "textre.py", "callregs.py",
                 "calleefacts.py", "callees.py", "crtfp.py", "class_forms.py", "xmmregs.py", "x87flow.py", "simd.py",
                 "sysins.py", "flowform.py", "iterform.py", "lastform.py", "stepbase.py", "tailscope.py", "valform.py", "fpool.py", "fltform.py", "valplace.py", "basearg.py", "ilcopy.py", "callfold.py", "objvals.py", "calleebody.py", "stubregs.py", "condtemp.py", "insertform.py", "libforms.py", "vecinsert.py", "vecone.py", "vecrange.py", "hashins.py", "leafbody.py", "regionjoin.py", "vorder.py", "vorder.json", "clbatch.py"]
 

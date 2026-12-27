@@ -16,7 +16,7 @@ def _on(x):
 def readings(text, va, only=None):
     """[(name, function)] of the readings that take a unit's text alone."""
     import il2c_lift as L, l2c_nest, foldtmp, callfold, sinkstep, inplace, memberptr, framecopy, nearmiss, class_forms, \
-        ilcopy, ilshape, condcall, reloads, structcopy, whileloop, joinret, retforms, layout, grown, reread, unfold, found
+        ilcopy, ilshape, condcall, reloads, structcopy, whileloop, joinret, retforms, layout, grown, reread, unfold, found, pushback
     vs = "%08x" % va
 
     def one(tag, fn):
@@ -44,7 +44,7 @@ def readings(text, va, only=None):
            ("join", joinret.join), ("nullarm", joinret.null_arm), ("tail", layout.common_tail),
            ("growth", grown.growth), ("plain", reread.plain), ("early", lambda t: retforms.ftou(t)),
            ("late", late), ("slotbyte", slot_bytes), ("minmax", minmax),
-           ("retsplit", retsplit), ("keptzero", kept_zero), ("dupcase", dupcases), ("bump", bump), ("index", index), ("armcall", arm_calls), ("byval", lambda t: L.by_value(t, va))]
+           ("retsplit", retsplit), ("keptzero", kept_zero), ("dupcase", dupcases), ("bump", bump), ("push", lambda t: (pushback.rewrite(t) or [None])[0]), ("index", index), ("armcall", arm_calls), ("byval", lambda t: L.by_value(t, va))]
     off = {x for x in SHAPES if not _on(x)}
     fs = [x for x in fs if x[0] not in off and (only is None or x[0] in only)]
     out, seen = [], {text.strip()}

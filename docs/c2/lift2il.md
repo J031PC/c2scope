@@ -813,6 +813,38 @@ To add an entry: `tools/inlinemine.py` counts, over a project's matched function
 call and what the lift has in their place; `tools/ruletry.py RUNDIR MODULE:rewrite --corpus C` scores a rewrite over a run
 (fires, gains, loses, closer, further) in seconds per thousand functions; `why(text)` says what an entry did not understand.
 
+## `push_back()` and `empty()` (`tools/pushback.py`, 2026-12-27)
+
+`list.push_back(v)` is inlined at every call, so a lift shows its inside:
+
+```cpp
+t1 = *(int*)(self + 324);                                   // the end
+if ((unsigned int)t1 < (unsigned int)*(int*)(self + 328)) { // room?
+    *(int*)(self + 324) = t1 + 4;
+    if (t1 != 0) { *(int*)t1 = v; }                         // placement new tests its address
+} else {
+    ((C_00630b30*)(self + 320))->FUN_00630b30(t1, &v);      // the slow half, never inlined
+}
+```
+
+This does the same as the source, but the end and the vector's address are now variables of the function. In the source
+they belong to the inlined member, and c2 numbers, propagates and colours them differently. `pushback.py` finds the shape
+on the statement tree and writes `((il2c_vec0*)(self + 320))->push_back(v);`, with a small struct `il2c_vec0` whose
+members hold the same statements. `begin == end` of the same vector becomes `empty()`.
+
+- **Compared as values, not text.** The end, the capacity, the grow call's arguments and the copied value must all
+  belong to one vector. A place that does not compare is left as it was.
+- **Elements:** any number of words, a `memcpy`, a called copy constructor, or a pointer with a virtual AddRef.
+- **Floats copied by `fld` / `fstp`** mean that the element has its own copy constructor: c2 copies a plain struct as
+  ints (Spore 007168c0). The struct is written with one.
+- **Both layouts of the slow half:** in an `else`, or behind a way with room that returns.
+
+It is an extra version, tried after the plain ones and again on the closest version. The plain one is often the right one:
+of 49 matched Spore functions with a push, 29 also match in this form. The other 20 mostly keep the pushed value in a
+variable as well as in memory. A body for the grow function in the unit does not change that, and `__declspec(noalias)`
+on it brought no match either (tried on 40 texts). Two lifts match only in this form: 00845260 and 00a34d70, which needs
+`empty()` too. `L2C_PUSHBACK=0` turns the first use off.
+
 ## Flags the code shows (`tools/flagfix.py`, 2026-12-09)
 
 The corpus gives an unmatched function its module's default flags, and the function's own code can contradict them:
