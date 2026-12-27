@@ -1620,3 +1620,21 @@ result had the original's bytes and the wrong meaning. lbench's scorer now also 
 whose bytes agree: names that end in an address, the data the object defines (float constants, strings, tables) and jump
 tables must agree with the original's. One that does not is a DIFF of class `address`, and the search goes on. Two
 operands of one commutative operation in the other order (`a * b`) are the same value and stay a match.
+
+## The kept load behind its first use (`inplace.keep_after`, 2026-12-27)
+
+An inlined `size()` reads the vector's two pointers itself; the loop behind it then keeps `begin` in a variable:
+
+    n = (v.end - v.begin) / 12;  b = v.begin;            // the original
+    e = v.end;  b = v.begin;  n = (e - b) / 12;          // the plain lift: the same instructions, the two loads swapped
+
+c2 makes one load of the two reads of `begin`, and the place of the assignment decides the order. `keep_after` lets the first
+use of a kept load read the memory and sets the variable behind it, right behind the use or behind the plain assignments that
+follow. It is a reading of the closest versions (second.py, name `keepafter`; `L2C_KEEPAFTER=0` turns it off), and it does not
+cross a store, a call or a write of the address.
+
+Measured on Spore (15.00), every place tried alone on the best text of 714 unsolved functions, together with the mixes of loadcse.md 10
+(a tested value read from the variable or from the memory): 2 match (00de9fc0 by this move, 007fd890 by a mix), 192 come closer. Repeating the best
+edit up to 8 times on those 192 gave no further match and a median of 3% fewer differing instructions: these edits finish
+a function that is nearly right, they do not rescue one that is far off. The mixes are therefore not a lifter reading.
+

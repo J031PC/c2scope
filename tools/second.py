@@ -62,7 +62,8 @@ def readings(text, va, only=None):
         return out
     for fn in (ilcopy.variants, L.o2_chains) + ((bump_each,) if "bump" not in off else ()) + \
             ((index_each,) if "index" not in off else ()) + \
-            ((arm_call_each,) if "armcall" not in off else ()):
+            ((arm_call_each,) if "armcall" not in off else ()) + \
+            ((inplace.keep_after,) if _on("keepafter") else ()):
         try:
             for n, x in fn(text):
                 add(n.lstrip("+"), x)

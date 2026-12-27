@@ -157,3 +157,48 @@ def _in_place1(text, nested=False):
             ls[u] = re.sub(r"\b%s\b" % t, lambda _m: "(" + e + ")", ls[u])
         return "\n".join(x for q, x in enumerate(ls) if q not in (k, decl[0]))
     return None
+
+
+_ASG = re.compile(r"^( +)(t\d+) = ([^;]*);$")
+_PLAIN = re.compile(r"\*\((?:int|unsigned char|short|unsigned short|char|float)\*\)")
+
+
+def keep_after(text, far=6, most=8):
+    """[(name, text)]: `b = p->begin; n = (e - b) / 12;` as `n = (e - p->begin) / 12; b = p->begin;`: the first use of a
+    kept load reads the memory itself, and the variable is set behind it: right behind the use, or behind the plain
+    assignments that follow it. An inlined size() followed by a loop over the same vector (Spore 00de9fc0). Only
+    assignments to temporaries, without a call, lie between, so nothing writes the memory. One edit per text."""
+    ls, out = text.split("\n"), []
+    for d, l in enumerate(ls):
+        m = _ASG.match(l)
+        if not m or not _PLAIN.search(m.group(3)) or re.search(r"FUN_|->|\?|\bvolatile\b", m.group(3)):
+            continue
+        ind, v, e = m.groups()
+        dep = set(re.findall(r"\bt\d+\b", e))
+        if v in dep:
+            continue
+        use = re.compile(r"\b%s\b" % v)
+
+        def plain(q):
+            x = _ASG.match(ls[q]) if q < len(ls) else None
+            return x if x and x.group(1) == ind and x.group(2) not in dep | {v} and \
+                not re.search(r"FUN_|->|\bvolatile\b", x.group(3)) else None
+        for u in range(d + 1, d + far):
+            x = plain(u)
+            if not x:
+                break
+            if not use.search(x.group(3)):
+                continue
+            w = u
+            while plain(w + 1) and not use.search(ls[w + 1]):
+                w += 1
+            for q in sorted({w, u}, reverse=True):
+                new = list(ls)
+                new[u] = use.sub(lambda _: "(" + e + ")", ls[u])
+                new.insert(q + 1, l)
+                del new[d]
+                out.append(("keepafter", "\n".join(new)))
+            break
+        if len(out) >= most:
+            break
+    return out[:most]
