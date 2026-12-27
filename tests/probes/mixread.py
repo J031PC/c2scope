@@ -32,3 +32,11 @@ check("rwsweep mix: no read behind a write of the member", _mix("p_mm", _w), [])
 _w = _t + "struct Q { int n; }; extern Q tab[]; void d1(int i) { Q* q = &tab[i]; if (q->n == 1) one(); if (q->n == 2) two(); }\n"
 _b = _rw.Body(_w, _rw.body_of(_w, "d1"), None)
 check("rwsweep mix: one read through the pointer's own path", any("if (q->n == 1) one(); if (tab[i].n == 2)" in _rw.apply(_w, v[2]) for v in _rw.gen_mix(_b)), True)
+# a local that holds a pointer's member and is not read before the member is written (crashed: Mount & Blade 0x4465e0)
+_w = _t + ("struct U { int n; }; extern U ut[]; void e1(int i) { U* q = &ut[i]; int k = q->n; q->n = 3; "
+           "if (k == 1) one(); if (q->n == 2) two(); }\n")
+try:
+    _r = [v[1].split(" at body")[0] for v in _rw.gen_mix(_rw.Body(_w, _rw.body_of(_w, "e1"), None)) if " k: " in v[1]]
+except IndexError as _e:
+    _r = repr(_e)
+check("rwsweep mix: a local with no read before the member is written: no variant of it", _r, [])

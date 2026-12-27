@@ -716,6 +716,8 @@ def gen_mix(B):
                     first = next(q for q in range(first, n) if toks[q][0] == ":") + 1
                 if not first or first > occ[0][0]:
                     continue
+            if not occ:                                           # (a local not read before the member is written)
+                continue
             occ.sort()
             p = direct.get(key[0]) if len(key) > 2 and key[1] == "->" else None
             p = p if p and p[0] <= occ[0][0] < p[1] else None
