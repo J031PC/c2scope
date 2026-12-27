@@ -4210,6 +4210,36 @@ and a refused `recalcload on` with its reason. Each changes the code and the pro
 | 0x10197990 FgTailMergeWithoutCheck (/O1) | `recalc k0 on`, `prio k1357 first`, `reg k1357 ebx`, `reg t esi`, `reg p edi`, `reg k1467 edx`: 0x54d in ebx for the whole function as in the original, `mov edx, 0x5bb` at the entry; 112 differing lines (163) | the original derives 0x5bb as `lea edx, [ebx+0x6e]` and ours as `lea ebx, [edx-0x6e]` the other way round: **[I]** LateGlobalOptimize's SSA peepholes (immcand.md 7.3; PpSsaAddImmed 50e3c020) write a constant defined after another as that one plus a delta, so the base is the constant whose `mov` comes first at the entry: the original's source defines 0x54d's first, ours 0x5bb's (an `order` line at the entry, or the comparison order of the first test, is the next thing to try). The block order (three cold opcode-range tails) is unchanged |
 | 0x1006d150 LgoEvaluateZero (/O2, docs/forced/1006d150.txt) | `recalcload` on the D = d*4 reloads: every one is refused `source _d$1 has no register at tuple 497` (d's lifetime be..fae is cut into partial covers 393..80e); with `prio d first` and `prio s1 first` added each keeps one register for the whole function and the D regions rebuild: `lea r,[r*4+k]` 59 -> 71 (original 66), `lea r,[r+k]` 149 -> 129 (135), 6542 bytes (6626 before, original 6774) | the 125 earlier lines were derived for the old allocation; derive again on top of the two prio lines. Which path makes the per-use `lea` **[C]**: probes on NColFoldAwayRegion's four call sites in that compile: all 57 folds come from step 6 (50e579d8), none from 50e57d68, NColFoldRecalcs (50f0e788) or NColSpillAllocatedReg; `recalcload ... off` on the D temps finds 6 rebuilt loads (t4640) and takes the lea count only 71 -> 70. So it is neither NColFoldRecalcs (its cost rule, uses against loads, refuses D's regions) nor reload recalculation. **[I]** The IL computes d*4+k at most uses itself (the `D` macro), and those are `lea` only while d has a register there |
 
+### NColor step by step: `ncolsteps` (x86, 2026-12-26)
+
+`ncollog` says what each region got; it does not say what a step did to the values allocated before it. A partial cover, a
+stolen window (NColTryToImproveAllocation) or a freed register (NColMakePhysregAvail) changes another value's regions, and
+that value's load then lands in another block. `tools/ncolsteps.py` logs those changes:
+
+```
+uv run tools/ncolsteps.py f.cpp --func f --directives F.c2force --keep K -- /O1     # every loss (the default view)
+uv run tools/ncolsteps.py --log K/forced/c2trace.log --func f --at 1a2-1b0 --before 'p$1@19c'   # who held what there
+uv run tools/ncolsteps.py --log K/forced/c2trace.log --func f --value 'p$1'          # one value's pieces and changes
+uv run tools/ncolsteps.py --log K/forced/c2trace.log --func f --blocks 40-60         # the flow graph of these lines
+```
+
+A step is one region at the register point (50e577bb). Before each step the DLL compares every lifetime it has seen with
+what it was at the step before (register, ranges, loads of each region) and prints the ones that changed, so a change
+belongs to the step printed before it; what the last step did is not logged. The flow graph comes once, before the first
+step. Sources **[C]**: TLS f610 block records (0x34 bytes: +0x24 first tuple, +0x30 hot trace), f614 BLOCKs by number
+(BLOCK +0x17c number, +0x190 count), f61c tuples, f630 the ranges of a partial cover. The directive line is
+`ncolsteps FUNC` (nothing is forced); on other builds it is `bad`. "Nobody held" in `--lost` counts the values of the log
+only: a register that a call destroys there is listed as well.
+
+**`spill VAR` can cost a neighbour its register** (reported from RdrFunction, 17.00 x86, not reproduced on our probes): the
+line clears the pick of a region, c2 goes on to NColTryToImproveAllocation / NColMakePhysregAvail for it, and these may
+take a register from an allocated value although others are free. A report with an applied `spill` line ends with a note
+that says so. A spilled value may also come back in pieces: in rl.c `spill _t$1` gives edx for one tuple and edi from the
+loop on.
+
+The report on cl 17.00 ends with a summary: how many lines applied, each one refused or not reached, and PROFILE DROPPED
+when the counts of a `counts` line do not fit the flow graph.
+
 ### Every kind on the two compilers
 
 "run" = in `tests/probes/c2force17.py`: the line applies, the code changes and the forced program prints what the

@@ -123,6 +123,7 @@ Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/su
 | `c2trace.py il` | IL dump at any pass | docs/c2/il*.md |
 | `c2trace.py regmap` | which register each variable should have, from the original's code (inverse constraints) | tracer.md |
 | `tools/c2rs` (`c2scope`) | the Rust engine: `c2scope rasim` (c2's priority formula and colouring order: `check`, `order`, `blocks`, `need`; also as `rasim`), and the fast paths of symkeys, slots, the schedulers, NColor and the trace reader | tools/c2rs/README.md |
+| `tools/ncolsteps.py` | cl 17.00 x86: NColor step by step: who holds which register at a tuple, who lost one to whom, the flow graph | docs/c2/c2force.md "NColor step by step" |
 | `tools/c2ncol.py` | the x64 allocator NColor traced: candidates, priority order, regions, registers (`--export` for the model) | docs/c2/ncolor.md |
 | `tools/ncolsim.py` | NColor's model, offline: `replay`/`sim`, `whatif` register edits (prio/bucket/app/split), IL-only inputs | docs/c2/ncolor.md |
 | `tools/ncolspill.py` | split/spill report of an export + frame load/store side-by-side for two listings | docs/c2/ncolor.md §13 |

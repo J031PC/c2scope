@@ -13,7 +13,7 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
           what a profile decides: layout:ORDER speed:on|off counts:'KEY=N ... [fill]' (x86: speed:on,ncolor=off,
           size or speed for the register allocator NColor alone, with or without the on|off); what the whole link decides (x86):
           frame:align=on|off|pad|pad+callee|pad-callee; where the prolog saves callee-saved registers (x86): shrinkwrap:off|on,
-          shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog: ncollog: (NColor's regions: name,
+          shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog: ncolsteps: (read by ncolsteps.py) ncollog: (NColor's regions: name,
           constant, register, benefit, cost)
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
 import argparse
@@ -34,7 +34,7 @@ import msvc  # noqa: E402
 ONE = ("csplit", "spill", "unspill", "swap")                              # KIND:ARG -> KIND FUNC ARG
 TWO = ("reg", "slot", "cwidth", "cjoin", "prio", "fpreg", "inline", "tailmerge", "codemotion", "blockmove", "headmerge",
        "ftail", "crossjump", "copyprop", "cse", "frame", "recalc", "recalcload")   # KIND:A=B -> KIND FUNC A B
-LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap", "ncollog")   # nothing forced
+LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap", "ncollog", "ncolsteps")   # nothing forced
 PROFILE = ("layout", "speed", "counts")
 KINDS = ONE + TWO + LISTS + PROFILE + ("scratch", "corder", "order", "hold", "conv", "sswap", "shrinkwrap")
 X64_DRIVER = {"reg", "slot", "corder", "cwidth", "inline", "inlinelog"}   # c2force.main64's own kinds
@@ -443,6 +443,23 @@ def events(log):
     return ev, rows
 
 
+def summary(rec, log):
+    """The closing lines of a report: how many directives did what, each one that did nothing, a dropped profile."""
+    n = collections.Counter(r["status"] for r in rec if r["status"] != "list")
+    out = ["# SUMMARY: " + ", ".join("%d %s" % (n[k], k) for k in ("applied", "same", "refused", "not reached", "BAD") if n[k])] \
+        if n else []
+    for r in rec:
+        if r["status"] in ("refused", "not reached", "BAD"):
+            why = next((e.partition(" ")[2] for e in r["events"] if e.split()[0] in ("refused", "bad", "unsupported")), "")
+            out.append("#   %s: %s%s" % (r["status"].upper(), r["line"][:200], "   (%s)" % why[-200:] if why else ""))
+    if "c2 dropped the profile" in log:
+        out.append("#   PROFILE DROPPED: the counts do not fit the function's flow graph, so c2 compiled it without them")
+    if any(r["line"].split()[0] == "spill" and r["status"] == "applied" for r in rec):
+        out.append("# NOTE: a value whose register `spill` took may take one from a neighbour instead (NColTryToImproveAllocation), "
+                   "even while others are free: `ncolsteps.py SRC --func F --directives FILE --lost` lists each loss (x86)")
+    return out
+
+
 def expand_sswaps(lines, src, cl, keep, fn, compile_fn=None):
     """`sswap FUNC A B` -> two slot lines: each variable at the other's offset in the frame the other lines give. The
     offsets are the DLL's own list, in its refusal of a slot line that names no element."""
@@ -695,6 +712,8 @@ def main(argv):
         if any(x.split()[0] in LISTS for x in lines):
             print("  " + r + flow_note(r))
     d = diff_rows(f0.get(fn, []), f1.get(fn, []))
+    for x in summary(rec, log):
+        print(x)
     print("# %s: %d rows changed by the directives; %d other function(s) changed" % (fn, len(d), sum(
         bool(diff_rows(f0[n], f1.get(n, []))) for n in f0 if n != fn)))
     orig = None

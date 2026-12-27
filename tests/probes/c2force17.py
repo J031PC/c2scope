@@ -304,6 +304,37 @@ def _batch_logs():
     return out
 
 
+_R12 = [("eax", "_n0$1.6"), ("ebp", "_d$1.11"), ("ebx", "_s$1.10"), ("ecx", "_d0$1.7")]
+
+
+def _steps():
+    """ncolsteps.py on rl.c's rl: [the blocks' lines, the steps and values, x's rows, the one loss, the registers at a
+    tuple before and after x's first step, a forced line's summary]."""
+    k = _tf.mkdtemp(prefix="c2f17_")
+    src, log = os.path.join(HERE, "tests", "data", "c2f17", "rl.c"), os.path.join(k, "forced", "c2trace.log")
+    env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
+
+    def run(*a):
+        r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "ncolsteps.py")] + list(a), capture_output=True,
+                    text=True, cwd=HERE, env=env)
+        return r.stdout + r.stderr
+    o = run(src, "--func", "rl", "--keep", k, "--blocks", "--", "/nologo", "/O1")
+    lines = [int(x) for x in _re.findall(r"^block .* line (\d+) ", o, _re.M)]
+    if not os.path.exists(log):
+        return o[-1500:]
+    view = lambda *a: run("--log", log, "--func", "rl", *a)   # noqa: E731
+    d = os.path.join(k, "d")
+    open(d, "w").write("spill _rl _t$1\nreg _rl nosuch esi\n")
+    f = run(src, "--func", "rl", "--directives", d, "--value", "_t$1", "--", "/nologo", "/O1")
+    return [lines, _re.search(r"# (\d+) steps, (\d+) values", o).groups(),
+            [x.split()[0] for x in view("--value", "_x$1").splitlines() if not x.startswith("#")],
+            _re.findall(r"^(\S+) +loses (\w+)", view("--lost"), _re.M),
+            [_re.findall(r"^(\w+) .*  (\S+)$", view("--at", "12", *b), _re.M) for b in (["--before", "_x$1@10"], [])],
+            "# SUMMARY: 1 applied, 1 not reached" in f and "NOT REACHED: reg _rl nosuch esi" in f and
+            "# NOTE: a value whose register `spill` took" in f and
+            len(_re.findall(r"^step ", f, _re.M)) == 2]
+
+
 def _many():
     """tests/data/c2f17/many.py on every x86 row: a batch against single compiles."""
     k = os.path.join(_tf.mkdtemp(prefix="c2f17_"), "rows.json")
@@ -338,6 +369,10 @@ def c2force17_tests():
     check("c2force17 17.00-x86 conv align: a call among another call's arguments gets `push ecx` / `pop ecx` around it, and "
           "no register more is saved", _nest(), [entry + ["call ?g"] + leave,
                                                  entry + ["push ecx", "call ?g", "pop ecx"] + leave])
+    check("c2force17 17.00-x86 ncolsteps: rl's flow graph, its steps, who holds and who loses a register; the summary names "
+          "a line that did nothing", _steps(),
+          [[2, 0, 4, 0, 10, 11], ("21", "15"), ["step", "pieces", "now", "step", "now"], [("_a$1.13", "eax")],
+           [_R12, _R12 + [("edx", "_x$1.12")]], True])
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _F17 if t[5] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):

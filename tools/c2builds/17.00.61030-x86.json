@@ -64,6 +64,11 @@
   "flim": "1",
   "fx86": "1",
   "fxtups": "f61c",
+  "fxgraph": "f610",
+  "fxblks": "f614",
+  "fxrngs": "f630",
+  "fxbbno": "17c",
+  "fxbbcnt": "190",
   "fxwebs": "f608",
   "ffncol": "1"
  },

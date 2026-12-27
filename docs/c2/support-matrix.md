@@ -141,3 +141,5 @@ has no table: every tool was written for it first.
   against 15.00's machine code (`tools/regsm/schedpick.py`).
 - 2026-12-25: `schedwant` replays with the state machine `c2sched --verify` checks (P6 builds; before, 105 of 4,952 regions
   started from an order or priority that was not the traced one); tested on 12.00.8966, 13.00.9044 and 13.00.9466 too.
+- 2026-12-26: `ncolsteps` (17.00 x86 only): NColor step by step, who lost which register to whom, the flow graph; `c2force` on 17.00
+  ends with a summary of the lines that did nothing.

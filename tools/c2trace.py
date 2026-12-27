@@ -1238,7 +1238,7 @@ static void fload(void) {
         if (!strcmp(kw, "dest")) { fdload(line, nfdir); nfdir++; continue; }  /* the two-address tie's source (T35 M3c) */
         if (!strcmp(kw, "fpreg")) { ffload(line, nfdir); nfdir++; continue; }  /* x87 stack / memory (T35 M3b) */
         if (!strcmp(kw, "spill") || !strcmp(kw, "unspill") || !strcmp(kw, "recalc") || !strcmp(kw, "recalcload") ||
-            !strcmp(kw, "ncollog")) { fbload(line, nfdir); nfdir++; continue; }  /* memory / register / rebuilt (NColor) */
+            !strcmp(kw, "ncollog") || !strcmp(kw, "ncolsteps")) { fbload(line, nfdir); nfdir++; continue; }  /* memory / register / rebuilt (NColor) */
         if (!strcmp(kw, "prio")) { prload(line, nfdir); nfdir++; continue; }  /* Color's pop order */
         if (!strcmp(kw, "riscify")) { rgload(line, nfdir); nfdir++; continue; }  /* 13.10 Riscify's GetReg */
         if (!strcmp(kw, "tailmerge") || !strcmp(kw, "codemotion") || !strcmp(kw, "blockmove") || !strcmp(kw, "headmerge")
@@ -1535,6 +1535,8 @@ static int fxmatch(const char *want, DWORD L, const char *var, const char *base)
     return want[0] == 'k' && fxkname(L, k, sizeof k) && fxkwant(want, k);
 }
 static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn);
+static int nstepon(const char *fn);
+static void nstepranges(DWORD tls, DWORD nr);
 static void force_norder(Regs *r, DWORD *stk);
 static void force_ncol(Regs *r, DWORD *stk) {
     char fn[FNMAX], var[VNMAX], base[VNMAX], av[300], had[16], want[16], why[240];
@@ -1625,6 +1627,10 @@ static void force_ncol(Regs *r, DWORD *stk) {
                                 out("# c2force %d applied %s %s web %lx gr %lx #%d %s -> %s avail %s tup %lx %lx: partial "
                                     "(%lu ranges; c2's pick was a partial cover too)\n", d->n, fn, var, web, L, d->seen,
                                     had, want, av, first, last, nr);
+                                if (nstepon(fn)) {
+                                    out("# ncolstep forced %s %.39s %s at %lx:", fn, var, want, first);
+                                    nstepranges(tls, nr);
+                                }
                                 continue;
                             }
                             _snprintf(why, sizeof why, "interferes (%s covers no part of the region %lx..%lx that "
@@ -2990,26 +2996,30 @@ static void force_fpreg(Regs *r, DWORD *stk) {
 #define FBKEEP 1
 typedef struct { int n; const char *func; char var[VNMAX]; int nth; int seen; int keep; DWORD at; } FBDir;   /* nth: VAR#k,
                                          * the k-th sighting; keep: FBK_* (the line's kind); at: recalcload's VAR@POS */
-enum { FBK_SPILL, FBK_UNSPILL, FBK_RCON, FBK_RCOFF, FBK_NCOLLOG, FBK_RLON, FBK_RLOFF };
-static const char *fbkw[] = { "spill", "unspill", "recalc", "recalc", "ncollog", "recalcload", "recalcload" };
+enum { FBK_SPILL, FBK_UNSPILL, FBK_RCON, FBK_RCOFF, FBK_NCOLLOG, FBK_NCOLSTEPS, FBK_RLON, FBK_RLOFF };
+static const char *fbkw[] = { "spill", "unspill", "recalc", "recalc", "ncollog", "ncolsteps", "recalcload", "recalcload" };
 static FBDir fbdir[MAXFB]; static int nfbdir;
 static int FBHOOKID = -1, FBHOOK = -1;
 static FLoc fbweb;
+static DWORD FXGRAPH, FXBLKS, FXRNGS; static int FXBBNO, FXBBCNT;   /* ncolsteps, below */
 static void fbload(char *line, int n) {           /* spill / unspill FUNC VAR, recalc / recalcload FUNC VAR on|off,
-                                                   * ncollog FUNC */
+                                                   * ncollog / ncolsteps FUNC */
     char kw[16], fn[FNMAX], var[VNMAX], oo[8] = "", *h; FBDir *d; int nw, two;
     for (h = strchr(line, '#'); h; h = strchr(h + 1, '#'))
         if (h > line && (h[-1] == ' ' || h[-1] == '\t')) { *h = 0; break; }
     nw = sscanf(line, "%15s %" FNS "s %255s %7s", kw, fn, var, oo);
-    if (nw == 2 && !strcmp(kw, "ncollog")) { strcpy(var, "*"); nw = 3; }
+    if (nw == 2 && (!strcmp(kw, "ncollog") || !strcmp(kw, "ncolsteps"))) { strcpy(var, "*"); nw = 3; }
     two = !strcmp(kw, "recalc") || !strcmp(kw, "recalcload");
     if (nfbdir >= MAXFB || nw < 3 || (two && (nw != 4 || (strcmp(oo, "on") && strcmp(oo, "off")))) || (!two && nw > 3)) {
         out("# c2force %d bad\n", n); return;
     }
+    if (!strcmp(kw, "ncolsteps") && !(FXGRAPH && FXBLKS && FXRNGS && FXBBNO && FXTUPS)) {
+        out("# c2force %d bad (ncolsteps is not ported to this build: 17.00 x86 only)\n", n); return;
+    }
     d = &fbdir[nfbdir++];
     memset(d, 0, sizeof *d);
     d->n = n; d->func = fnkeep(fn);
-    d->keep = !strcmp(kw, "unspill") ? FBK_UNSPILL : !strcmp(kw, "ncollog") ? FBK_NCOLLOG :
+    d->keep = !strcmp(kw, "ncolsteps") ? FBK_NCOLSTEPS : !strcmp(kw, "unspill") ? FBK_UNSPILL : !strcmp(kw, "ncollog") ? FBK_NCOLLOG :
               !strcmp(kw, "recalc") ? (!strcmp(oo, "on") ? FBK_RCON : FBK_RCOFF) :
               !strcmp(kw, "recalcload") ? (!strcmp(oo, "on") ? FBK_RLON : FBK_RLOFF) : FBK_SPILL;
     h = strchr(var, '@');                       /* recalcload VAR@POS: the load at tuple POS (hex) only */
@@ -3186,6 +3196,100 @@ static int nsguard(DWORD L, DWORD first, const char *fn) {   /* 1: this region w
     if (nnsgone < 4096) { nsgone[nnsgone] = L; nsfirst[nnsgone++] = first; }
     return 0;
 }
+/* ncolsteps FUNC (17.00 x86; tools/ncolsteps.py reads it): NColor step by step. A step is one region at NColor's register
+ * point (force_ncol's). Rows, all "# ncolstep <what> <func> ..":
+ *     block N at <first tuple> line L count C in P.. out S..     trace N: M..    once, before the first step
+ *     now NAME.I: [REG LO-HI.. loads POS/K[e|b]..]..   a lifetime seen before whose regions, registers, ranges or loads
+ *                                                      are not what they were at the last step: what that step did
+ *     step NAME.I at T                                 the region about to get its register (I: the lifetime's number here)
+ *     pieces NAME.I at T: LO-HI..                      c2's own partial cover for it (NColBestCoverage's ranges)
+ *     forced NAME REG at T: LO-HI..                    a reg line's partial cover instead
+ * What the last step did is not logged: no step follows it. `set fxgraph|fxblks|fxrngs` (TLS: the block records, the
+ * BLOCKs by number, the ranges), `fxbbno|fxbbcnt` (BLOCK: number, count); without them the line is bad. */
+#define MAXNS 3000
+static DWORD nsL[MAXNS], nsH[MAXNS]; static char nsN[MAXNS][40], nsF[FNMAX], nsGraph[FNMAX]; static int nns, nsFull;
+static int nstepon(const char *fn) {
+    int i;
+    for (i = 0; i < nfbdir; i++)
+        if (fbdir[i].keep == FBK_NCOLSTEPS && (!strcmp(fbdir[i].func, fn) || (fn[0] == '_' && !strcmp(fbdir[i].func, fn + 1)))) return 1;
+    return 0;
+}
+static DWORD nstepsum(DWORD L, char *o, int cap) {   /* a lifetime's regions as text (o may be 0); returns a sum of them */
+    DWORD R, q, h = 0, a, b; int n = 0, i, j, cut = 0; char nm[16];
+#define NSROOM (o && (n < cap - 80 || !(cut = 1)))
+    for (R = rd(L + 8), i = 0; R && i < 1000; R = rd(R), i++) {
+        DWORD P = rd(R + 0x1c), pa = 0, pb = 0; int first = 1;
+        h = h * 31 + P;
+        fxrn(P ? (int)rd(P + 0x20) : 0, nm, sizeof nm);
+        if (NSROOM) n += _snprintf(o + n, cap - n, " [%s", P ? nm : "-");
+        for (q = rd(R + 0x10), j = 0; q && j < 20000; q = rd(q), j++) {
+            a = rd(q + 8); b = rd(q + 12); h = (h * 31 + a) * 31 + b;
+            if (!first && a == pb + 1) { pb = b; continue; }
+            if (!first && NSROOM) n += _snprintf(o + n, cap - n, " %lx-%lx", pa, pb);
+            pa = a; pb = b; first = 0;
+        }
+        if (!first && NSROOM) n += _snprintf(o + n, cap - n, " %lx-%lx", pa, pb);
+        if (NSROOM) n += _snprintf(o + n, cap - n, " loads");
+        for (q = rd(R + 0x20), j = 0; q && j < 20000; q = rd(q), j++) {
+            a = rd(q + 0x14); b = rd(q + 0x1c); h = (h * 31 + a) * 31 + b;
+            if (NSROOM) n += _snprintf(o + n, cap - n, " %lx/%lu%s", a, rd(q + 0x10), b & 1 ? "e" : b & 8 ? "b" : "");
+        }
+        if (NSROOM) n += _snprintf(o + n, cap - n, "]");
+    }
+    if (cut) n += _snprintf(o + n, cap - n, " (cut)");
+#undef NSROOM
+    return h;
+}
+static void nstepgraph(const char *fn, DWORD tls) {   /* the flow graph, once per function */
+    DWORD d = rd(tls + FXGRAPH), b = rd(tls + FXBLKS), tups = rd(tls + FXTUPS), n, blk, q, a, st, nx, tp, nd; int k, j, ln;
+    for (n = 1; n < 20000; n++) {
+        if (!readd(b + 4 * n, &blk) || !blk || !readd(blk + FXBBNO, &q) || q != n) break;
+        st = rd(d + 0x34 * n + 0x24);
+        nx = readd(b + 4 * (n + 1), &a) && a ? rd(d + 0x34 * (n + 1) + 0x24) : st + 64;
+        for (ln = 0, a = st; !ln && a < nx; a++) {          /* the first tuple with a line (a label has none) */
+            tp = rd(tups + 4 * a);
+            ln = tp ? (int)(rd(tp + LLINE) & 0xffff) : 0;
+        }
+        out("# ncolstep block %s %lu at %lx line %d count %I64d in", fn, n, st, ln,
+            *(__int64 *)(blk + FXBBCNT));
+        for (a = rd(blk + 8), j = 0; a && j < 5000; a = rd(a + 4), j++) out(" %lu", rd(rd(a + 8) + FXBBNO));
+        out(" out");
+        for (a = rd(blk + 0xc), j = 0; a && j < 5000; a = rd(a), j++) out(" %lu", rd(rd(a + 0xc) + FXBBNO));
+        out("\n");
+        a = rd(d + 0x34 * n + 0x30);                        /* its hot trace: a sparse BV of block numbers */
+        if (!a) continue;
+        out("# ncolstep trace %s %lu:", fn, n);
+        for (nd = rd(rd(a)), j = 0; nd && j < 5000; nd = rd(nd + 12), j++)
+            for (k = 0; k < 64; k++) if (rd(nd + 4 + 4 * (k >> 5)) >> (k & 31) & 1) out(" %lu", rd(nd) + k);
+        out("\n");
+    }
+}
+static void nstepranges(DWORD tls, DWORD nr) {
+    DWORD p = rd(tls + FXRNGS), i;
+    for (i = 0; i < nr && i < 20000 && p; i++) out(" %lx-%lx", rd(p + 0x18 * i), rd(p + 0x18 * i + 4));
+    out("\n");
+}
+static void nstep(Regs *r, DWORD *stk, const char *fn, DWORD L, const char *var, DWORD first) {
+    static char o[6000]; int i; DWORD h, tls = tlsblock();
+    if (!tls) return;
+    if (strcmp(nsF, fn)) { nns = nsFull = 0; strcpy(nsF, fn); nstepgraph(fn, tls); }
+    for (i = 0; i < nns; i++) {
+        h = nstepsum(nsL[i], 0, 0);
+        if (h == nsH[i]) continue;
+        nsH[i] = h; o[0] = 0; nstepsum(nsL[i], o, sizeof o);
+        out("# ncolstep now %s %s.%d:%s\n", fn, nsN[i], i, o);
+    }
+    for (i = 0; i < nns && nsL[i] != L; i++) ;
+    if (i == MAXNS) {
+        if (!nsFull++) out("# ncolstep full %s: only the first %d lifetimes are followed\n", fn, MAXNS);
+    } else if (i == nns) {
+        nsL[i] = L; nsH[i] = nstepsum(L, 0, 0); strncpy(nsN[i], var, 39); nsN[i][39] = 0; nns++;
+    }
+    out("# ncolstep step %s %.39s.%d at %lx\n", fn, var, i, first);
+    if (!FXBEST || !*flocp(&fxl[0], r, stk) || *flocp(&fxl[1], r, stk)) return;
+    out("# ncolstep pieces %s %.39s.%d at %lx:", fn, var, i, first);
+    nstepranges(tls, *flocp(&fxnr, r, stk));
+}
 static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn) {   /* NColor's region point: spill / unspill /
                                                                             * recalc / ncollog */
     char var[VNMAX], base[VNMAX], had[16], kn[24], kshow[32]; int i, done = 0, pass, pick, isk; DWORD P, first, last;
@@ -3198,6 +3302,7 @@ static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn) {   /* NC
     first = *flocp(&fxl[5], r, stk); last = *flocp(&fxl[6], r, stk);
     be = FXBEN >= 0 ? (int)stk[FXBEN] : 0; rc = FXBEN >= 0 ? (int)stk[FXBEN + 4] : 0;
     fxrn(pick, had, sizeof had);
+    if (nstepon(fn)) nstep(r, stk, fn, L, var, first);
     for (i = 0; i < nfbdir; i++) {                      /* ncollog: every region, nothing forced */
         FBDir *d = &fbdir[i];
         if (d->keep != FBK_NCOLLOG || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
@@ -3210,7 +3315,7 @@ static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn) {   /* NC
     for (pass = 0; pass < 2 && !done; pass++)
     for (i = 0; i < nfbdir; i++) {
         FBDir *d = &fbdir[i];
-        if (d->keep == FBK_NCOLLOG || d->keep >= FBK_RLON) continue;
+        if (d->keep >= FBK_NCOLLOG) continue;
         if (!fxmatch(d->var, L, var, base) || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
         if (!pass) d->seen++;
         if (done || !FPICKS(d, pass)) continue;
@@ -7030,6 +7135,11 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "fqtls")) FQ_TLS = (int)v;       /* c2force schedule on 17.00 */
     else if (!strcmp(nm, "fx86")) FX86 = (int)v;
     else if (!strcmp(nm, "fxtups")) FXTUPS = v;             /* NColor: the tuples by number (TLS): constants' k<value> */          /* c2force on 17.00 x86: force_ncol's register families */
+    else if (!strcmp(nm, "fxgraph")) FXGRAPH = v;           /* c2force ncolsteps */
+    else if (!strcmp(nm, "fxblks")) FXBLKS = v;
+    else if (!strcmp(nm, "fxrngs")) FXRNGS = v;
+    else if (!strcmp(nm, "fxbbno")) FXBBNO = (int)v;
+    else if (!strcmp(nm, "fxbbcnt")) FXBBCNT = (int)v;
     else if (!strcmp(nm, "fxwebs")) FXWEBS = v;
     else if (!strcmp(nm, "fxwebsz")) FXWEBSZ = (int)v;
     else if (!strcmp(nm, "ebpok")) EBPOK = v;            /* c2force: ebp allocatable (12.00.8966) */
