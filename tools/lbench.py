@@ -799,12 +799,12 @@ def _second(r, img, fl, tried, vers, rest, phases):
 def _matrix(w, first, vs):
     """L2C_MATRIX=1: every variant of a row and the nested (l2c_nest) / folded (foldtmp) forms of its first ones
     compiled, none stopping at a match -> OUT/matrix/VA.json.gz [[name, status, bytes that differ, text], ..]: what each
-    form would score as the lift's own text, for choosing the default."""
+    form would score as the lift's own text, for choosing the default. L2C_MATRIX_N: how many of the first ones (8)."""
     import gzip, foldtmp, l2c_nest
     r, (p, fl, _tag), _gv, name = w
     img, va = _BUILD["img"], int(r["va"], 16)
     todo, extra = list(vs), []
-    for n_, t_ in vs[:8]:
+    for n_, t_ in vs[:int(os.environ.get("L2C_MATRIX_N", "8"))]:
         for how, fn in (("nest", l2c_nest.nest), ("nargs", lambda t: l2c_nest.nest(t, "args")),
                         ("fold", lambda t: foldtmp.fold(t, "all")), ("tests", lambda t: foldtmp.fold(t, "call")),
                         ("nf", lambda t: foldtmp.fold(l2c_nest.nest(t) or t, "all"))):
