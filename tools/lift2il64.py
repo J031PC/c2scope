@@ -62,6 +62,8 @@ for _a, _b in (("eax", "rax"), ("ecx", "rcx"), ("edx", "rdx"), ("ebx", "rbx"), (
 for _k in range(8, 16):
     for _s in ("d", "w", "b"):
         CANON["r%d%s" % (_k, _s)] = "r%d" % _k
+for _k in range(16):
+    CANON["ymm%d" % _k] = "xmm%d" % _k
 CCOF = {"je": "e", "jne": "ne", "jl": "l", "jle": "le", "jg": "g", "jge": "ge",
         "jb": "b", "jbe": "be", "ja": "a", "jae": "ae", "js": "l", "jns": "ge"}
 ARITH = {"add": "add", "sub": "sub", "and": "and", "or": "or", "xor": "xor", "shl": "shl", "sal": "shl",
@@ -81,10 +83,18 @@ DEFAULT_FLAGS = [["/O2", "/GS-"]]
 
 # packed SSE: mnemonic -> (intrinsic, form, kind read, kind written); kinds: f = __m128, i = __m128i.
 # forms: bin d = f(d, s); bini d = f(d, s, imm); un d = f(s); uni d = f(s, imm); shi d = f(d, imm)
-VT = {"f": "a016", "i": "b016", "d": "c016"}
+VT = {"f": "a016", "i": "b016", "d": "c016", "yf": "a032", "yi": "b032", "yd": "c032"}
 CASTN = {("i", "f"): "_mm_castsi128_ps", ("f", "i"): "_mm_castps_si128", ("f", "d"): "_mm_castps_pd",
-         ("d", "f"): "_mm_castpd_ps", ("i", "d"): "_mm_castsi128_pd", ("d", "i"): "_mm_castpd_si128"}  # (from, to)
-SETZERO = {"f": "_mm_setzero_ps", "i": "_mm_setzero_si128", "d": "_mm_setzero_pd"}
+         ("d", "f"): "_mm_castpd_ps", ("i", "d"): "_mm_castsi128_pd", ("d", "i"): "_mm_castpd_si128",
+         ("yi", "yf"): "_mm256_castsi256_ps", ("yf", "yi"): "_mm256_castps_si256",
+         ("yf", "yd"): "_mm256_castps_pd", ("yd", "yf"): "_mm256_castpd_ps",
+         ("yi", "yd"): "_mm256_castsi256_pd", ("yd", "yi"): "_mm256_castpd_si256",
+         ("f", "yf"): "_mm256_castps128_ps256", ("d", "yd"): "_mm256_castpd128_pd256",
+         ("i", "yi"): "_mm256_castsi128_si256",
+         ("yf", "f"): "_mm256_castps256_ps128", ("yd", "d"): "_mm256_castpd256_pd128",
+         ("yi", "i"): "_mm256_castsi256_si128"}  # (from, to)
+SETZERO = {"f": "_mm_setzero_ps", "i": "_mm_setzero_si128", "d": "_mm_setzero_pd",
+           "yf": "_mm256_setzero_ps", "yi": "_mm256_setzero_si256", "yd": "_mm256_setzero_pd"}
 PACKED = {}
 for _m, _f in (("mulps", "mul"), ("addps", "add"), ("subps", "sub"), ("divps", "div"), ("minps", "min"),
                ("maxps", "max"), ("andps", "and"), ("andnps", "andnot"), ("orps", "or"), ("xorps", "xor"),
@@ -148,12 +158,28 @@ VEX_SCALAR_MINMAX = {"vminss": ("_mm_min_ss", "f", "e004"), "vmaxss": ("_mm_max_
                      "vminsd": ("_mm_min_sd", "d", "e008"), "vmaxsd": ("_mm_max_sd", "d", "e008")}
 VEX_CMP = ("vcomiss", "vucomiss", "vcomisd", "vucomisd")
 VEX_PACKED = {"v" + _k: _v for _k, _v in PACKED.items()}
+_VEX_PACKED_256_SKIP = frozenset(
+    ("vmovhlps", "vmovlhps") +
+    tuple("vcmp%sp%s" % (c, s) for c in ("eq", "lt", "le", "neq", "nlt", "nle", "ord", "unord") for s in ("s", "d"))
+)
+VEX_PACKED_256 = {
+    _k: (_v[0].replace("_mm_", "_mm256_").replace("si128", "si256"), _v[1], "y" + _v[2], "y" + _v[3])
+    for _k, _v in VEX_PACKED.items()
+    if _k not in _VEX_PACKED_256_SKIP
+}
 VEX_NEUTRAL = tuple("v" + _m for _m in NEUTRAL)
 VEX_FMA = {}
+VEX_FMA_256 = {}
 for _op in ("fmadd", "fmsub", "fnmadd", "fnmsub"):
     for _ord, _perm in (("132", (0, 2, 1)), ("213", (0, 1, 2)), ("231", (1, 2, 0))):
         for _sfx, _kind, _sc in (("ss", "f", True), ("sd", "d", True), ("ps", "f", False), ("pd", "d", False)):
             VEX_FMA["v%s%s%s" % (_op, _ord, _sfx)] = ("_mm_%s_%s" % (_op, _sfx), _perm, _kind, _sc)
+            if not _sc:
+                VEX_FMA_256["v%s%s%s" % (_op, _ord, _sfx)] = ("_mm256_%s_%s" % (_op, _sfx), _perm, "y" + _kind)
+VEX_BCAST_256 = {
+    "vbroadcastss": ("_mm256_broadcast_ss", "_mm256_set1_ps", "yf", "e004", "f"),
+    "vbroadcastsd": ("_mm256_broadcast_sd", "_mm256_set1_pd", "yd", "e008", "d"),
+}
 
 
 
@@ -264,9 +290,8 @@ class Lifter:
 
     # ---- registers read / written
     def regs(self, i):
-        if i.mnemonic == "nop":
-            return set(), set()              # `nop dword ptr [rax + rax]` (padding) reads nothing: as a read of
-                                             # rax it joined every value rax held across loops into one web
+        if i.mnemonic in ("nop", "vzeroupper"):
+            return set(), set()              # `nop dword ptr [rax + rax]` (padding) / `vzeroupper` read nothing
         r, w = i.regs_access()
         rn = {canon(self.md.reg_name(x)) for x in r}
         wn = {canon(self.md.reg_name(x)) for x in w}
@@ -290,7 +315,7 @@ class Lifter:
         for op in i.operands:                # a partial write keeps the rest of the register
             if op.type == X.X86_OP_REG and op.access & capstone.CS_AC_WRITE:
                 n = self.md.reg_name(op.reg)
-                if (op.size < 4 and not n.startswith("xmm")) or (n.startswith("xmm") and m in ("movss", "movsd")
+                if (op.size < 4 and not n.startswith(("xmm", "ymm"))) or (n.startswith("xmm") and m in ("movss", "movsd")
                                                                   and i.operands[1].type == X.X86_OP_REG):
                     rn.add(canon(n))
         keep = (set(GPR) - {"rsp", "rip"}) | set(XMM)
@@ -587,18 +612,19 @@ class Lifter:
 
     # ---- the frame
     def is_eh(self):
-        """The executable's unwind data gives this function a C++ exception frame (a __CxxFrameHandler3 FuncInfo:
-        ehinfo64.funcinfo_of)."""
+        """The executable's unwind data gives this function a C++ exception frame (FH3 __CxxFrameHandler3 or
+        VS2019+ FH4 __CxxFrameHandler4 FuncInfo via ehinfo64.funcinfo_of)."""
         global _EH
         if _EH is None:
             _EH = {}
-        if self.va not in _EH:
+        key = (id(self.img), self.va)
+        if key not in _EH:
             try:
                 import ehinfo64
-                _EH[self.va] = ehinfo64.funcinfo_of(self.img, self.va) is not None
+                _EH[key] = ehinfo64.funcinfo_of(self.img, self.va) is not None
             except Exception:
-                _EH[self.va] = False
-        return _EH[self.va]
+                _EH[key] = False
+        return _EH[key]
 
     def prologue(self):
         """Indices that leave no tuples: callee-saved pushes / pops, rsp adjustment, saves of callee-saved
@@ -1536,21 +1562,28 @@ class Lifter:
 
     def xmm_ops(self, i):
         return [n for n, op in enumerate(i.operands) if op.type == X.X86_OP_REG and
-                self.md.reg_name(op.reg).startswith("xmm")]
+                self.md.reg_name(op.reg).startswith(("xmm", "ymm"))]
+
+    def _is_ymm_insn(self, i):
+        return any((op.type == X.X86_OP_REG and self.md.reg_name(op.reg).startswith("ymm")) or
+                   (op.type == X.X86_OP_MEM and op.size == 32) for op in i.operands)
 
     def mark_vectors(self):
-        """vk: web root -> "f" / "i" for xmm webs a packed instruction reads or writes (a web holding the
-        caller's argument or a call's result stays scalar: it converts where a packed instruction reads it)."""
+        """vk: web root -> "f" / "i" / "d" (128-bit) or "yf" / "yi" / "yd" (256-bit) for vector webs."""
         self.vk = {}
         self.vtemps = 0
         copy16 = lambda k, i: i.mnemonic in ("movdqa", "movdqu", "movaps", "movups", "movapd", "movupd") + VEX_VEC_MOVES and \
             k not in self.pro and len(i.operands) == 2 and \
             any(op.type == X.X86_OP_MEM and op.size == 16 for op in i.operands)
+        copy32 = lambda k, i: i.mnemonic in VEX_VEC_MOVES and k not in self.pro and len(i.operands) == 2 and \
+            self._is_ymm_insn(i)
         is_vex_packed = lambda i: (i.mnemonic in VEX_PACKED and not (
             i.mnemonic in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and
             i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and
-            i.operands[1].reg == i.operands[2].reg)) or (i.mnemonic in VEX_FMA and not VEX_FMA[i.mnemonic][3])
-        self.vec_used = any(i.mnemonic in PACKED or copy16(k, i) or is_vex_packed(i) for k, i in enumerate(self.ins))
+            i.operands[1].reg == i.operands[2].reg)) or (i.mnemonic in VEX_FMA and not VEX_FMA[i.mnemonic][3]) or \
+            (i.mnemonic in VEX_BCAST_256 and self._is_ymm_insn(i))
+        self.vec_used = any(i.mnemonic in PACKED or copy16(k, i) or copy32(k, i) or is_vex_packed(i)
+                            for k, i in enumerate(self.ins))
         if not self.vec_used:
             return
         origin = set()
@@ -1582,14 +1615,28 @@ class Lifter:
             m = i.mnemonic
             if k in self.pro:
                 continue
+            is256 = self._is_ymm_insn(i)
+            if is256 and m in VEX_BCAST_256:
+                _bm, _sm, kout, _ty, _pc = VEX_BCAST_256[m]
+                if i.operands and i.operands[0].type == X.X86_OP_REG:
+                    r = canon(self.md.reg_name(i.operands[0].reg))
+                    if self.find((k, r)) in origin:
+                        raise Unsupported("a vector written into a scalar argument's web")
+                    mark(self.find((k, r)), kout)
+                continue
             if m in VEX_PACKED:
                 if m in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and \
                         i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and \
                         i.operands[1].reg == i.operands[2].reg:
                     continue
-                _f, form, kin, kout = VEX_PACKED[m]
+                if is256:
+                    if m not in VEX_PACKED_256:
+                        raise Unsupported("256-bit VEX %s" % m)
+                    _f, form, kin, kout = VEX_PACKED_256[m]
+                else:
+                    _f, form, kin, kout = VEX_PACKED[m]
                 for n in self.xmm_ops(i):
-                    r = self.md.reg_name(i.operands[n].reg)
+                    r = canon(self.md.reg_name(i.operands[n].reg))
                     if n == 0:
                         if self.find((k, r)) in origin:
                             raise Unsupported("a vector written into a scalar argument's web")
@@ -1598,9 +1645,12 @@ class Lifter:
                         mark(self.root_r(k, r), kin)
                 continue
             if m in VEX_FMA and not VEX_FMA[m][3]:
-                _f, _perm, kind, _sc = VEX_FMA[m]
+                if is256:
+                    _f, _perm, kind = VEX_FMA_256[m]
+                else:
+                    _f, _perm, kind, _sc = VEX_FMA[m]
                 for n in self.xmm_ops(i):
-                    r = self.md.reg_name(i.operands[n].reg)
+                    r = canon(self.md.reg_name(i.operands[n].reg))
                     if n == 0:
                         if (k, r) in self.reach_defs:
                             mark(self.root_r(k, r), kind)
@@ -1638,14 +1688,17 @@ class Lifter:
                     mark(self.find((k, r)), kout)
                 else:
                     mark(self.root_r(k, r), kin)
-        for k, i in enumerate(self.ins):               # a 16-byte load / store: a vector (a struct copy)
-            if copy16(k, i):
+        for k, i in enumerate(self.ins):               # a 16-byte or 32-byte load / store: a vector
+            if copy16(k, i) or copy32(k, i):
                 bm = i.mnemonic[1:] if i.mnemonic.startswith("v") else i.mnemonic
                 kind = "i" if bm.startswith("movdq") else "d" if bm.endswith("pd") else "f"
-                r = self.md.reg_name(i.operands[0].reg if i.operands[0].type == X.X86_OP_REG else i.operands[1].reg)
+                if copy32(k, i):
+                    kind = "y" + kind
                 if i.operands[0].type == X.X86_OP_REG:
+                    r = canon(self.md.reg_name(i.operands[0].reg))
                     mark(self.find((k, r)), kind)
-                else:
+                if i.operands[1].type == X.X86_OP_REG:
+                    r = canon(self.md.reg_name(i.operands[1].reg))
                     mark(self.root_r(k, r), kind)
         changed = True
         while changed:                                # copies and register-only logic ops carry the kind
@@ -1656,8 +1709,8 @@ class Lifter:
                 if k in self.pro or len(xs) != 2 or not (m in ("movaps", "movups", "movdqa", "movdqu", "movss", "movapd", "movupd") + VEX_VEC_MOVES or
                                                          m in NEUTRAL):
                     continue
-                rd = self.md.reg_name(i.operands[0].reg)
-                rs = self.md.reg_name(i.operands[1].reg)
+                rd = canon(self.md.reg_name(i.operands[0].reg))
+                rs = canon(self.md.reg_name(i.operands[1].reg))
                 a, b = self.find((k, rd)), self.root_r(k, rs)
                 kind = self.vk.get(a) or self.vk.get(b)
                 if kind:
@@ -1713,41 +1766,66 @@ class Lifter:
         self.intrin_used = True
 
     def vkind_r(self, k, r):
-        return self.vk.get(self.root_r(k, r))
+        return self.vk.get(self.root_r(k, canon(r)))
 
     def vkind_w(self, k, r):
-        return self.vk.get(self.find((k, r)))
+        return self.vk.get(self.find((k, canon(r))))
 
     def vread(self, k, op, kind, bcast=False):
-        """A vector operand of kind f / i."""
+        """A vector operand of kind f / i / d (128-bit) or yf / yi / yd (256-bit)."""
         if op.type == X.X86_OP_MEM:
+            if kind.startswith("y"):
+                # AVX2 256-bit VEX memory operands are unaligned; load via _mm256_loadu_* so cl folds them safely.
+                mt = self.opnd(k, op, {"yf": "e004", "yd": "e008", "yi": VT["yi"]}[kind])
+                t = self.vtemp(VT[kind])
+                ld = {"yf": "_mm256_loadu_ps", "yd": "_mm256_loadu_pd", "yi": "_mm256_loadu_si256"}[kind]
+                pc = {"yf": "f", "yd": "d", "yi": "Y"}[kind]
+                self.intrin(k, ld, t, [(mt, pc)])
+                return t
             return self.opnd(k, op, VT[kind])
         if op.type == X.X86_OP_IMM:
             return "%d:1004" % op.imm
-        r = self.md.reg_name(op.reg)
+        r = canon(self.md.reg_name(op.reg))
         have = self.vkind_r(k, r)
-        if have is None and kind == "d":              # a scalar double
+        if have is None and kind in ("d", "yd"):       # a scalar double
             f = "%s:e008" % self.var_read(k, r)
-            t = self.vtemp(VT["d"])
-            self.intrin(k, "_mm_set1_pd" if bcast else "_mm_set_sd", t, [(f, "")])
-            have, tok = "d", t
+            t = self.vtemp(VT[kind])
+            if kind == "yd":
+                self.intrin(k, "_mm256_set1_pd", t, [(f, "")])
+            else:
+                self.intrin(k, "_mm_set1_pd" if bcast else "_mm_set_sd", t, [(f, "")])
+            have, tok = kind, t
         elif have is None:                            # a scalar float (an argument, a call's result)
             f = "%s:e004" % self.var_read(k, r)
-            t = self.vtemp(VT["f"])
-            self.intrin(k, "_mm_set1_ps" if bcast else "_mm_set_ss", t, [(f, "")])
-            have, tok = "f", t
+            if kind.startswith("y"):
+                t = self.vtemp(VT["yf"])
+                self.intrin(k, "_mm256_set1_ps", t, [(f, "")])
+                have, tok = "yf", t
+            else:
+                t = self.vtemp(VT["f"])
+                self.intrin(k, "_mm_set1_ps" if bcast else "_mm_set_ss", t, [(f, "")])
+                have, tok = "f", t
         else:
             tok = "%s:%s" % (self.var_read(k, r), VT[have])
         if have != kind:
-            t = self.vtemp(VT[kind])
-            self.intrin(k, CASTN[(have, kind)], t, [(tok, "")])
-            tok = t
+            if (have, kind) in CASTN:
+                t = self.vtemp(VT[kind])
+                self.intrin(k, CASTN[(have, kind)], t, [(tok, "")])
+                tok = t
+            else:
+                # Two-step width + element-type cast (e.g. yi -> i -> f)
+                mid = have[1:] if have.startswith("y") else ("y" + have)
+                t1 = self.vtemp(VT[mid])
+                self.intrin(k, CASTN[(have, mid)], t1, [(tok, "")])
+                t2 = self.vtemp(VT[kind])
+                self.intrin(k, CASTN[(mid, kind)], t2, [(t1, "")])
+                tok = t2
         return tok
 
     def vwrite(self, k, op, kind, emit_value):
         """Write a vector of kind into register op: emit_value(dst token) emits it; a web of the other kind gets
         a cast."""
-        r = self.md.reg_name(op.reg)
+        r = canon(self.md.reg_name(op.reg))
         have = self.vkind_w(k, r)
         if have is None and kind in ("f", "d"):       # only the low lane is read later: a scalar
             t = self.vtemp(VT[kind])
@@ -1764,7 +1842,14 @@ class Lifter:
             return
         t = self.vtemp(VT[kind])
         emit_value(t)
-        self.intrin(k, CASTN[(kind, have)], d, [(t, "")])
+        if (kind, have) in CASTN:
+            self.intrin(k, CASTN[(kind, have)], d, [(t, "")])
+        else:
+            # Two-step width + element-type cast (e.g. yf -> f -> i)
+            mid = kind[1:] if kind.startswith("y") else ("y" + kind)
+            t1 = self.vtemp(VT[mid])
+            self.intrin(k, CASTN[(kind, mid)], t1, [(t, "")])
+            self.intrin(k, CASTN[(mid, have)], d, [(t1, "")])
 
     def xread(self, k, r, ty):
         """xmm register r read as a scalar of type ty: a vector web gives its low lane."""
@@ -1978,23 +2063,29 @@ class Lifter:
         raise Unsupported("%s on a vector" % m)
 
     def vex_insn(self, k, i):
-        """Lift 128-bit and scalar AVX/AVX2/FMA3 VEX instructions (v* mnemonics only).
-        Tightly scoped so non-AVX SSE/x64 paths are untouched."""
+        """Lift scalar, 128-bit, and 256-bit AVX/AVX2/FMA3 VEX instructions (v* mnemonics only).
+        Tightly scoped so non-AVX SSE/x64 paths are untouched; 512-bit zmm remains fail-closed."""
         m, ops = i.mnemonic, i.operands
         if not m.startswith("v"):
             return False
+        if m == "vzeroupper":
+            return True
         for op in ops:
-            if op.type == X.X86_OP_REG and self.md.reg_name(op.reg).startswith(("ymm", "zmm")):
-                raise Unsupported("256/512-bit VEX %s" % m)
+            if op.type == X.X86_OP_REG and self.md.reg_name(op.reg).startswith("zmm"):
+                raise Unsupported("512-bit VEX %s" % m)
+        is256 = self._is_ymm_insn(i)
+        if is256:
+            return self._vex256_insn(k, i)
         xs = self.xmm_ops(i)
         touch = bool(self.vk) and any((n == 0 and self.vkind_w(k, self.md.reg_name(ops[n].reg))) or
-                                      (n > 0 and (k, self.md.reg_name(ops[n].reg)) in self.reach_defs and
+                                      (n > 0 and (k, canon(self.md.reg_name(ops[n].reg))) in self.reach_defs and
                                        self.vkind_r(k, self.md.reg_name(ops[n].reg))) for n in xs)
-        # 1. Zero idioms: vxorps/vxorpd/vpxor d, s, s
+        # 1. Zero idioms: vxorps/vxorpd/vpxor d, s, s (also covers `vxorps xmmN, xmmN, xmmN` zeroing ymmN)
         if m in ("vxorps", "vxorpd", "vpxor") and len(ops) == 3 and \
                 ops[1].type == X.X86_OP_REG and ops[2].type == X.X86_OP_REG and ops[1].reg == ops[2].reg:
-            if self.vk and self.vkind_w(k, self.md.reg_name(ops[0].reg)):
-                kout = "i" if m == "vpxor" else "d" if m == "vxorpd" else "f"
+            wk = self.vkind_w(k, self.md.reg_name(ops[0].reg)) if self.vk else None
+            if wk:
+                kout = ("y" if wk.startswith("y") else "") + ("i" if m == "vpxor" else "d" if m == "vxorpd" else "f")
                 self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, SETZERO[kout], d, []))
             else:
                 ty = "e008" if m in ("vxorpd", "vpxor") else "e004"
@@ -2135,6 +2226,81 @@ class Lifter:
             return True
         raise Unsupported("vex %s" % m)
 
+    def _vex256_insn(self, k, i):
+        """Lift 256-bit ymm AVX/AVX2/FMA3 VEX instructions to `_mm256_*` intrinsics."""
+        m, ops = i.mnemonic, i.operands
+        # 1. 256-bit zero idioms: vxorps/vxorpd/vpxor ymm, ymm, ymm
+        if m in ("vxorps", "vxorpd", "vpxor") and len(ops) == 3 and \
+                ops[1].type == X.X86_OP_REG and ops[2].type == X.X86_OP_REG and ops[1].reg == ops[2].reg:
+            kout = "yi" if m == "vpxor" else "yd" if m == "vxorpd" else "yf"
+            self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, SETZERO[kout], d, []))
+            return True
+        # 2. Broadcast: vbroadcastss/vbroadcastsd ymm, mem/xmm
+        if m in VEX_BCAST_256 and len(ops) == 2 and ops[0].type == X.X86_OP_REG:
+            bmem, bset, kout, ty, pc = VEX_BCAST_256[m]
+            if ops[1].type == X.X86_OP_MEM:
+                mt = self.opnd(k, ops[1], ty)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, bmem, d, [(mt, pc)]))
+            else:
+                sv = self.xread(k, canon(self.md.reg_name(ops[1].reg)), ty)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, bset, d, [(sv, "")]))
+            return True
+        # 3. 256-bit FMA3: v{fmadd,fmsub,fnmadd,fnmsub}{132,213,231}{ps,pd}
+        if m in VEX_FMA_256 and len(ops) == 3:
+            name, perm, kind = VEX_FMA_256[m]
+            args = [self.vread(k, ops[p], kind) for p in perm]
+            self.vwrite(k, ops[0], kind, lambda d: self.intrin(k, name, d, [(a, "") for a in args]))
+            return True
+        # 4. 256-bit packed arithmetic / logic / shifts / shuffles
+        if m in VEX_PACKED_256:
+            name, form, kin, kout = VEX_PACKED_256[m]
+            if form == "bin" and len(ops) == 3:
+                a, b = self.vread(k, ops[1], kin), self.vread(k, ops[2], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), (b, "")]))
+                return True
+            if form == "bini" and len(ops) == 4:
+                a, b = self.vread(k, ops[1], kin), self.vread(k, ops[2], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), (b, ""), ("%d:1004" % ops[3].imm, "")]))
+                return True
+            if form == "un" and len(ops) == 2:
+                a = self.vread(k, ops[1], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, "")]))
+                return True
+            if form == "uni" and len(ops) == 3:
+                a = self.vread(k, ops[1], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), ("%d:1004" % ops[2].imm, "")]))
+                return True
+            if form == "shi" and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
+                a = self.vread(k, ops[1], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), ("%d:1004" % ops[2].imm, "")]))
+                return True
+        # 5. 256-bit moves: vmovups/vmovaps/vmovupd/vmovapd/vmovdqu/vmovdqa
+        if m in VEX_VEC_MOVES and len(ops) == 2:
+            bm = m[1:]
+            kind = "yi" if bm.startswith("movdq") else "yd" if bm.endswith("pd") else "yf"
+            una = bm in ("movups", "movdqu", "movupd")
+            if ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG:
+                have = self.vkind_w(k, self.md.reg_name(ops[0].reg)) or kind
+                a = self.vread(k, ops[1], have)
+                self.vwrite(k, ops[0], have, lambda d: self.emit(k, "OPASSIGN", [d], [a]))
+            elif ops[0].type == X.X86_OP_REG:
+                mty = {"yf": "e004", "yd": "e008", "yi": "1001"}[kind] if una else VT[kind]
+                mt = self.opnd(k, ops[1], mty)
+                pc = {"yf": "f", "yd": "d", "yi": "Y"}[kind]
+                ld = ({"yf": "_mm256_loadu_ps", "yd": "_mm256_loadu_pd", "yi": "_mm256_loadu_si256"} if una else
+                      {"yf": "_mm256_load_ps", "yd": "_mm256_load_pd", "yi": "_mm256_load_si256"})[kind]
+                self.vwrite(k, ops[0], kind, lambda d: self.intrin(k, ld, d, [(mt, pc)]))
+            else:
+                v = self.vread(k, ops[1], kind)
+                mty = {"yf": "e004", "yd": "e008", "yi": "1001"}[kind] if una else VT[kind]
+                mt = self.opnd(k, ops[0], mty)
+                pc = {"yf": "f", "yd": "d", "yi": "Y"}[kind]
+                st = ({"yf": "_mm256_storeu_ps", "yd": "_mm256_storeu_pd", "yi": "_mm256_storeu_si256"} if una else
+                      {"yf": "_mm256_store_ps", "yd": "_mm256_store_pd", "yi": "_mm256_store_si256"})[kind]
+                self.intrin(k, st, None, [(mt, pc), (v, "")])
+            return True
+        raise Unsupported("256-bit VEX %s" % m)
+
     # ---- the driver
     def run(self):
         self.blocks()
@@ -2258,7 +2424,9 @@ class Lifter:
         counts: `call f; ret` is `return f()` when some other ret returns a value of its own)."""
         rets = [k for k, i in enumerate(self.ins) if self.is_ret(i)]
         tails = [k for k in self.call_toks if self.ins[k].mnemonic == "jmp"]
-        own = lambda k, r: any(d[0] not in ("entry", "undef") and self.ins[d[0]].mnemonic != "call"
+        has_vzu_before = lambda d0, rk: any(self.ins[j].mnemonic == "vzeroupper" for j in range(d0 + 1, rk))
+        own = lambda k, r: any(d[0] not in ("entry", "undef") and self.ins[d[0]].mnemonic != "call" and
+                               not (r == "xmm0" and self._is_ymm_insn(self.ins[d[0]]) and has_vzu_before(d[0], k))
                                for d in self.reach_defs.get((k, r), set()))
         any_x = any(own(k, "xmm0") for k in rets)
         any_r = any(own(k, "rax") for k in rets)
@@ -2645,9 +2813,15 @@ class Lifter:
                             self.emit(k, "OPRET", [], ["%s:%s" % (self.var_read(k, "rax"), w)])
                     elif self.ret_reg == "xmm0":
                         self.value_ret = True
-                        t = self.xmm_ty_at(k, "xmm0")
-                        self.float_ret = t
-                        self.emit(k, "OPRET", [], [self.xread(k, "xmm0", t)])
+                        vk = self.vkind_r(k, "xmm0") if self.vk else None
+                        if vk and vk.startswith("y"):
+                            t = VT[vk]
+                            self.float_ret = t
+                            self.emit(k, "OPRET", [], ["%s:%s" % (self.var_read(k, "xmm0"), t)])
+                        else:
+                            t = self.xmm_ty_at(k, "xmm0")
+                            self.float_ret = t
+                            self.emit(k, "OPRET", [], [self.xread(k, "xmm0", t)])
                     else:
                         self.emit(k, "OPRET", [], [])
                     continue
@@ -3653,6 +3827,9 @@ def make_emitter(il, params, ret):
     il2c.CTYPE.setdefault("a016", "__m128")
     il2c.CTYPE.setdefault("b016", "__m128i")
     il2c.CTYPE.setdefault("c016", "__m128d")
+    il2c.CTYPE.setdefault("a032", "__m256")
+    il2c.CTYPE.setdefault("b032", "__m256i")
+    il2c.CTYPE.setdefault("c032", "__m256d")
     CTYPE, strip_reg = il2c.CTYPE, il2c.strip_reg
 
     class E(il2c.Emitter):
@@ -3660,6 +3837,7 @@ def make_emitter(il, params, ret):
             super().__init__(il, params, ret, False)
             self.gl = set()
             self.gl16 = set()                 # globals read / written as a 16-byte vector: declared aligned
+            self.gl32 = set()                 # globals read / written as a 32-byte vector: declared aligned
             self.calls = {}                   # va -> {"sigs": set of param tuples, "ret": type or None}
             self.argty = {}
             self.intrin = False
@@ -3670,7 +3848,8 @@ def make_emitter(il, params, ret):
                     self.decl["lframe"] = "struct { __int64 q[%d]; }" % ((n + 7) // 8)
             # one declaration per variable, of its widest type: a narrower write converts (a 32-bit write
             # zero-extends), never `*(T*)&v`, which would take the variable's address and give it a stack home
-            rank = ["2001", "1001", "2002", "1002", "1004", "2004", "e004", "e008", "1008", "a016", "b016", "c016"]
+            rank = ["2001", "1001", "2002", "1002", "1004", "2004", "e004", "e008", "1008",
+                    "a016", "b016", "c016", "a032", "b032", "c032"]
             wide, addr_only = {}, {}
             for l in il:
                 amp = " s0=&" in l or "; s0=&" in l
@@ -3714,6 +3893,8 @@ def make_emitter(il, params, ret):
                 self.gl.add(va)
                 if ty in ("a016", "b016", "c016") and va % 16 == 0:
                     self.gl16.add(va)
+                if ty in ("a032", "b032", "c032") and va % 32 == 0:
+                    self.gl32.add(va)
                 return "(%s)(*(%s*)g_%x)" % (CTYPE.get(ty, "int"), CTYPE.get(ty, "int"), va)
             return super().var(n, ty)
 
@@ -3726,6 +3907,8 @@ def make_emitter(il, params, ret):
                     self.gl.add(va)
                     if m.group(2) in ("a016", "b016", "c016") and va % 16 == 0:
                         self.gl16.add(va)
+                    if m.group(2) in ("a032", "b032", "c032") and va % 32 == 0:
+                        self.gl32.add(va)
                     return "*(%s*)g_%x" % (CTYPE.get(m.group(2), "int"), va)
                 mt = re.match(r"^\?gt_([0-9a-f]+)@@3HA$", m.group(1))
                 if mt:
@@ -3772,8 +3955,11 @@ def make_emitter(il, params, ret):
             if line["notes"].get("s0") == "&" and t.startswith("["):
                 return "(%s)&%s" % (CTYPE.get(want, "__int64"), self.mem(t))
             if line["notes"].get("s0") == "&" and t.startswith("?g_"):
-                va = self.gva(t.rsplit(":", 1)[0])
+                gname, _, gty = t.rpartition(":")
+                va = self.gva(gname)
                 self.gl.add(va)
+                if gty in ("a032", "b032", "c032") and va % 32 == 0:
+                    self.gl32.add(va)
                 return "(%s)g_%x" % (CTYPE.get(want, "__int64"), va)
             if line["notes"].get("s0") == "&" and re.match(r"^_(?:a|l|lh)\d+(?:_\d+|v)?:", t):
                 n = t.rsplit(":", 1)[0]
@@ -3898,8 +4084,9 @@ def make_emitter(il, params, ret):
                 pc = dict((x[:-1], x[-1]) for x in L["notes"].get("pc", "").split(",") if x)
                 av = []
                 for n, a in enumerate(argv):
-                    c = {"f": "float*", "i": "__m128i*", "m": "__m128*", "d": "double*", "b": "unsigned char*",
-                         "w": "unsigned short*", "l": "unsigned long*", "q": "unsigned __int64*", "Q": "__int64*"}.get(pc.get(str(n)))
+                    c = {"f": "float*", "i": "__m128i*", "m": "__m128*", "d": "double*", "Y": "__m256i*",
+                         "M": "__m256*", "D": "__m256d*", "b": "unsigned char*", "w": "unsigned short*",
+                         "l": "unsigned long*", "q": "unsigned __int64*", "Q": "__int64*"}.get(pc.get(str(n)))
                     av.append("(%s)(%s)" % (c, a) if c else a)
                 mns = re.match(r"^newsize(\d+)$", nm)
                 if mns:
@@ -3995,7 +4182,8 @@ def make_emitter(il, params, ret):
 
 
 CT = {"e004": "float", "e008": "double", "1008": "__int64", "1004": "int", "2004": "unsigned int",
-      "2001": "unsigned char", "1001": "signed char", "2002": "unsigned short", "1002": "short"}
+      "2001": "unsigned char", "1001": "signed char", "2002": "unsigned short", "1002": "short",
+      "a032": "__m256", "b032": "__m256i", "c032": "__m256d"}
 
 
 RV_SIZES = {"__int64": 8, "unsigned __int64": 8, "int": 4, "unsigned int": 4}
@@ -4685,7 +4873,7 @@ def variants(img, va, size):
         alts = alts + [dict(a, joinrel=1) for a in [{}] + alts]   # a kept xadd release: the join's release per arm
     alts += [{"layout": "dupret"}, {"layout": "gotos"}]   # early returns copied / no structuring: the best of
     # 4 readings in 7% of 590 fo4 near-misses (best edits -0.8%, no match); last, so a --vs 4 bench skips them
-    if lf.eh_help is not None:                   # the game has a C++ exception frame here: only an EH body can match
+    if lf.eh_help is not None or lf.is_eh():     # C++ exception frame (FH3 UnwindHelp or VS2019+ FH4 FuncInfo4)
         alts = [dict(a, eh=m) for m in ("try", "swallow") for a in [{}] + alts]
         out, seen = [], set()
     for o in alts:
@@ -4806,7 +4994,7 @@ def unit(img, va, size, opts=None):
         body = il2c_lift.drop_dead(body)
     except Exception:
         pass
-    if ret != "void":
+    if ret not in ("void", "__m256", "__m256i", "__m256d"):
         body = re.sub(r"\breturn;", "return 0;", body)
     # the register webs (t1001..) are variables, not compiler temporaries: named v1001.. so that tools keying on
     # `t\d+` for cl's own temporaries (ncolsim.named, realize --from-ncol) keep them; after drop_dead, which
@@ -4816,14 +5004,15 @@ def unit(img, va, size, opts=None):
     if lf.opts.get("eh"):
         body = eh_wrap(body, lf.opts["eh"], ret)
     typed = ["%s a%d" % (CT.get(lf.args_read.get(p, "1008"), "__int64"), p) for p in range(nargs)]
-    need_imm = any(k in body for k in ("_mm_fmadd_", "_mm_fmsub_", "_mm_fnmadd_", "_mm_fnmsub_"))
+    need_imm = any(k in body or k in ret for k in ("_mm_fmadd_", "_mm_fmsub_", "_mm_fnmadd_", "_mm_fnmsub_", "_mm256_", "__m256"))
     head = ["#include <immintrin.h>"] if need_imm else (["#include <intrin.h>"] if em.intrin or "__m128" in body else [])
     if getattr(em, "mathh", False):
         head.insert(0, "#include <math.h>")
     if em.prelude:
         head.append("".join(em.prelude))
-    # a char array is 1-aligned: cl moves a vector through it with movups; one used as a vector is 16-aligned
-    head += ["extern %sunsigned char g_%x[];" % ("__declspec(align(16)) " if g in em.gl16 else "", g)
+    # a char array is 1-aligned: cl moves a vector through it with movups; one used as a vector is 16/32-aligned
+    head += ["extern %sunsigned char g_%x[];" % (
+             "__declspec(align(32)) " if g in em.gl32 else ("__declspec(align(16)) " if g in em.gl16 else ""), g)
              for g in sorted(em.gl)]
     head += ["extern __declspec(thread) unsigned char g_%x[];" % g for g in sorted(em.tls)]
     for cva, c in sorted(em.calls.items()):
@@ -4971,7 +5160,7 @@ def check(va, size, text, workdir, flags=None, entry=None):
     d = os.path.join(workdir, "%x" % va)
     os.makedirs(d, exist_ok=True)
     sets = flag_sets(va, entry, flags)
-    if not flags and not re.search(r"\b(float|double|__m128\w*)\b", text):   # /fp:fast changes only float code
+    if not flags and not re.search(r"\b(float|double|__m128\w*|__m256\w*)\b", text):   # /fp:fast changes only float code
         sets = [f for f in sets if "/fp:fast" not in f or f in EXTRA_SETS] or sets
     json.dump(dict(address="0x%x" % va, size=size, name="FUN_%x" % va, flags=sets[0], accept_also=sets[1:]),
               open(os.path.join(d, "pack.json"), "w"))

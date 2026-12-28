@@ -29,7 +29,41 @@ CHAIN = 0x4                              # UNW_FLAG_CHAININFO, UNWIND_INFO's fla
 FH3_MAGICS = (0x19930520, 0x19930521, 0x19930522)
 
 
-def eh_handler_info(mm, u):
+def _data_section_ranges(mm, pe=None):
+    """Non-executable data section RVA ranges [(lo, hi), ...] from `pe` or an MZ/PE mapped buffer, or None."""
+    if pe is not None and getattr(pe, "sections", None):
+        return [
+            (s.VirtualAddress, s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData))
+            for s in pe.sections
+            if s.VirtualAddress and not (s.Characteristics & 0x20000000)
+        ]
+    if len(mm) >= 0x40 and bytes(mm[:2]) == b"MZ":
+        lfanew = struct.unpack_from("<I", mm, 0x3C)[0]
+        if lfanew + 24 <= len(mm) and bytes(mm[lfanew:lfanew + 4]) == b"PE\0\0":
+            nsec = struct.unpack_from("<H", mm, lfanew + 6)[0]
+            opt_sz = struct.unpack_from("<H", mm, lfanew + 20)[0]
+            sh = lfanew + 24 + opt_sz
+            if sh + 40 * nsec <= len(mm):
+                out = []
+                for i in range(nsec):
+                    o = sh + 40 * i
+                    vsize, vaddr, rsize = struct.unpack_from("<III", mm, o + 8)
+                    chars = struct.unpack_from("<I", mm, o + 36)[0]
+                    if vaddr and not (chars & 0x20000000):
+                        out.append((vaddr, vaddr + max(vsize, rsize)))
+                if out:
+                    return out
+    return None
+
+
+def _fh4_u_len(mm, p):
+    if p >= len(mm):
+        return 0
+    b0 = mm[p]
+    return 1 if (b0 & 1) == 0 else (2 if (b0 & 3) == 1 else (3 if (b0 & 7) == 3 else (4 if (b0 & 15) == 7 else 5)))
+
+
+def eh_handler_info(mm, u, pe=None, data_ranges=None):
     """For a non-chained UNWIND_INFO with UNW_FLAG_EHANDLER|UNW_FLAG_UHANDLER, return
     (flags, handler_rva, funcinfo_rva, kind) where kind is 'FH3', 'FH4', or 'other'; else None."""
     b = mm[u]
@@ -40,33 +74,55 @@ def eh_handler_info(mm, u):
     if u + off + 8 > len(mm):
         return None
     hrva, drva = struct.unpack_from("<II", mm, u + off)
+    ranges = data_ranges if data_ranges is not None else _data_section_ranges(mm, pe)
+
+    def in_data(rva):
+        if not (0 < rva < len(mm)):
+            return False
+        return ranges is None or any(lo <= rva < hi for lo, hi in ranges)
+
     kind = "other"
-    if 0 < drva <= len(mm) - 4:
+    if in_data(drva) and drva <= len(mm) - 4:
         magic = struct.unpack_from("<I", mm, drva)[0]
         if magic in FH3_MAGICS:
             kind = "FH3"
         elif (mm[drva] & 0x80) == 0 and (mm[drva] & 0x7F) != 0:
             hdr = mm[drva]
             p = drva + 1
-            if hdr & 0x04:
-                b0 = mm[p] if p < len(mm) else 0
-                p += 1 if (b0 & 1) == 0 else (2 if (b0 & 3) == 1 else (3 if (b0 & 7) == 3 else (4 if (b0 & 15) == 7 else 5)))
             ok = True
+            if hdr & 0x04:
+                step = _fh4_u_len(mm, p)
+                ok = ok and step > 0 and p + step <= len(mm)
+                p += step
             for bit in (0x08, 0x10):
                 if hdr & bit:
                     r = struct.unpack_from("<I", mm, p)[0] if p + 4 <= len(mm) else 0
-                    ok = ok and (0 < r < len(mm))
+                    ok = ok and in_data(r)
                     p += 4
-            ip_rva = struct.unpack_from("<I", mm, p)[0] if p + 4 <= len(mm) else 0
-            if ok and (ip_rva == 0 or 0 < ip_rva < len(mm)) and ((hdr & 0x18) or ip_rva):
+            if p + 4 <= len(mm):
+                ip_rva = struct.unpack_from("<I", mm, p)[0]
+                p += 4
+                ok = ok and (ip_rva == 0 or in_data(ip_rva))
+            else:
+                ip_rva = 0
+                ok = False
+            if ok and (hdr & 0x01):
+                step = _fh4_u_len(mm, p)
+                ok = step > 0 and p + step <= len(mm)
+            if ok and ((hdr & 0x18) or ip_rva):
                 kind = "FH4"
     return flags, hrva, drva, kind
 
 
 def entries(pd):
-    """The .pdata section's RUNTIME_FUNCTION list [(begin, end, unwind)]."""
+    """The .pdata section's non-zero RUNTIME_FUNCTION list [(begin, end, unwind)]."""
     n = len(pd) // RT.size
-    return [RT.unpack_from(pd, i * RT.size) for i in range(n)]
+    out = []
+    for i in range(n):
+        b, e, u = RT.unpack_from(pd, i * RT.size)
+        if b and e > b:
+            out.append((b, e, u))
+    return out
 
 
 def chain_target(mm, u):
@@ -114,14 +170,14 @@ def icf_twins(mm, ents, sample):
 
 
 def main(argv):
-    ap = argparse.ArgumentParser(prog="xdata.py", usage=__doc__)
+    ap = argparse.ArgumentParser(prog="xdata.py", usage=__doc__.replace("%", "%%"))
     ap.add_argument("--image", required=True, help="the PE (the plain game exe)")
     ap.add_argument("--va", type=lambda x: int(x, 0), help="a function VA: print its .pdata fragments")
     ap.add_argument("--icf", type=int, nargs="?", const=17377, metavar="N",
                     help="also measure the ICF twin rate on N bodies (default 17377)")
     ap.add_argument("--sample", type=int, default=17377, help="ICF sample size (default 17377)")
     ap.add_argument("--band", type=lambda x: int(x, 0), help="restrict every count to this 1 MB band")
-    a = ap.parse_args()
+    a = ap.parse_args(argv)
     if not os.path.exists(a.image):
         sys.exit("xdata: no such image %s" % a.image)
     pe = pefile.PE(a.image, fast_load=True)
@@ -131,6 +187,10 @@ def main(argv):
         pd = next(s for s in pe.sections if s.Name.rstrip(b"\0") == b".pdata").get_data()
     except StopIteration:
         sys.exit("xdata: %s has no .pdata section" % a.image)
+    if len(pe.OPTIONAL_HEADER.DATA_DIRECTORY) > 3:
+        dd_sz = pe.OPTIONAL_HEADER.DATA_DIRECTORY[3].Size
+        if 0 < dd_sz <= len(pd):
+            pd = pd[:dd_sz]
     ents = entries(pd)
     if a.band:
         lo = a.band - image
@@ -141,6 +201,7 @@ def main(argv):
         " in the band at 0x%x" % a.band if a.band else "", tiny))
     import pemem
     mm = pemem.mapped(pe)
+    data_ranges = _data_section_ranges(mm, pe)
     if a.va:
         va = a.va - image
         frags = body_fragments(ents, va)
@@ -151,7 +212,7 @@ def main(argv):
             t = chain_target(mm, u)
             mark = "" if b == va else ("  CHAININFO -> 0x%x" % (t + image) if t is not None else "")
             if not mark:
-                eh = eh_handler_info(mm, u)
+                eh = eh_handler_info(mm, u, data_ranges=data_ranges)
                 if eh:
                     efl, hrva, drva, kind = eh
                     eh_kind = "FH3 (0x%x)" % struct.unpack_from("<I", mm, drva)[0] if kind == "FH3" else (

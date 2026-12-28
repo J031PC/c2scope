@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -574,6 +575,429 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertEqual(fns2[0]["regsets"][0]["regs"], [1, 320])
             self.assertEqual(fns2[0]["cands"][0]["covbest"][0]["reg"], 320)
             self.assertEqual(fns2[0]["cands"][0]["dpa"][0], ["cover", 320])
+
+    def test_ncolil_interprocedural_regset_propagation_and_linkage_gate(self):
+        import ncolil
+        import ncolsim
+
+        # 1. _il_spec_with_func_sym inserts FUNC->sym right after FUNC->sym->name$
+        for ver, sym_expr in (
+            ("17.00.61030-x64", "tdccc>0>0"),
+            ("19.16.27054-x64", "te408>0>0"),
+            ("19.29.30159-x64", "te1e4>0>0"),
+        ):
+            with open(ROOT / "tools" / "c2builds" / f"{ver}.json", encoding="utf-8") as f:
+                spec = json.load(f)["hooks"]["il_spec"]
+            aug = ncolil._il_spec_with_func_sym(spec)
+            parts = aug[1:].split(",")
+            self.assertEqual(parts[1], sym_expr)
+
+        # 2. _raw_call_targets distinguishes internal vs external linkage on 19.16 (w[9] & 0x2000) and 19.29 (w[14] & 0x20000000)
+        def _call_il(addr, sym_ptr, sym_words):
+            sw = " ".join("%x" % w for w in sym_words)
+            return [
+                f"I {addr} call 1 0 | rax=t0:1008 <- fn:1008",
+                f"R {addr} 0 0 100 1010c 1008 0 0 0 1 0 0 0 0 0 0",
+                "R 1 0 0 6aa 10001 1008 0 0 10 0 a001 0 0 0 0 0",
+                "S a001 1008 1 0 20804 0 a001 0 0 0 8 0",
+                "R 2 0 0 6ae 10004 1008 0 0 10 0 %x 0 0 0 0 0" % sym_ptr,
+                f"S {sw}",
+            ]
+
+        w1916_int = [0xBEEF, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0]
+        w1916_ext = [0xCAFE, 0, 0, 0, 0, 0, 0, 0, 0, 0x2020, 0, 0, 0, 0, 0, 0]
+        t1916 = ncolil._raw_call_targets(_call_il("100", 0xBEEF, w1916_int) + _call_il("200", 0xCAFE, w1916_ext), "19.16.27054-x64")
+        self.assertEqual(t1916["100"], (0xBEEF, "fn", True, True))
+        self.assertEqual(t1916["200"], (0xCAFE, "fn", True, False))
+
+        w1929_int = [0xBEEF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00200000, 0]
+        w1929_ext = [0xCAFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20200000, 0]
+        t1929 = ncolil._raw_call_targets(_call_il("100", 0xBEEF, w1929_int) + _call_il("200", 0xCAFE, w1929_ext), "19.29.30159-x64")
+        self.assertEqual(t1929["100"], (0xBEEF, "fn", True, True))
+        self.assertEqual(t1929["200"], (0xCAFE, "fn", True, False))
+
+        # 3. Transitive internal IPRA propagates only written Win64 volatiles; external & cyclic calls fall back cleanly
+        leaf_post = [
+            "B 10",
+            "I 20 add 1 0 | rax=v:1008 <- rcx=a:1008 1:1008",
+            "R 20 0 0 10 1010c 1008 0 10 0 1 0 0 10",
+            "R 21 0 0 70a 10001 1008 0 0 10 0 a001 0 0",
+            "S a001 1008 1 0 20804 0 a001 0 0 0 8 0",
+            "R 22 0 0 70a 10001 1008 0 0 10 0 a002 0 0",
+            "S a002 1008 2 0 20804 0 a002 0 0 0 8 0",
+            "R 23 0 0 70c 10002 1008 0 0 0 0 0 1 0",
+            "S 0",
+        ]
+        mid_post = ["B 10"] + _call_il("30", 0xBEEF, w1929_int) + [
+            "I 40 mov 2 0 | rcx=w:1008 <- rax=v:1008",
+            "R 40 0 0 13a 1010c 1008 0 30 0 2 0 0 10",
+            "R 41 0 0 70a 10001 1008 0 0 10 0 a003 0 0",
+            "S a003 1008 3 0 20804 0 a003 0 0 0 8 0",
+            "R 42 0 0 70a 10001 1008 0 0 10 0 a001 0 0",
+            "S a001 1008 1 0 20804 0 a001 0 0 0 8 0",
+        ]
+        w1929_mid = [0xD00D, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00200000, 0]
+        w1929_cyc = [0xC1C1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00200000, 0]
+        cyc_post = ["B 10"] + _call_il("50", 0xC1C1, w1929_cyc)
+        caller_pre = (
+            ["B 10"]
+            + _call_il("100", 0xD00D, w1929_mid)
+            + _call_il("200", 0xCAFE, w1929_ext)
+            + _call_il("300", 0xC1C1, w1929_cyc)
+        )
+        pairs = [
+            ("static_leaf", leaf_post, leaf_post, 0xBEEF),
+            ("static_mid", mid_post, mid_post, 0xD00D),
+            ("ext_callee", leaf_post, leaf_post, 0xCAFE),
+            ("static_cyc", cyc_post, cyc_post, 0xC1C1),
+            ("caller", caller_pre, caller_pre, 0xF00D),
+        ]
+        regsets = ncolil.infer_callee_clobbers(pairs, "19.29.30159-x64")
+        self.assertIn("caller", regsets)
+        self.assertEqual(regsets["caller"]["100"], {"rax", "rcx"})
+        full_win64 = set(ncolsim.CALL_CLOBBER) | ncolil._WIN64_XMM_ALL
+        self.assertEqual(regsets["caller"]["200"], full_win64)
+        self.assertEqual(regsets["caller"]["300"], full_win64)
+
+        # 4. parse_trace_pairs(..., with_sym=True) preserves sym_ptr
+        sample_trace = (
+            "# thread 1\n"
+            "E 0 1 0 | \"fn_a\" 0x123456\n"
+            "T B 10\n"
+            "E 1 1 1 | \"fn_a\" 0x123456\n"
+            "T B 10\n"
+        )
+        parsed = ncolil.parse_trace_pairs(sample_trace, with_sym=True)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0][0], "fn_a")
+        self.assertEqual(parsed[0][3], 0x123456)
+
+    def test_lift2il64_ymm_tables_and_fh4_eh_integration(self):
+        import types
+        try:
+            import lift2il64 as L
+        except ModuleNotFoundError:
+            fake_cs = types.ModuleType("capstone")
+            fake_cs.CS_ARCH_X86 = 0
+            fake_cs.CS_MODE_64 = 0
+            fake_cs.CS_AC_READ = 1
+            fake_cs.CS_AC_WRITE = 2
+            fake_cs.Cs = lambda *a, **kw: None
+            fake_x86 = types.ModuleType("capstone.x86")
+            fake_x86.X86_OP_REG = 1
+            fake_x86.X86_OP_IMM = 2
+            fake_x86.X86_OP_MEM = 3
+            fake_pe = types.ModuleType("pefile")
+            with mock.patch.dict(sys.modules, {"capstone": fake_cs, "capstone.x86": fake_x86, "pefile": fake_pe}):
+                import lift2il64 as L
+
+        # 1. Architectural ymm->xmm aliasing and 256-bit vector metadata tables
+        for k in range(16):
+            self.assertEqual(L.CANON[f"ymm{k}"], f"xmm{k}")
+        self.assertEqual((L.VT["yf"], L.VT["yi"], L.VT["yd"]), ("a032", "b032", "c032"))
+        self.assertEqual(L.VEX_PACKED_256["vaddps"][0], "_mm256_add_ps")
+        self.assertEqual(L.VEX_FMA_256["vfmadd231ps"][0], "_mm256_fmadd_ps")
+        self.assertEqual(L.VEX_BCAST_256["vbroadcastss"][0], "_mm256_broadcast_ss")
+        # Non-existent MSVC _mm256_* intrinsics must be excluded from VEX_PACKED_256 (fail closed)
+        for bad_mn in ("vcmpeqps", "vcmpeqpd", "vcmpunordps", "vcmpunordpd", "vmovhlps", "vmovlhps"):
+            self.assertNotIn(bad_mn, L.VEX_PACKED_256)
+        for _mn, (intr, *_rest) in L.VEX_PACKED_256.items():
+            self.assertIsNone(re.match(r"^_mm256_cmp(eq|lt|le|neq|nlt|nle|ord|unord)_p[sd]$", intr))
+            self.assertNotIn(intr, ("_mm256_movehl_ps", "_mm256_movelh_ps"))
+
+        # 2. FH4 _EH cache is keyed by (id(img), va), preventing cross-image collisions at identical base VAs
+        img_a, img_b = object(), object()
+        lf_a = object.__new__(L.Lifter)
+        lf_a.img, lf_a.va = img_a, 0x180001000
+        lf_b = object.__new__(L.Lifter)
+        lf_b.img, lf_b.va = img_b, 0x180001000
+        with mock.patch.object(L, "_EH", None):
+            with mock.patch("ehinfo64.funcinfo_of", side_effect=lambda im, va: (va, (), va) if im is img_a else None):
+                self.assertTrue(lf_a.is_eh())
+                self.assertFalse(lf_b.is_eh())
+
+        # 3. variants() generates EH candidates on FH4 functions even when eh_help is None
+        class _FakeLf:
+            eh_help = None
+            ret_reg = None
+            frame_region = None
+            ins = []
+            def byte_webs(self, w=1):
+                return False
+            def is_eh(self):
+                return True
+
+        fake_lf = _FakeLf()
+        def _fake_unit(img, va, size, opts=None):
+            return ("// opts=%r\nvoid f(){}\n" % (sorted((opts or {}).items()),), fake_lf)
+
+        with mock.patch.object(L, "unit", side_effect=_fake_unit):
+            alts = L.variants(img_a, 0x180001000, 16)
+        self.assertTrue(any(o.get("eh") == "try" for o, _ in alts))
+        self.assertTrue(any(o.get("eh") == "swallow" for o, _ in alts))
+
+        # 4. If real capstone is present, verify 256-bit VEX lifting and fail-closed 512-bit zmm rejection
+        try:
+            import capstone as real_cs
+            if not hasattr(real_cs, "CS_OP_MEM"):
+                raise ModuleNotFoundError
+        except ModuleNotFoundError:
+            return
+
+        # vmovaps ymm0, [rcx]; vbroadcastss ymm1, [rdx]; vfmadd231ps ymm0, ymm1, [r8]; vmovaps [r9], ymm0; vzeroupper; ret
+        code_256 = bytes.fromhex("c5fc2801 c4e27d180a c4c275b800 c4c17c2901 c5f877 c3")
+        class _TinyImg:
+            def __init__(self, raw):
+                self._raw = raw
+                self.base = 0x180000000
+                self.md = real_cs.Cs(real_cs.CS_ARCH_X86, real_cs.CS_MODE_64)
+                self.md.detail = True
+            def insns(self, va, size):
+                return list(self.md.disasm(self._raw[:size], va))
+            def read(self, va, n):
+                return b"\x00" * n
+
+        img256 = _TinyImg(code_256)
+        src, _ = L.unit(img256, 0x180001000, len(code_256))
+        self.assertIn("#include <immintrin.h>", src)
+        self.assertIn("_mm256_load_ps", src)
+        self.assertIn("_mm256_broadcast_ss", src)
+        self.assertIn("_mm256_fmadd_ps", src)
+        self.assertIn("_mm256_store_ps", src)
+
+        # EVEX 512-bit: vaddps zmm0, zmm1, zmm2; ret -> must fail closed
+        code_512 = bytes.fromhex("62f1744858c2 c3")
+        lf512 = L.Lifter(_TinyImg(code_512), 0x180001000, len(code_512))
+        with self.assertRaisesRegex(L.Unsupported, "512-bit VEX"):
+            lf512.run()
+
+        # F1: 256-bit vcmpeqpd (no _mm256_cmpeq_pd in MSVC immintrin.h) must fail closed
+        code_cmp256 = bytes.fromhex("c5f5c2c200 c3")
+        with self.assertRaisesRegex(L.Unsupported, "256-bit VEX"):
+            L.unit(_TinyImg(code_cmp256), 0x180001000, len(code_cmp256))
+
+        # F2: vwrite cross-width + cross-type vector cast join (yf -> f -> i) must not raise KeyError
+        # test ecx,ecx; je +6; vmovaps ymm0,[rdx]; jmp +5; vmovdqa xmm0,[r8]; vpxor xmm0,xmm0,xmm2; vmovdqa [r9],xmm0; vzeroupper; ret
+        code_join = bytes.fromhex("85c9 7406 c5fc2802 eb05 c4c1796f00 c5f9efc2 c4c1797f01 c5f877 c3")
+        src_join, _ = L.unit(_TinyImg(code_join), 0x180001000, len(code_join))
+        self.assertIn("_mm256_castps256_ps128", src_join)
+        self.assertIn("_mm_castps_si128", src_join)
+
+        # F4: vzeroall must fail closed (never silently dropped as a no-op)
+        code_vza = bytes.fromhex("c5fc77 c3")
+        with self.assertRaisesRegex(L.Unsupported, "vzeroall"):
+            L.unit(_TinyImg(code_vza), 0x180001000, len(code_vza))
+
+        # F5: aligned 32-byte global vmovaps emits align(32), and __m256 return without vzeroupper is preserved
+        # vmovaps ymm0, [rip + 0x1ff8] (8 B -> 0x180003000, 32-byte aligned); ret
+        code_ret_g32 = bytes.fromhex("c5fc2805f81f0000 c3")
+        src_g32, _ = L.unit(_TinyImg(code_ret_g32), 0x180001000, len(code_ret_g32))
+        self.assertIn("__declspec(align(32)) unsigned char g_180003000[];", src_g32)
+        self.assertIn("__m256 FUN_180001000(", src_g32)
+        self.assertIn("void FUN_180001000(", src)  # vzeroupper-terminated void fn stays void
+
+    def test_ehinfo64_ijmp_iscatch_isseparated_and_xdata_fixes(self):
+        import io
+        import struct
+        import types
+        import ehinfo64
+        try:
+            import xdata
+        except ModuleNotFoundError:
+            with mock.patch.dict(sys.modules, {"pefile": types.ModuleType("pefile")}):
+                import xdata
+
+        # 1. ehinfo64.cleanup() decodes indirect RIP-relative tail-jump thunks (jmp qword ptr [rip + disp])
+        class _FakeMem:
+            def __init__(self, disp):
+                self.disp = disp
+        class _FakeOp:
+            def __init__(self, typ, disp=0):
+                self.type = typ
+                self.mem = _FakeMem(disp)
+        class _FakeInsn:
+            def __init__(self, addr, size, mn, op_str, ops=()):
+                self.address = addr
+                self.size = size
+                self.mnemonic = mn
+                self.op_str = op_str
+                self.operands = list(ops)
+        class _FakeThunkImg:
+            def insns(self, va, n):
+                return [
+                    _FakeInsn(va, 4, "lea", "rcx, [rdx + 0x20]"),
+                    _FakeInsn(va + 4, 6, "jmp", "qword ptr [rip + 0x100]", [_FakeOp(3, 0x100)]),
+                ]
+
+        frame = {"pushes": [], "alloc": 0x40, "saves": {}, "xsaves": {}, "fpreg": None, "total": 0x40}
+        cl = ehinfo64.cleanup(_FakeThunkImg(), 0x180002000, frame, names={0x18000210A: "__imp_dtor"})
+        self.assertEqual(len(cl["calls"]), 1)
+        self.assertEqual(cl["calls"][0]["via"], "ijmp")
+        self.assertEqual(cl["calls"][0]["target"], 0x18000210A)
+        self.assertEqual(cl["calls"][0]["rcx"], ("frame", 0x20))
+        self.assertEqual(cl["calls"][0]["name"], "__imp_dtor")
+
+        # F6: cleanup() guards missing/non-mem operands and rejects out-of-image RIP-relative ijmp/icall targets
+        class _FakeBoundedThunkImg:
+            base = 0x180000000
+            class _Opt:
+                SizeOfImage = 0x10000
+            class _Pe:
+                OPTIONAL_HEADER = None
+            def __init__(self, ins_list):
+                self._ins = ins_list
+                self.pe = self._Pe()
+                self.pe.OPTIONAL_HEADER = self._Opt()
+            def insns(self, va, n):
+                return self._ins
+
+        oob_img = _FakeBoundedThunkImg([
+            _FakeInsn(0x180001000, 6, "jmp", "qword ptr [rip + 0x70000000]", [_FakeOp(3, 0x70000000)]),
+        ])
+        self.assertEqual(ehinfo64.cleanup(oob_img, 0x180001000, frame)["calls"], [])
+        malformed_img = _FakeBoundedThunkImg([
+            _FakeInsn(0x180001000, 6, "call", "qword ptr [rip + 0x10]", []),
+            _FakeInsn(0x180001006, 6, "jmp", "qword ptr [rip + 0x10]", [_FakeOp(1, 0x10)]),
+        ])
+        self.assertEqual(ehinfo64.cleanup(malformed_img, 0x180001000, frame)["calls"], [])
+
+        # 2. ehinfo64._eh_info_fh4() parses isCatch (hdr & 0x01) dispFrame and isSeparated (hdr & 0x02) SepIPtoStateMap4
+        buf = bytearray(0x500)
+        buf[0x100:0x108] = bytes([0x19, 0x10, 0x01, 0x00, 0x04, 0x92, 0x00, 0x00])
+        struct.pack_into("<II", buf, 0x108, 0x180, 0x200)
+        # FuncInfo4 at 0x200: hdr=0x2B (isCatch=1 | isSeparated=2 | UnwindMap=8 | EHs=0x20),
+        # dispUnwindMap=0x220, dispIPtoStateMap=0x260, dispFrame=0x50 (2-byte enc: (0x50<<2)|1 = 0x141 -> 0x41, 0x01)
+        buf[0x200] = 0x2B
+        struct.pack_into("<II", buf, 0x201, 0x220, 0x260)
+        buf[0x209:0x20B] = bytes([0x41, 0x01])
+        # UnwindMap4 at 0x220: 1 entry (type 0, no action)
+        buf[0x220:0x222] = bytes([0x02, 0x00])
+        # SepIPtoStateMap4 at 0x260: count=2 (0x04), chunk0=(0x40, 0x280), chunk1=(0x300, 0x290)
+        buf[0x260] = 0x04
+        struct.pack_into("<IIII", buf, 0x261, 0x40, 0x280, 0x300, 0x290)
+        # Chunk 0 IP2State at 0x280: 1 entry (+0x08 -> state 0)
+        buf[0x280:0x283] = bytes([0x02, 0x10, 0x02])
+        # Chunk 1 IP2State at 0x290: 1 entry (+0x10 -> state -1)
+        buf[0x290:0x293] = bytes([0x02, 0x20, 0x00])
+
+        class _FakeFh4Img:
+            base = 0x180000000
+            class _Opt:
+                SizeOfImage = 0x500
+            class _Pe:
+                OPTIONAL_HEADER = None
+            def __init__(self, data):
+                self._d = bytes(data)
+                self.pe = self._Pe()
+                self.pe.OPTIONAL_HEADER = self._Opt()
+                self._ehinfo_pdata = {self.base + 0x40: (self.base + 0x90, self.base + 0x100)}
+            def read(self, va, n):
+                off = va - self.base
+                return self._d[off:off + n]
+
+        fimg = _FakeFh4Img(buf)
+        finfo = ehinfo64.eh_info(fimg, fimg.base + 0x40)
+        self.assertIsNotNone(finfo)
+        self.assertTrue(finfo["is_catch"])
+        self.assertTrue(finfo["is_separated"])
+        self.assertEqual(finfo["disp_frame"], 0x50)
+        self.assertEqual(finfo["ip2state"], [(fimg.base + 0x48, 0), (fimg.base + 0x310, -1)])
+        self.assertIn("dispFrame=0x50", ehinfo64.describe(finfo))
+
+        # F3: Truncated/empty FH4 buffers never crash _fh4_u, _is_fh4, or _eh_info_fh4
+        with self.assertRaises(ValueError):
+            ehinfo64._fh4_u(b"\x0f\x01", 0)
+        # 3a. Truncated BBTFlags varint at EOF
+        tbuf_bbt = bytearray(0x120)
+        tbuf_bbt[0x11A:] = bytes([0x2C, 0x0F, 0x01, 0x02, 0x03, 0x04])  # hdr=BBT|Unwind|EHs, 5-byte BBT truncated
+        class _ShortImg(_FakeFh4Img):
+            def __init__(self, data, sz=None):
+                super().__init__(data)
+                self.pe.OPTIONAL_HEADER = type("_O", (), {"SizeOfImage": sz or len(data)})()
+        self.assertFalse(ehinfo64._is_fh4(_ShortImg(tbuf_bbt), 0x18000011E))
+        # 3b. Truncated isCatch dispFrame varint at EOF
+        tbuf_catch = bytearray(0x10A)
+        tbuf_catch[0x100] = 0x29  # isCatch|UnwindMap|EHs
+        struct.pack_into("<II", tbuf_catch, 0x101, 0x40, 0x50)
+        tbuf_catch[0x109] = 0x0F  # needs 5 bytes, only 1 byte left
+        self.assertFalse(ehinfo64._is_fh4(_ShortImg(tbuf_catch), 0x180000100))
+        # 3c/3d/3e. Empty/truncated UnwindMap4, TryBlockMap4, IPtoStateMap4, and SepIPtoStateMap4
+        trunc_buf = bytearray(0x300)
+        trunc_buf[0x100:0x108] = bytes([0x19, 0x10, 0x01, 0x00, 0x04, 0x92, 0x00, 0x00])
+        struct.pack_into("<II", trunc_buf, 0x108, 0x180, 0x200)
+        # FuncInfo4: UnwindMap(0x220) + TryBlockMap(0x240) + SepIPtoState(0x260)
+        trunc_buf[0x200] = 0x3A
+        struct.pack_into("<III", trunc_buf, 0x201, 0x220, 0x240, 0x260)
+        # Map each table to truncated/empty bytes via custom reader
+        class _TruncTableImg(_ShortImg):
+            def __init__(self, data, overrides):
+                super().__init__(data)
+                self._ov = overrides
+            def read(self, va, n):
+                rva = va - self.base
+                if rva in self._ov:
+                    return self._ov[rva]
+                return super().read(va, n)
+
+        timg = _TruncTableImg(trunc_buf, {
+            0x220: bytes([0x04, 0x0A, 0x10]),  # truncated UnwindMap4 typ=2 entry
+            0x240: bytes([0x02, 0x0F]),        # truncated TryBlockMap4 varint
+            0x260: b"",                         # empty SepIPtoStateMap4
+        })
+        tinfo = ehinfo64.eh_info(timg, timg.base + 0x40)
+        self.assertIsNotNone(tinfo)
+        self.assertEqual((tinfo["states"], tinfo["tries"], tinfo["ip2state"]), ([], [], []))
+        # Flat IPtoStateMap4 truncated mid-entry
+        trunc_buf[0x200] = 0x28  # UnwindMap + flat IPtoStateMap4
+        struct.pack_into("<II", trunc_buf, 0x201, 0x220, 0x260)
+        timg2 = _TruncTableImg(trunc_buf, {0x220: b"", 0x260: bytes([0x04, 0x0F])})
+        tinfo2 = ehinfo64.eh_info(timg2, timg2.base + 0x40)
+        self.assertIsNotNone(tinfo2)
+        self.assertEqual((tinfo2["states"], tinfo2["ip2state"]), ([], []))
+
+        # 3. xdata.eh_handler_info() rejects __GSHandlerCheck GSData pointing into PE header or .text
+        pe_mm = bytearray(0x3000)
+        pe_mm[0:2] = b"MZ"
+        struct.pack_into("<I", pe_mm, 0x3C, 0x80)
+        pe_mm[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<H", pe_mm, 0x80 + 6, 2)     # NumberOfSections = 2
+        struct.pack_into("<H", pe_mm, 0x80 + 20, 0xF0) # SizeOfOptionalHeader
+        sh0 = 0x80 + 24 + 0xF0
+        # Section 0: .text at 0x1000..0x2000 (executable: 0x60000020)
+        pe_mm[sh0:sh0 + 5] = b".text"
+        struct.pack_into("<III", pe_mm, sh0 + 8, 0x1000, 0x1000, 0x1000)
+        struct.pack_into("<I", pe_mm, sh0 + 36, 0x60000020)
+        # Section 1: .rdata at 0x2000..0x3000 (non-executable: 0x40000040)
+        sh1 = sh0 + 40
+        pe_mm[sh1:sh1 + 6] = b".rdata"
+        struct.pack_into("<III", pe_mm, sh1 + 8, 0x1000, 0x2000, 0x1000)
+        struct.pack_into("<I", pe_mm, sh1 + 36, 0x40000040)
+        # Put FH4-looking bytes inside .text at 0x1200 (simulating __GSHandlerCheck GSData=0x1200)
+        pe_mm[0x1200] = 0x28
+        struct.pack_into("<II", pe_mm, 0x1201, 0x2200, 0x2240)
+        # Put valid FH4 bytes inside .rdata at 0x2100
+        pe_mm[0x2100] = 0x28
+        struct.pack_into("<II", pe_mm, 0x2101, 0x2200, 0x2240)
+        # UNWIND_INFO at 0x2020 pointing to .text 0x1200 -> must classify as "other", NOT "FH4"
+        pe_mm[0x2020:0x2024] = bytes([0x19, 0x08, 0x00, 0x00])
+        struct.pack_into("<II", pe_mm, 0x2024, 0x1010, 0x1200)
+        self.assertEqual(xdata.eh_handler_info(pe_mm, 0x2020), (3, 0x1010, 0x1200, "other"))
+        # UNWIND_INFO at 0x2040 pointing to .rdata 0x2100 -> must classify as "FH4"
+        pe_mm[0x2040:0x2044] = bytes([0x19, 0x08, 0x00, 0x00])
+        struct.pack_into("<II", pe_mm, 0x2044, 0x1010, 0x2100)
+        self.assertEqual(xdata.eh_handler_info(pe_mm, 0x2040), (3, 0x1010, 0x2100, "FH4"))
+
+        # 4. xdata.entries() skips trailing zero-padding entries
+        pd_bytes = xdata.RT.pack(0x1000, 0x1040, 0x2000) + xdata.RT.pack(0, 0, 0) + xdata.RT.pack(0x1040, 0x1040, 0x2010)
+        self.assertEqual(xdata.entries(pd_bytes), [(0x1000, 0x1040, 0x2000)])
+
+        # 5. xdata.main(argv) honors argv and escapes '%' in __doc__ under Python 3.14 argparse
+        buf_out = io.StringIO()
+        with mock.patch("sys.stdout", buf_out):
+            with self.assertRaises(SystemExit) as cm:
+                xdata.main(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("9.2%", buf_out.getvalue())
 
 
 if __name__ == "__main__":

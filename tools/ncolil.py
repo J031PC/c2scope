@@ -57,6 +57,10 @@ _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _XMM_NAME_RE = re.compile(r"^(?:[dif]?xmm|[yz]mm)(\d+)[hls]?$")
 _ZMM_RE = re.compile(r"^zmm(\d+)(h?)$")
 _NON_ALLOC_REGS = re.compile(r"^(?:k[0-7]|mm[0-7]|bnd[0-3]|tmm[0-7]|cr\d|dr\d|tr\d|[cdefgs]s|ssp[d]?)$")
+_WIN64_XMM_VOL = frozenset("xmm%d" % k for k in range(6))
+_WIN64_XMM_ALL = frozenset("xmm%d" % k for k in range(16))
+_ALL_XMM_BANKS = tuple(sorted(set(ncolsim._BANK.values())))
+_PSEUDO_DEF_OPS = frozenset(("enter", "OPENTER", "OPENTERLOAD", "prolog", "entry", "epilog", "ret", "OPRET", "OPNOP", "nop"))
 
 
 def canonical_reg_alias(regnames):
@@ -534,7 +538,194 @@ def _ncolsim_build_ctx(build_ver):
         ncolsim.il_lists = old_il_lists
 
 
-def eval_function(fn_name, pre_raw, post_raw, build_ver):
+def _raw_call_targets(raw_lines, build_ver):
+    """Extract {tuple_addr_hex: (sym_ptr, src0_name, is_direct, is_internal_linkage)} from raw IL lines.
+
+    Must run BEFORE `normalize_raw_il` so build-specific SYM linkage flag words are intact:
+    - 17.00 / 19.16: SYM word[9] bit 0x2000 marks external linkage (`0x20` internal vs `0x2020` external).
+    - 19.29: SYM word[14] bit 0x20000000 marks external linkage (`0x200000` internal vs `0x20200000` external).
+    """
+    out = {}
+    n = len(raw_lines)
+    i = 0
+    while i < n:
+        ln = raw_lines[i]
+        if ln.startswith("I "):
+            parts = ln.split()
+            if len(parts) >= 3 and parts[2] in ("call", "OPCALL"):
+                addr = parts[1]
+                _, _, ops = ln.partition(" | ")
+                d_s, _, s_s = ops.partition("<-")
+                nd = len(ncolsim._ops(d_s))
+                src_toks = ncolsim._ops(s_s)
+                src0 = src_toks[0].rsplit(":", 1)[0] if src_toks else ""
+                if src0.startswith("&"):
+                    src0 = src0[1:]
+                j = i + 1
+                if j < n and raw_lines[j].startswith("R "):
+                    j += 1
+                lidx = 0
+                sptr = 0
+                is_dir = False
+                is_internal = False
+                while j < n and raw_lines[j][:1] in "RS":
+                    if raw_lines[j].startswith("R "):
+                        if lidx == nd:
+                            rw = [int(x, 16) for x in raw_lines[j].split()[2:]]
+                            kind = (rw[3] & 0xFF) if len(rw) > 3 else 0
+                            is_dir = (kind == 4)
+                            if is_dir and j + 1 < n and raw_lines[j + 1].startswith("S "):
+                                sw = [int(x, 16) for x in raw_lines[j + 1].split()[1:]]
+                                if sw:
+                                    sptr = sw[0]
+                                if build_ver.startswith("19.29"):
+                                    if len(sw) > 14:
+                                        is_internal = (sw[14] & 0x20000000) == 0
+                                else:
+                                    if len(sw) > 9:
+                                        is_internal = (sw[9] & 0x2000) == 0
+                            break
+                        lidx += 1
+                    j += 1
+                out[addr] = (sptr, src0, is_dir, is_internal)
+        i += 1
+    return out
+
+
+def _resolve_same_tu_callee(sptr, src0, sym_to_fn, fn_names):
+    """Resolve a direct call target to a traced same-TU function name by SYM pointer or name/prefix."""
+    if sptr and sptr in sym_to_fn:
+        return sym_to_fn[sptr]
+    if src0 in fn_names:
+        return src0
+    if len(src0) >= 40:
+        matches = [f for f in fn_names if f.startswith(src0)]
+        if len(matches) == 1:
+            return matches[0]
+    return None
+
+
+def _callee_post_summary(post_raw, build_ver, reg_alias, sym_to_fn, fn_names):
+    """Infer a traced callee's locally written physical master registers and internal direct callees
+    from its post-RA `@dop2_CodegenUpdate@4` IL."""
+    post_lines = normalize_phys_regs(normalize_raw_il(post_raw, build_ver), reg_alias)
+    post_tups = ncolsim.il_parse(post_lines)
+    call_tgts = _raw_call_targets(post_raw, build_ver)
+    written = set()
+    direct_callees = set()
+    has_unknown_call = False
+    for t in post_tups:
+        if t["kind"] != "I":
+            continue
+        op = t["op"]
+        if op in _PSEUDO_DEF_OPS:
+            continue
+        if op in ("call", "OPCALL"):
+            addr = t["text"].split()[1]
+            sptr, src0, is_dir, is_int = call_tgts.get(addr, (0, "", False, False))
+            callee = _resolve_same_tu_callee(sptr, src0, sym_to_fn, fn_names) if (is_dir and is_int) else None
+            if callee:
+                direct_callees.add(callee)
+            else:
+                has_unknown_call = True
+            for k, tok in zip(t["dstk"], t["dst"]):
+                if k != 1:
+                    continue
+                _, ph = ncolsim._regleaf(tok)
+                if ph and not ph.startswith("cc") and not ncolsim._phys_upper(ph):
+                    al = reg_alias.get(ph)
+                    if al and al != "rsp":
+                        written.add(al)
+            continue
+        for k, tok in zip(t["dstk"], t["dst"]):
+            if k != 1:
+                continue
+            _, ph = ncolsim._regleaf(tok)
+            if ph and not ph.startswith("cc") and not ncolsim._phys_upper(ph):
+                al = reg_alias.get(ph)
+                if al and al != "rsp":
+                    written.add(al)
+    return written, direct_callees, has_unknown_call
+
+
+def infer_callee_clobbers(pairs, build_ver):
+    """Build interprocedural per-caller call `REGSET` maps from traced same-TU post-RA IL.
+
+    Accepts `pairs` as `[(fn, pre_raw, post_raw)]` or `[(fn, pre_raw, post_raw, sym_ptr)]` in TU
+    compilation order. For each direct call to an internal-linkage (`static` / anonymous-namespace)
+    same-TU callee in the traced TU, computes the cycle-guarded transitive union of physical Win64
+    volatile registers actually written in `@dop2_CodegenUpdate@4`. External-linkage, indirect,
+    untraced, cyclic, or unknown-callee calls conservatively retain full Win64 ABI clobbers.
+
+    Returns `{caller_fn_name: {call_tuple_addr: set_of_clobbered_master_regs}}` (entries omitted
+    when a caller has no tightened same-TU internal direct calls).
+    """
+    norm_items = []
+    for item in pairs:
+        if len(item) >= 4:
+            norm_items.append((item[0], item[1], item[2], item[3]))
+        else:
+            norm_items.append((item[0], item[1], item[2], 0))
+    if len(norm_items) < 2:
+        return {}
+
+    fn_order = [x[0] for x in norm_items]
+    sym_to_fn = {x[3]: x[0] for x in norm_items if x[3]}
+    win64_vol = set(ncolsim.CALL_CLOBBER) | _WIN64_XMM_VOL
+
+    with _ncolsim_build_ctx(build_ver) as (_regnames, reg_alias):
+        local_info = {
+            fn: _callee_post_summary(post_raw, build_ver, reg_alias, sym_to_fn, fn_order)
+            for fn, _pre_raw, post_raw, _sp in norm_items
+        }
+
+        def _transitive_clobbers(fn, allowed, visiting=None):
+            if visiting is None:
+                visiting = set()
+            if fn not in allowed or fn in visiting:
+                return None
+            w, dcs, unk = local_info[fn]
+            if unk:
+                return None
+            vis = visiting | {fn}
+            res = set(w)
+            for dc in dcs:
+                sub = _transitive_clobbers(dc, allowed, vis)
+                if sub is None:
+                    return None
+                res |= sub
+            return res & win64_vol
+
+        out = {}
+        all_fns = set(fn_order)
+        for fn, pre_raw, _post_raw, _sp in norm_items:
+            call_tgts = _raw_call_targets(pre_raw, build_ver)
+            if call_tgts:
+                pre_lines = normalize_phys_regs(normalize_raw_il(pre_raw, build_ver), reg_alias)
+                pre_tups = ncolsim.il_parse(pre_lines)
+                uses_fp = ncolsim.il_uses_float(pre_tups)
+                has_xmm_any = any(
+                    len(tok.rsplit(":", 1)[-1]) == 4 and tok.rsplit(":", 1)[-1][0].lower() in ("5", "a", "b", "c", "d", "e")
+                    for t in pre_tups if t["kind"] == "I" for tok in t["dst"] + t["src"] if ":" in tok
+                )
+                xvol = _WIN64_XMM_VOL if (uses_fp or has_xmm_any) else _WIN64_XMM_ALL
+                fallback = set(ncolsim.CALL_CLOBBER) | xvol
+                rsets = {}
+                any_tight = False
+                for addr, (sptr, src0, is_dir, is_int) in call_tgts.items():
+                    callee = _resolve_same_tu_callee(sptr, src0, sym_to_fn, fn_order) if (is_dir and is_int) else None
+                    clob = _transitive_clobbers(callee, all_fns, {fn}) if callee else None
+                    if clob is not None:
+                        rsets[addr] = clob
+                        any_tight = True
+                    else:
+                        rsets[addr] = set(fallback)
+                if any_tight:
+                    out[fn] = rsets
+        return out
+
+
+def eval_function(fn_name, pre_raw, post_raw, build_ver, regsets=None):
     """Run full IL-only `ncolsim` on pre-RA IL and score against post-RA physical registers.
 
     Returns dict(func, int_ok, int_tot, xmm_ok, xmm_tot, misses=[(cand, cls, pred, gt)]).
@@ -681,14 +872,26 @@ def eval_function(fn_name, pre_raw, post_raw, build_ver):
             "walk": ncolsim.WALK_FULL,
         }
         g = ncolsim.il_model_state(f_rec, ILBENCH_USE)
-        # Win64 ABI: calls in pure SIMD (__m128 / __m128i) functions clobber xmm0..5, not xmm0..15.
-        if has_xmm_any and not uses_fp:
+        xav = g["state"]["avail"]
+        if regsets is not None:
+            g["state"]["avail"].update(ncolsim.il_avail(pre_tups, g["state"]["ntup"], regsets=regsets))
+            xav = ncolsim.il_xavail(pre_tups, g["state"]["ntup"], regsets=regsets)
+            g["state"]["avail"].update(xav)
+        elif has_xmm_any and not uses_fp:
+            # Win64 ABI: calls in pure SIMD (__m128 / __m128i) functions clobber xmm0..5, not xmm0..15.
             xregsets = {}
-            xvol = {"xmm%d" % k for k in range(6)}
+            xvol = set(_WIN64_XMM_VOL)
             for t in pre_tups:
                 if t["kind"] == "I" and t["op"] in ("call", "OPCALL"):
                     xregsets[t["text"].split()[1]] = set(ncolsim.CALL_CLOBBER) | xvol
-            g["state"]["avail"].update(ncolsim.il_xavail(pre_tups, g["state"]["ntup"], xregsets))
+            xav = ncolsim.il_xavail(pre_tups, g["state"]["ntup"], xregsets)
+            g["state"]["avail"].update(xav)
+        for bank in _ALL_XMM_BANKS:
+            if bank in (320, 336):
+                continue
+            for k in range(16):
+                if (320 + k) in xav:
+                    g["state"]["avail"][bank + k] = xav[320 + k]
         g["walk"] = ncolsim.WALK_FULL
         got = ncolsim.simulate(
             g,
@@ -719,8 +922,9 @@ def eval_function(fn_name, pre_raw, post_raw, build_ver):
         return dict(func=fn_name, int_ok=int_ok, int_tot=int_tot, xmm_ok=xmm_ok, xmm_tot=xmm_tot, misses=misses)
 
 
-def parse_trace_pairs(text):
-    """Extract [(func_name, pre_lines, post_lines)] from raw c2trace output for hook 0 (@NColor@4) and hook 1 (@dop2_CodegenUpdate@4)."""
+def parse_trace_pairs(text, with_sym=False):
+    """Extract [(func_name, pre_lines, post_lines)] (or 4-tuples with `sym_ptr` when `with_sym=True`)
+    from raw c2trace output for hook 0 (@NColor@4) and hook 1 (@dop2_CodegenUpdate@4)."""
     import c2trace
     th = 0
     cur = {}
@@ -731,29 +935,48 @@ def parse_trace_pairs(text):
             th = int(ln.split()[2])
             continue
         if ln.startswith("T ") and th in cur:
-            cur[th][2].append(ln[2:])
+            cur[th][3].append(ln[2:])
             continue
         if ln.startswith("E ") and "|" in ln:
             if th in cur:
-                hk, fn, ls = cur.pop(th)
+                hk, fn, sp, ls = cur.pop(th)
                 if hk == 0:
-                    pending[(th, fn)] = ls
+                    pending[(th, fn)] = (sp, ls)
                 elif hk == 1 and (th, fn) in pending:
-                    pairs.append((fn, pending.pop((th, fn)), ls))
+                    sp0, pre_ls = pending.pop((th, fn))
+                    pairs.append((fn, pre_ls, ls, sp0 or sp) if with_sym else (fn, pre_ls, ls))
             head, _, rest = ln.partition("|")
             hk = int(head.split()[3])
             parts = c2trace._split(rest)
             fn = parts[0].strip('"') if parts else ("fn_%d" % len(pairs))
-            cur[th] = [hk, fn, []]
-    for th, (hk, fn, ls) in list(cur.items()):
+            sp = 0
+            if len(parts) >= 2:
+                try:
+                    sp = int(parts[1], 16)
+                except ValueError:
+                    sp = 0
+            cur[th] = [hk, fn, sp, []]
+    for th, (hk, fn, sp, ls) in list(cur.items()):
         if hk == 0:
-            pending[(th, fn)] = ls
+            pending[(th, fn)] = (sp, ls)
         elif hk == 1 and (th, fn) in pending:
-            pairs.append((fn, pending.pop((th, fn)), ls))
+            sp0, pre_ls = pending.pop((th, fn))
+            pairs.append((fn, pre_ls, ls, sp0 or sp) if with_sym else (fn, pre_ls, ls))
     return pairs
 
 
-def trace_ncolor_pairs(src, cl_args=None, func=None, build_ver=None):
+def _il_spec_with_func_sym(il_spec):
+    """Insert `FUNC->sym` pointer expression into `il_spec` so `parse_trace_pairs(..., with_sym=True)`
+    can match direct call target `SYM*` pointers across 17.00, 19.16, and 19.29."""
+    body = il_spec[1:] if il_spec.startswith("=") else il_spec
+    parts = body.split(",")
+    if not parts or ">" not in parts[0]:
+        return il_spec
+    sym_expr = parts[0].rsplit(">", 1)[0]
+    return "=" + parts[0] + "," + sym_expr + ("," + ",".join(parts[1:]) if len(parts) > 1 else "")
+
+
+def trace_ncolor_pairs(src, cl_args=None, func=None, build_ver=None, with_sym=False):
     """Run c2trace on `src` hooking @NColor@4 and @dop2_CodegenUpdate@4 with raw R/S IL words."""
     import c2trace
     ver = build_ver or c2build.name()
@@ -762,12 +985,13 @@ def trace_ncolor_pairs(src, cl_args=None, func=None, build_ver=None):
     il_spec = c2build.hooks("il_spec", None)
     if not il_spec:
         sys.exit("ncolsim ilbench: build %s has no il_spec hook" % ver)
+    spec = _il_spec_with_func_sym(il_spec)
     old_raw = os.environ.get("C2TRACE_ILRAW")
     old_sym = os.environ.get("C2TRACE_ILSYMW")
     os.environ["C2TRACE_ILRAW"] = "15"
-    os.environ["C2TRACE_ILSYMW"] = "11"
+    os.environ["C2TRACE_ILSYMW"] = "16"
     try:
-        hooks = ["@NColor@4" + il_spec, "@dop2_CodegenUpdate@4" + il_spec]
+        hooks = ["@NColor@4" + spec, "@dop2_CodegenUpdate@4" + spec]
         _, _, rc, out, text = c2trace.run_trace(src, hooks, cl_args or ["/O2"], quiet=True, func=func)
     finally:
         if old_raw is None:
@@ -780,7 +1004,7 @@ def trace_ncolor_pairs(src, cl_args=None, func=None, build_ver=None):
             os.environ["C2TRACE_ILSYMW"] = old_sym
     if rc != 0:
         sys.exit("ncolsim ilbench: cl failed (rc=%d):\n%s" % (rc, out[-400:]))
-    return parse_trace_pairs(text)
+    return parse_trace_pairs(text, with_sym=with_sym)
 
 
 def cmd_ilbench(argv):
@@ -824,13 +1048,14 @@ def cmd_ilbench(argv):
         sys.exit(__doc__)
     src = pos[0]
     ver = c2build.name()
-    pairs = trace_ncolor_pairs(src, cl_args=cl_args or ["/O2"], func=func, build_ver=ver)
+    pairs = trace_ncolor_pairs(src, cl_args=cl_args or ["/O2"], func=func, build_ver=ver, with_sym=True)
     if not pairs:
         sys.exit("ncolsim ilbench: no NColor/CodegenUpdate function pairs traced for %s (build %s)" % (src, ver))
+    tu_regsets = infer_callee_clobbers(pairs, ver)
     ti_ok = ti_tot = tx_ok = tx_tot = 0
     all_misses = []
-    for fn, pre, post in pairs:
-        res = eval_function(fn, pre, post, ver)
+    for fn, pre, post, _sp in pairs:
+        res = eval_function(fn, pre, post, ver, regsets=tu_regsets.get(fn))
         ti_ok += res["int_ok"]
         ti_tot += res["int_tot"]
         tx_ok += res["xmm_ok"]
