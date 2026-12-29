@@ -1186,8 +1186,10 @@ def _next_step(res, ctx):
     import c2build
     ncolor_x86 = c2build.table() is not None and c2build.name().startswith("17.00") and not X64
     if X64:
-        has_ncol = "ncol" in (c2build.get("hooks") or {})
-        if has_ncol:
+        hooks = c2build.get("hooks") or {}
+        has_ncol = "ncol" in hooks
+        has_symkeys = "symkeys" in hooks
+        if has_ncol and has_symkeys:
             x64 = {
                 "registers": "%sc2ncol.py %s --func %s --why -- %s   (then ncolsim.py whatif)" % (u, S, F, FL),
                 "operand-order": "%saddrwhy.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL),
@@ -1199,19 +1201,25 @@ def _next_step(res, ctx):
                 return x64[cls]
         else:
             partial_x64 = {
-                "registers": "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2ncol is not ported to "
-                             "this build)" % (u, S, F, FL),
-                "issue-order": "%sc2trace.py il %s --func %s --at @Schedule@8,@Encode@4 -- %s   (c2sched_x64 is not "
-                               "ported to this build)" % (u, S, F, FL),
+                "registers": ("%sc2ncol.py %s --func %s --why -- %s   (then ncolsim.py whatif)" % (u, S, F, FL)
+                              if has_ncol else
+                              "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2ncol is not ported to "
+                              "this build)" % (u, S, F, FL)),
+                "issue-order": ("%sc2sched_x64.py %s --func %s --ready -- %s" % (u, S, F, FL)
+                                if c2build.get("probes") else
+                                "%sc2trace.py il %s --func %s --at @Schedule@8,@Encode@4 -- %s   (c2sched_x64 is not "
+                                "ported to this build)" % (u, S, F, FL)),
                 "slots": ("%sc2slots.py %s --func %s -- %s" % (u, S, F, FL)
-                          if "slots" in (c2build.get("hooks") or {}) else
+                          if "slots" in hooks else
                           "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2slots is not ported to "
                           "this build)" % (u, S, F, FL)),
                 "frame-size": "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s" % (u, S, F, FL),
                 "tail-merge": "%sc2trace.py il %s --func %s --at @FgDoLateFlowOpts@8,@Encode@4 -- %s" % (u, S, F, FL),
                 "block-order": "%sc2trace.py il %s --func %s --at @FgCodeMotion@4,@Encode@4 -- %s" % (u, S, F, FL),
-                "operand-order": "%sc2trace.py il %s --func %s --at @Lower@4,@NColor@4 -- %s   (symkeys is not ported "
-                                 "to this build)" % (u, S, F, FL),
+                "operand-order": ("%saddrwhy.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL)
+                                  if has_ncol and sub == "sib" else
+                                  "%sc2trace.py il %s --func %s --at @Lower@4,@NColor@4 -- %s   (symkeys is not ported "
+                                  "to this build)" % (u, S, F, FL)),
                 "motion": "%sc2trace.py il %s --func %s --diff @Lower@4,@Schedule@8 -- %s" % (u, S, F, FL),
                 "saved-set": "%sicount.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL),
             }

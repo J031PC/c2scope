@@ -96,17 +96,20 @@ class Msvc1916And1929Tests(unittest.TestCase):
             for force_flag in ("fqtls", "fwl17", "flim"):
                 self.assertNotIn(force_flag, dll)
 
-            # Unported 17.00 deep hooks / force / probes must stay absent (19.29 has slots ported)
-            forbidden = ("ncol", "ncol_state", "ncol_pref", "symkeys", "constfold") if ver.startswith("19.29") else \
+            # Unported 17.00 deep hooks / force / probes must stay absent (19.29 has ncol and slots ported)
+            forbidden = ("symkeys", "constfold") if ver.startswith("19.29") else \
                 ("ncol", "ncol_state", "ncol_pref", "slots", "symkeys", "constfold")
             for forbidden_hook in forbidden:
                 self.assertNotIn(forbidden_hook, t["hooks"])
             if ver.startswith("19.29"):
-                self.assertIn("slots", t["hooks"])
+                for req in ("ncol", "ncol_state", "ncol_fn", "ncol_pref", "regs_cand", "slots"):
+                    self.assertIn(req, t["hooks"])
                 self.assertEqual(len(t["hooks"]["slots"]), 20)
                 self.assertIsNone(t["hooks"]["slots"][14])
                 self.assertEqual(t["slots"]["sort"], "stdsort")
                 self.assertTrue(t["slots"]["size_over_80"])
+                self.assertEqual(t["ncol"]["reg_norm"], "byname")
+                self.assertTrue(t["ncol"]["translate_func_flags"])
             self.assertNotIn("force", t)
             self.assertNotIn("probes", t)
 
@@ -252,8 +255,10 @@ class Msvc1916And1929Tests(unittest.TestCase):
             for script, args, needle in cases:
                 if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py"):
                     continue  # c2ncol and c2sched_x64 are ported on 19.38
-                if ver == "19.29" and script == "c2slots.py":
-                    continue  # c2slots is ported on 19.29
+                if ver == "19.29" and script in ("c2slots.py", "c2ncol.py"):
+                    continue  # c2slots and c2ncol are ported on 19.29
+                if ver == "19.29" and script == "c2trace.py" and args[0] in ("regs", "scratch"):
+                    continue  # NColor hooks exist on 19.29 now
                 with self.subTest(ver=ver, script=script, arg=args[0]):
                     p = subprocess.run(
                         [sys.executable, "-B", str(ROOT / "tools" / script), "--c2", ver] + args,
@@ -286,11 +291,20 @@ class Msvc1916And1929Tests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
                 h_reg = neartriage.next_step({"class": "registers", "sub": "scratch"}, ctx)
                 self.assertIn("--c2 19.29", h_reg)
-                self.assertIn("c2trace.py", h_reg)
-                self.assertNotIn("c2ncol.py", h_reg)
+                self.assertIn("c2ncol.py", h_reg)
                 h_ord = neartriage.next_step({"class": "operand-order", "sub": "compare"}, ctx)
                 self.assertIn("c2trace.py", h_ord)
                 self.assertNotIn("symkeys.py", h_ord)
+                h_slot = neartriage.next_step({"class": "slots", "sub": "layout"}, ctx)
+                self.assertIn("c2slots.py", h_slot)
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.16"}):
+                h16_reg = neartriage.next_step({"class": "registers", "sub": "scratch"}, ctx)
+                self.assertIn("--c2 19.16", h16_reg)
+                self.assertIn("c2trace.py", h16_reg)
+                self.assertNotIn("c2ncol.py", h16_reg)
+                h16_slot = neartriage.next_step({"class": "slots", "sub": "layout"}, ctx)
+                self.assertIn("c2trace.py", h16_slot)
+                self.assertNotIn("c2slots.py", h16_slot)
             with mock.patch.dict(os.environ, {"C2_BUILD": "17.00"}):
                 h17 = neartriage.next_step({"class": "registers", "sub": "scratch"}, ctx)
                 self.assertIn("c2ncol.py", h17)
@@ -3572,6 +3586,60 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertEqual(info["sbv"]["next"], 0)
             self.assertTrue(info["rules"]["size_over_80"])
             self.assertEqual(info["rules"]["sort"], "stdsort")
+
+    def test_r10d_c2ncol_1929_byname_flags_and_why_markers(self):
+        import c2ncol
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+            c2ncol._BYNAME_CACHE.clear()
+            # 19.29 ixmm0 / fxmm0l / zmm0 map by name to 17.00 canonical numbers; unmapped reg -> None
+            rn29 = json.loads((ROOT / "tools" / "c2builds" / "19.29.30159-x64.json").read_text(encoding="utf-8"))["regnames"]
+            rn17 = json.loads((ROOT / "tools" / "c2builds" / "17.00.61030-x64.json").read_text(encoding="utf-8"))["regnames"]
+            inv17 = {v: int(k) for k, v in rn17.items()}
+            inv29 = {v: int(k) for k, v in rn29.items()}
+            if "ixmm0" in inv29 and "ixmm0" in inv17:
+                self.assertEqual(c2ncol._norm_reg(inv29["ixmm0"]), inv17["ixmm0"])
+            self.assertEqual(c2ncol._norm_reg(inv29["zmm0"]), inv17["ymm0"])
+            self.assertIsNone(c2ncol._norm_reg(99999))
+            # Unmapped bit in REGSET & bitvector is dropped cleanly (not passed through raw)
+            trace = "\n".join([
+                'E 0 0 6 0 0 0 0 0 0 0 0 | "?f@@YAHH@Z" 2000',
+                'E 1 0 9 0 0 0 0 0 0 0 0 | 100 11 [0 2 228 1 2000 1] [0 0 0 0 0 0]',
+                'E 2 0 10 0 0 0 0 0 0 0 0 | 2000 1000 0 0',
+            ])
+            fns = c2ncol.parse_all(trace, fn_flags=True)
+            self.assertEqual(fns[0]["fflags"], 0x2080)
+            self.assertEqual(fns[0]["perfunc"]["e4"], 0x2080)
+            self.assertEqual(c2ncol._translate_func_flag_word(0x80, "e4"), 0x0)
+            self.assertEqual(fns[0]["perfunc"]["e8"], 0x0)
+            self.assertEqual(fns[0]["regsets"][0]["regs"], [1, 320])
+            # Bitvector with one valid (552 -> 320) and one unmapped bit (552+50) keeps only mapped
+            self.assertEqual(c2ncol._norm_bv([0, 552, 1, 1 << 18]), [320, 1, 0, 0])
+
+        # 19.38 flags remain untranslated (unverified)
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
+            self.assertEqual(c2ncol._translate_func_flag_word(0x2000, "e4"), 0x2000)
+            self.assertEqual(c2ncol._translate_func_flag_word(0x1000, "e8"), 0x1000)
+
+        # --why report marks GIVEBACK candidate (by reg family) as not in reg, and rbp frame pointer via useable/avail
+        cands_fp = [
+            {"name": "x$1", "prio": 100, "first": 1, "last": 10, "choices": ["ebx"],
+             "regions": [{"reg": "ebx", "first": 1, "last": 10, "benefit": "a"}], "final": None,
+             "useable": [[0, 0x1ff9e, 0, 0]]},
+        ]
+        rep_fp = c2ncol.report(cands_fp, ["rbx"], state={"maxlive": 3, "ntup": 4, "live": [1]*4, "blk": [0]*4})
+        self.assertIn("given back by NColPostspill (not in ebx)", rep_fp)
+        self.assertIn("rbp: frame pointer", rep_fp)
+        cands_ok = [
+            {"name": "x$1", "prio": 100, "first": 1, "last": 10, "choices": ["ebp"],
+             "regions": [{"reg": "ebp", "first": 1, "last": 10, "benefit": "a"}], "final": None,
+             "useable": [[0, 0x1ffde, 0, 0]]},
+        ]
+        rep_ok = c2ncol.report(cands_ok, [], state={"maxlive": 3, "ntup": 4, "live": [1]*4, "blk": [0]*4})
+        self.assertNotIn("given back by NColPostspill", rep_ok)
+        self.assertNotIn("rbp: frame pointer", rep_ok)
+        # Made-up standalone --why test sources live under tests/data/ncol_why/
+        self.assertTrue((ROOT / "tests" / "data" / "ncol_why" / "giveback.cpp").is_file())
+        self.assertTrue((ROOT / "tests" / "data" / "ncol_why" / "rbp_fp.cpp").is_file())
 
 
 if __name__ == "__main__":
