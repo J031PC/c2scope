@@ -1505,10 +1505,11 @@ def report(f, recs, specs, listing, orig, symkeys, out=sys.stdout, show_all=True
 # ------------------------------------------------------------------------------------------------- tracing
 
 def _node_reg():
-    """The register that holds the sorted node at the sort hook's exit (its first exit field: `edi>8`, `ebp>4~..`)."""
+    """The register or stack slot that holds the sorted node at the sort hook (`edi>8`, `ebp>4~..`, `s10>4`)."""
     import symkeys
-    x = symkeys.HOOKS["sort"].split("/x", 1)[1]
-    return re.match(r"([a-z]{3})", x).group(1)
+    spec = symkeys.HOOKS["sort"]
+    x = spec.split("/x", 1)[1] if "/x" in spec else spec.split("=", 1)[1]
+    return re.match(r"([a-z][a-z0-9]{1,2})", x).group(1)
 
 
 def il_passes():
@@ -1613,9 +1614,9 @@ def _parse_extra(text, img, si, nroles, ilnames, symkeys):
                 cur = ptrs.setdefault(i, [])
             elif hk == si:
                 v = rest.split()
-                if hd[0] == "E":
+                if hd[0] == "E" and symkeys.SORT_RET:
                     st.append((int(v[0], 16) - delta) & 0xffffffff if v and v[0] != "?" else 0)
-                elif st and st.pop() == symkeys.SORT_RET and cur is not None:
+                elif ((hd[0] == "E" and not symkeys.SORT_RET) or (st and st.pop() == symkeys.SORT_RET)) and cur is not None:
                     cur.append(int(v[-1], 16) if v and v[-1] != "?" else None)
             elif hk >= nroles and hd[0] == "E" and '"' in rest:
                 name = rest.split('"')[1]
