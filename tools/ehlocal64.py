@@ -40,6 +40,8 @@ def frame_local(img, va):
     for st in info["states"]:
         calls = (st.get("cleanup") or {}).get("calls", [])
         for c in calls:
+            if c.get("via") in ("icall", "ijmp"):
+                return None
             r = c["rcx"]
             if not r or r[0] != "frame":
                 return None
@@ -110,7 +112,7 @@ def dtor_helper(img, d):
         dsize = ins[k].address + ins[k].size - d
     text, _ = L.unit(img, d, dsize)
     i = text.index("FUN_%x(" % d)
-    i = text.rindex("\n", 0, i) + 1
+    i = text.rfind("\n", 0, i) + 1
     head = [x for x in text[:i].split("\n") if x.strip()]
     body = text[i:].replace("FUN_%x(" % d, "ehdtor_%x(" % d, 1)
     return head, "inline " + body
@@ -144,6 +146,7 @@ def variants(img, va, size, opts=None):
     try:
         for o in [dict(opts or {})] + [x for x, _ in L.variants(img, va, size)[1:2]]:
             o = {k: v for k, v in o.items() if k != "eh"}
+            o["noehraii"] = 1
             try:
                 text, lf = L.unit(img, va, size, o)
             except Exception:

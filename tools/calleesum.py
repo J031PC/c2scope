@@ -75,6 +75,10 @@ for _f, _subs in {"rax": "eax ax al ah", "rcx": "ecx cx cl ch", "rdx": "edx dx d
 for _n in range(8, 16):
     for _s in ("", "d", "w", "b"):
         FULL64["r%d%s" % (_n, _s)] = "r%d" % _n
+for _n in range(16):
+    FULL64["xmm%d" % _n] = "xmm%d" % _n
+    FULL64["ymm%d" % _n] = "xmm%d" % _n
+    FULL64["zmm%d" % _n] = "xmm%d" % _n
 GPR64 = ("rax", "rcx", "rdx", "rbx", "rbp", "rsi", "rdi") + tuple("r%d" % _n for _n in range(8, 16))
 CALLEE_SAVED64 = ("rbx", "rbp", "rdi", "rsi", "r12", "r13", "r14", "r15")
 CALLER_SAVED64 = ("rax", "rcx", "rdx", "r8", "r9", "r10", "r11")

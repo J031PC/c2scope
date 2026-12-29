@@ -607,9 +607,19 @@ def _resolve_same_tu_callee(sptr, src0, sym_to_fn, fn_names):
     return None
 
 
-def _callee_post_summary(post_raw, build_ver, reg_alias, sym_to_fn, fn_names):
+def _is_exported_name(fn, exp):
+    if not exp:
+        return False
+    if fn in exp:
+        return True
+    bare = fn.lstrip("?").split("@")[0]
+    return bare in exp or ("_" + bare) in exp or (bare.lstrip("_") in exp)
+
+
+def _callee_post_summary(post_raw, build_ver, reg_alias, sym_to_fn, fn_names, ltcg=False, exported_syms=None):
     """Infer a traced callee's locally written physical master registers and internal direct callees
     from its post-RA `@dop2_CodegenUpdate@4` IL."""
+    exp = exported_syms or set()
     post_lines = normalize_phys_regs(normalize_raw_il(post_raw, build_ver), reg_alias)
     post_tups = ncolsim.il_parse(post_lines)
     call_tgts = _raw_call_targets(post_raw, build_ver)
@@ -625,7 +635,10 @@ def _callee_post_summary(post_raw, build_ver, reg_alias, sym_to_fn, fn_names):
         if op in ("call", "OPCALL"):
             addr = t["text"].split()[1]
             sptr, src0, is_dir, is_int = call_tgts.get(addr, (0, "", False, False))
-            callee = _resolve_same_tu_callee(sptr, src0, sym_to_fn, fn_names) if (is_dir and is_int) else None
+            allow_link = is_int or ltcg
+            callee = _resolve_same_tu_callee(sptr, src0, sym_to_fn, fn_names) if (is_dir and allow_link) else None
+            if callee and _is_exported_name(callee, exp):
+                callee = None
             if callee:
                 direct_callees.add(callee)
             else:
@@ -650,18 +663,28 @@ def _callee_post_summary(post_raw, build_ver, reg_alias, sym_to_fn, fn_names):
     return written, direct_callees, has_unknown_call
 
 
-def infer_callee_clobbers(pairs, build_ver):
+def infer_callee_clobbers(pairs, build_ver, ltcg=False, exported_syms=None):
     """Build interprocedural per-caller call `REGSET` maps from traced same-TU post-RA IL.
 
     Accepts `pairs` as `[(fn, pre_raw, post_raw)]` or `[(fn, pre_raw, post_raw, sym_ptr)]` in TU
-    compilation order. For each direct call to an internal-linkage (`static` / anonymous-namespace)
-    same-TU callee in the traced TU, computes the cycle-guarded transitive union of physical Win64
-    volatile registers actually written in `@dop2_CodegenUpdate@4`. External-linkage, indirect,
-    untraced, cyclic, or unknown-callee calls conservatively retain full Win64 ABI clobbers.
+    compilation order. Under non-LTCG (`ltcg=False`, default), only direct calls to internal-linkage
+    (`static` / anonymous-namespace) same-TU callees are tightened. Under `ltcg=True`, any traced
+    direct callee in the same link unit NOT in `exported_syms` may propagate transitive Win64
+    volatile register clobbers (exported, indirect, untraced, cyclic, or unknown callees keep full
+    Win64 ABI clobbers).
 
     Returns `{caller_fn_name: {call_tuple_addr: set_of_clobbered_master_regs}}` (entries omitted
-    when a caller has no tightened same-TU internal direct calls).
+    when a caller has no tightened direct calls).
     """
+    exp = set(exported_syms or ())
+
+    def _is_exported(fn):
+        if not exp:
+            return False
+        if fn in exp:
+            return True
+        bare = fn.lstrip("?").split("@")[0]
+        return bare in exp or ("_" + bare) in exp or (bare.lstrip("_") in exp)
     norm_items = []
     for item in pairs:
         if len(item) >= 4:
@@ -677,14 +700,15 @@ def infer_callee_clobbers(pairs, build_ver):
 
     with _ncolsim_build_ctx(build_ver) as (_regnames, reg_alias):
         local_info = {
-            fn: _callee_post_summary(post_raw, build_ver, reg_alias, sym_to_fn, fn_order)
+            fn: _callee_post_summary(post_raw, build_ver, reg_alias, sym_to_fn, fn_order,
+                                       ltcg=ltcg, exported_syms=exp)
             for fn, _pre_raw, post_raw, _sp in norm_items
         }
 
         def _transitive_clobbers(fn, allowed, visiting=None):
             if visiting is None:
                 visiting = set()
-            if fn not in allowed or fn in visiting:
+            if fn not in allowed or _is_exported_name(fn, exp) or fn in visiting:
                 return None
             w, dcs, unk = local_info[fn]
             if unk:
@@ -715,7 +739,8 @@ def infer_callee_clobbers(pairs, build_ver):
                 rsets = {}
                 any_tight = False
                 for addr, (sptr, src0, is_dir, is_int) in call_tgts.items():
-                    callee = _resolve_same_tu_callee(sptr, src0, sym_to_fn, fn_order) if (is_dir and is_int) else None
+                    allow_link = is_int or ltcg
+                    callee = _resolve_same_tu_callee(sptr, src0, sym_to_fn, fn_order) if (is_dir and allow_link) else None
                     clob = _transitive_clobbers(callee, all_fns, {fn}) if callee else None
                     if clob is not None:
                         rsets[addr] = clob
@@ -1007,6 +1032,76 @@ def trace_ncolor_pairs(src, cl_args=None, func=None, build_ver=None, with_sym=Fa
     if rc != 0:
         sys.exit("ncolsim ilbench: cl failed (rc=%d):\n%s" % (rc, out[-400:]))
     return parse_trace_pairs(text, with_sym=with_sym)
+
+
+def trace_ltcg_ncolor_pairs(main_src, with_srcs, build_ver=None, cl_args=None, exports=(), workdir=None, with_sym=True):
+    """Build `/GL` objects and run a traced `link /LTCG` hooking `@NColor@4` and `@dop2_CodegenUpdate@4`."""
+    import c2ltcg
+    import c2trace
+    import tempfile
+    ver = build_ver or c2build.name()
+    if ver not in OPREG_BY_BUILD:
+        sys.exit("ncolsim eval_ltcg: supported on x64 NColor builds (17.00, 19.16, 19.29); got %s" % ver)
+    il_spec = c2build.hooks("il_spec", None)
+    if not il_spec:
+        sys.exit("ncolsim eval_ltcg: build %s has no il_spec hook" % ver)
+    spec = _il_spec_with_func_sym(il_spec)
+    old_raw = os.environ.get("C2TRACE_ILRAW")
+    old_sym = os.environ.get("C2TRACE_ILSYMW")
+    old_rem = os.environ.get("C2TRACE_REMOTE")
+    old_cc = os.environ.get("CCACHE")
+    old_rt = c2trace.run_tool
+    os.environ["C2TRACE_ILRAW"] = "15"
+    os.environ["C2TRACE_ILSYMW"] = "16"
+    os.environ["C2TRACE_REMOTE"] = "0"
+    os.environ["CCACHE"] = "0"
+    d = workdir or tempfile.mkdtemp(prefix="ncol_ltcg_")
+    os.makedirs(d, exist_ok=True)
+    more = [os.path.abspath(s) for s in with_srcs]
+    exp_list = list(exports)
+    built = {}
+
+    def _ltcg_tool(args, trace=True, extra_env=None):
+        src = args[-1]
+        obj = next(a[3:] for a in args if a.startswith("/Fo"))
+        asm = next((a[3:] for a in args if a.startswith("/Fa")), None)
+        cl = [a for a in args[:-1] if not a.startswith(("/FA", "/Fa", "/Fo"))]
+        rc, out, dll = c2ltcg.build([src] + more, cl, d if obj else os.path.dirname(obj),
+                                    exp_list, old_rt, trace=trace, extra_env=extra_env, asm=asm, gl=True)
+        built["dll"] = dll
+        return rc, out
+
+    c2trace.run_tool = _ltcg_tool
+    try:
+        hooks = ["@NColor@4" + spec, "@dop2_CodegenUpdate@4" + spec]
+        _, _, rc, out, text = c2trace.run_trace(os.path.abspath(main_src), hooks, list(cl_args or ["/O2"]), quiet=True)
+    finally:
+        c2trace.run_tool = old_rt
+        for k, prev in (("C2TRACE_ILRAW", old_raw), ("C2TRACE_ILSYMW", old_sym),
+                        ("C2TRACE_REMOTE", old_rem), ("CCACHE", old_cc)):
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+    if rc != 0 or not built.get("dll"):
+        raise RuntimeError("ncolil trace_ltcg_ncolor_pairs failed (rc=%d):\n%s" % (rc, out[-500:]))
+    return parse_trace_pairs(text, with_sym=with_sym), built["dll"]
+
+
+def eval_ltcg(main_src, with_srcs, build_ver, cl_args=None, exports=(), workdir=None, ltcg_ipra=True):
+    """Run `ncolsim` across a `/GL` + `link /LTCG` build and score predicted physical registers."""
+    pairs, dll = trace_ltcg_ncolor_pairs(
+        main_src, with_srcs, build_ver=build_ver, cl_args=cl_args, exports=exports, workdir=workdir, with_sym=True
+    )
+    regsets = infer_callee_clobbers(pairs, build_ver, ltcg=ltcg_ipra, exported_syms=exports)
+    rows = []
+    tot_ok = tot_all = 0
+    for fn, pre, post, _sp in pairs:
+        res = eval_function(fn, pre, post, build_ver, regsets=regsets.get(fn))
+        rows.append(res)
+        tot_ok += res["int_ok"] + res["xmm_ok"]
+        tot_all += res["int_tot"] + res["xmm_tot"]
+    return {"dll": dll, "pairs": len(pairs), "ok": tot_ok, "total": tot_all, "rows": rows, "regsets_tight": sorted(regsets)}
 
 
 def cmd_ilbench(argv):
