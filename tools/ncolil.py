@@ -40,6 +40,8 @@ MODERN_COPY_OPS = ncolsim.COPY_OPS + (
     "vmovsd",
     "vmovaps",
     "vmovapd",
+    "vmovups",
+    "vmovupd",
     "vmovdqa",
     "vmovdqu",
 )
