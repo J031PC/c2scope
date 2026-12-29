@@ -3,7 +3,7 @@
 were issued.  Doc: docs/c2/sched17.md (the map: work/port1700/sched_map.md).
 
 usage: c2sched17.py SRC --func F [--ready] [--check] [--predict] [--il] [--raw] [-- <cl args>]     (--c2 17.00)
-       c2sched17.py diff SRC [--func F] [--verbose] [--json OUT] [--keep DIR] [-- <cl args>]       (--c2 17.00/19.16/19.29)
+       c2sched17.py diff SRC [--func F] [--verbose] [--json OUT] [--keep DIR] [-- <cl args>]       (--c2 17.00/19.16/19.29/19.38)
        c2sched17.py EXPORT.json [--predict]          (an --export file: no compile)
   --check: replay every region with the model (tools/c2sched17.py simulate) against the traced issue order
   --predict: build each region's DAG, latencies, units and static priorities from its IL (predict_dag; the IL is
@@ -306,7 +306,7 @@ def _k8_row_info(op_name, mem_src=False, mem_dst=False):
 
 
 def diff_main(argv):
-    """Black-box IL-boundary scheduler diff (`@Schedule@8` -> `@Encode@4`) across x64 builds (17.00 / 19.16 / 19.29)."""
+    """Black-box IL-boundary scheduler diff (`@Schedule@8` -> `@Encode@4`) across x64 builds (17.00 / 19.16 / 19.29 / 19.38)."""
     import argparse, bisect, json, re, c2il
     ap = argparse.ArgumentParser(prog="c2sched17.py diff")
     ap.add_argument("src")
@@ -317,7 +317,7 @@ def diff_main(argv):
     argv, cl = c2trace.split_cl(argv)
     a = ap.parse_args(argv)
     if c2build.get("arch") != "x64":
-        sys.exit("c2sched17 diff: requires an x64 build (--c2 17.00 / 19.16 / 19.29)")
+        sys.exit("c2sched17 diff: requires an x64 build (--c2 17.00 / 19.16 / 19.29 / 19.38)")
     va, _opname_va, opcount = _opsched_k8_meta()
     _k8_table()
     spec = c2il.SPEC

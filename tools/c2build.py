@@ -77,7 +77,8 @@ ALIASES = {"14.00": DEFAULT, "14.00.50727.762": DEFAULT, "vs2005": DEFAULT,
            "19.16": "19.16.27054-x64", "19.16-x64": "19.16.27054-x64", "vs2017": "19.16.27054-x64",
            "vc15": "19.16.27054-x64", "vc141": "19.16.27054-x64", "27054": "19.16.27054-x64",
            "19.29": "19.29.30159-x64", "19.29-x64": "19.29.30159-x64", "vs2019": "19.29.30159-x64",
-           "vc16": "19.29.30159-x64", "vc142": "19.29.30159-x64", "30159": "19.29.30159-x64"}
+           "vc16": "19.29.30159-x64", "vc142": "19.29.30159-x64", "30159": "19.29.30159-x64",
+           "19.38": "19.38.33145-x64", "19.38-x64": "19.38.33145-x64", "33145": "19.38.33145-x64"}
 _cache = {}
 
 
@@ -174,7 +175,8 @@ class Unported(list):
             Unported._said.add(key)
             b = name()
             doc = "docs/c2/port-1916.md" if b.startswith("19.16") else (
-                "docs/c2/port-1929.md" if b.startswith("19.29") else "docs/c2/port-1700.md")
+                "docs/c2/port-1929.md" if b.startswith("19.29") else
+                "docs/c2/port-1938.md" if b.startswith("19.38") else "docs/c2/port-1700.md")
             sys.stderr.write("c2 %s: '%s' events are not ported to this build (%s); tools that "
                              "read them have no data\n" % (b, key, doc))
 
@@ -527,7 +529,10 @@ def setup(argv):
             for f in os.listdir(ex):
                 shutil.copy(os.path.join(ex, f), os.path.join(tc, "VC", "Bin", f))
         shutil.copytree(src_inc, os.path.join(tc, "VC", "INCLUDE"))
-        shutil.copytree(src_lib, os.path.join(tc, "VC", "LIB"))
+        if os.path.isdir(src_lib):       # compiling needs no libraries (a toolset downloaded without them)
+            shutil.copytree(src_lib, os.path.join(tc, "VC", "LIB"))
+        else:
+            os.makedirs(os.path.join(tc, "VC", "LIB"))
         if a.sal and os.path.isfile(os.path.join(a.sal, "sal.h")):
             shutil.copy(os.path.join(a.sal, "sal.h"), os.path.join(tc, "VC", "INCLUDE", "sal.h"))
         os.makedirs(os.path.join(tc, "SDK"))

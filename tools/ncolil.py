@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box IL-boundary NColor simulator & parity benchmark (17.00 / 19.16 / 19.29 x64).
+"""Black-box IL-boundary NColor simulator & parity benchmark (17.00 / 19.16 / 19.29 / 19.38 x64).
 
 Traces `@NColor@4` (pre-RA IL) and `@dop2_CodegenUpdate@4` (post-RA IL) with raw tuple/leaf/SYM words
 (`C2TRACE_ILRAW=15`, `C2TRACE_ILSYMW=11`), normalizes 19.16 / 19.29 SYM and AVX-512 register-table
@@ -30,6 +30,7 @@ OPREG_BY_BUILD = {
     "17.00.50727-x64": 0x4FB,
     "19.16.27054-x64": 0x6AA,
     "19.29.30159-x64": 0x70A,
+    "19.38.33145-x64": 0x7AA,
 }
 
 # Copy opcodes including 19.16/19.29 scalar double (`movsd`) and AVX2 (`vmov*`).
@@ -122,12 +123,14 @@ def normalize_raw_il(lines, build_ver):
             out.append(ln)
         elif k == "R":
             parts = ln.split()
+            addr = parts[1]
+            w = [int(x, 16) for x in parts[2:]]
+            if build_ver.startswith("19.38"):     # tuples and leaves have no leading vtable word: put a 0 back
+                w.insert(0, 0)
             if not in_leaf:
                 in_leaf = True
-                out.append(ln)
+                out.append("R " + addr + " " + " ".join("%x" % x for x in w))
             else:
-                addr = parts[1]
-                w = [int(x, 16) for x in parts[2:]]
                 if len(w) > 4:
                     kind = w[3] & 0xFF
                     if delta and opreg <= w[2] <= opreg + 8:
@@ -755,7 +758,7 @@ def trace_ncolor_pairs(src, cl_args=None, func=None, build_ver=None):
     import c2trace
     ver = build_ver or c2build.name()
     if ver not in OPREG_BY_BUILD:
-        sys.exit("ncolsim ilbench: supported on x64 NColor builds (17.00, 19.16, 19.29); got %s" % ver)
+        sys.exit("ncolsim ilbench: supported on x64 NColor builds (17.00, 19.16, 19.29, 19.38); got %s" % ver)
     il_spec = c2build.hooks("il_spec", None)
     if not il_spec:
         sys.exit("ncolsim ilbench: build %s has no il_spec hook" % ver)

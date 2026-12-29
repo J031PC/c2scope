@@ -20,18 +20,24 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertEqual(c2build.ALIASES.get(alias), "19.16.27054-x64")
         for alias in ("19.29", "19.29-x64", "vs2019", "vc16", "vc142", "30159"):
             self.assertEqual(c2build.ALIASES.get(alias), "19.29.30159-x64")
+        for alias in ("19.38", "19.38-x64", "33145"):
+            self.assertEqual(c2build.ALIASES.get(alias), "19.38.33145-x64")
         with mock.patch.dict(os.environ, {"C2_BUILD": "vs2017"}):
             self.assertEqual(c2build.name(), "19.16.27054-x64")
             self.assertEqual(c2build.cli_name(), "19.16")
         with mock.patch.dict(os.environ, {"C2_BUILD": "vs2019"}):
             self.assertEqual(c2build.name(), "19.29.30159-x64")
             self.assertEqual(c2build.cli_name(), "19.29")
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
+            self.assertEqual(c2build.name(), "19.38.33145-x64")
+            self.assertEqual(c2build.cli_name(), "19.38")
 
     def test_all_build_tables_pass_check_names(self):
         builds = sorted(f[:-5] for f in os.listdir(ROOT / "tools" / "c2builds") if f.endswith(".json"))
         self.assertIn("17.00.61030-x64", builds)
         self.assertIn("19.16.27054-x64", builds)
         self.assertIn("19.29.30159-x64", builds)
+        self.assertIn("19.38.33145-x64", builds)
         for b in builds:
             missing, stale = c2build.check_names(b, full=False)
             self.assertEqual(missing, {}, f"{b} missing hooked functions: {missing}")
@@ -112,6 +118,48 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertEqual(rn["584"], "fxmm0s")
             self.assertEqual(rn[exp["fcc"]], "fcc")
 
+    def test_1938_table(self):
+        with open(ROOT / "tools" / "c2builds" / "19.38.33145-x64.json", encoding="utf-8") as f:
+            t = json.load(f)
+        self.assertTrue(t["partial"])
+        self.assertTrue(t["gen17"])
+        self.assertEqual(t["arch"], "x64")
+        self.assertEqual(t["dll_build"], ["17.00-x86", "14.00"])
+        self.assertEqual(t["patch"]["cave_rva"], "6eb660")
+        self.assertEqual(t["patch"]["iat_loadlibrarya"], "a770dc")
+        self.assertEqual(t["patch"]["loadlib"], "w")
+        self.assertEqual(t["patch"]["nsec"], 5)
+        dll = t["dll"]
+        self.assertEqual(dll["tlsidx"], "106efa48")
+        self.assertEqual(dll["curfunctls"], "d3f0")
+        self.assertEqual(dll["opcount"], "7a5")
+        # tuples and leaves have no leading vtable word (19.29 values minus 4), and an
+        # ICONST's value is its first payload word (+0x20), not the second (+0x24)
+        self.assertEqual((dll["lnext"], dll["lop"], dll["lkind"], dll["lflg"]), ("0", "4", "8", "9"))
+        self.assertEqual((dll["lsrc"], dll["ldst"], dll["ltyw"]), ("2c", "30", "c"))
+        self.assertEqual((dll["lpay"], dll["licon"]), ("20", "20"))
+        self.assertEqual((dll["mem"], dll["lmd"], dll["lmb"], dll["lmi"], dll["lms"]), ("20", "34", "2c", "30", "18"))
+        self.assertEqual((dll["blk"], dll["lline"], dll["len"]), ("24", "1c", "20"))
+        self.assertEqual((dll["ext"], dll["brcc"], dll["fcoff"], dll["fc64"]), ("38", "b", "20", "1"))
+        self.assertEqual((dll["ehop"], dll["ulabop"]), ("881", "8a7"))
+        self.assertEqual((dll["snum"], dll["sname"], dll["skind"]), ("4", "8", "c"))
+        self.assertEqual((dll["cfname"], dll["snstr"], dll["ssrn"]), ("c", "c", "c"))
+        for forbidden_hook in ("ncol", "ncol_state", "ncol_pref", "slots", "symkeys", "constfold"):
+            self.assertNotIn(forbidden_hook, t["hooks"])
+        self.assertNotIn("force", t)
+        self.assertNotIn("probes", t)
+        # the TileAllocator probes used while porting are not hooks of the port
+        for probe in ("@TA_Allocate", "@TA_Color", "@TA_GetReg"):
+            self.assertNotIn(probe, t["functions"])
+        rn = t["regnames"]
+        self.assertEqual(len(rn), 450)
+        self.assertEqual(rn["1"], "rax")
+        self.assertEqual(rn["200"], "xmm0")
+        self.assertEqual(rn["436"], "mxcsr")
+        self.assertEqual(rn["439"], "cc")
+        self.assertEqual(rn["450"], "fcc")
+        self.assertTrue((ROOT / "docs" / "c2" / "port-1938.md").exists())
+
     def test_1700_baseline_table_untouched(self):
         with open(ROOT / "tools" / "c2builds" / "17.00.61030-x64.json", encoding="utf-8") as f:
             t17 = json.load(f)
@@ -180,7 +228,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
             ("c2trace.py", ["scratch", "--func", "f", dummy_src], "NColor"),
             ("roundtrip.py", [dummy_src], "lift2il64.py"),
         ]
-        for ver in ("19.16", "19.29"):
+        for ver in ("19.16", "19.29", "19.38"):
             for script, args, needle in cases:
                 with self.subTest(ver=ver, script=script, arg=args[0]):
                     p = subprocess.run(
@@ -376,6 +424,18 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual(t0["leafsym"][0][4], 0x51243F0)  # root -> x[4]
         self.assertEqual(t0["leafsym"][0][10], 8)  # size preserved
 
+        # 19.38 raw records have no leading vtable word: normalize puts a 0 back and
+        # shifts OPREG (0x7aa) to the 17.00 number (0x4fb)
+        raw_1938 = [
+            "I 100 mov 1 0 | k:2008 <- [cur:1008+16]:2008 cur:1008",
+            "R 100 200 13a 1010c 62008 0 0 0 1 0 0 0 101 102 0",
+            "R 102 0 7aa 10001 62008 0 0 10 0 51243f0 0 0 0 0 0",
+            "S 51243f0 62008 b 5167ce4 20804 0 51243f0 5124570 0 0 8 0",
+        ]
+        norm38 = ncolil.normalize_raw_il(raw_1938, "19.38.33145-x64")
+        leaf38 = [x for x in norm38 if x.startswith("R 102")][0].split()
+        self.assertEqual((leaf38[2], leaf38[4]), ("0", "4fb"))
+
         # End-to-end offline eval_function parity check on a minimal 19.29 pre/post IL pair
         pre_1929 = [
             "B 10",
@@ -449,6 +509,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
             "17.00": (0x10012788, 0x100226E8, 0x4F6),
             "19.16": (0x1006B330, 0x10069078, 0x6A5),
             "19.29": (0x100E5C70, 0x100E28B8, 0x705),
+            "19.38": (0x100FA738, 0x100F63B0, 0x7A5),
         }
         for ver, exp in expected.items():
             with mock.patch.dict(os.environ, {"C2_BUILD": ver}):

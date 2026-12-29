@@ -148,7 +148,7 @@ def absent_hooks():
 def hooks():
     if "ncol" not in (c2build.get("hooks") or {}):
         b = c2build.name()
-        if b.startswith(("19.16", "19.29")):
+        if b.startswith(("19.16", "19.29", "19.38")):
             sys.exit("c2ncol: build %s has no internal NColor candidate-loop hooks (35 internal ncolor.obj functions "
                      "are static/internal linkage with no public PDB symbols; use `c2trace.py il --c2 %s --at "
                      "@NColor@4,@dop2_CodegenUpdate@4` for pass-level NColor IL diffs)" % (b, c2build.cli_name()))

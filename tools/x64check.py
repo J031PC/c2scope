@@ -239,7 +239,7 @@ def run_cl(args, cwd):
             import msvc
             margs = [os.path.join(cwd, a) if not a.startswith(("/", "-")) and not os.path.isabs(a) else a for a in args]
             return msvc.run("cl", margs, capture=True)
-        raise SystemExit("x64check: set C2_CL64 to the x64 compiler command (or pass --c2 <x64-build>, e.g. 17.00, 19.16, 19.29)")
+        raise SystemExit("x64check: set C2_CL64 to the x64 compiler command (or pass --c2 <x64-build>, e.g. 17.00, 19.16, 19.29, 19.38)")
     p = subprocess.run(cl_argv(cmd) + args, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT)
     return p.returncode, p.stdout.decode("utf-8", "replace")

@@ -52,7 +52,7 @@ usage: ncolsim.py prio   EXPORT.json [EXPORT.json ..]      the priority formula 
        ncolsim.py ilbench SRC [--c2 BUILD] [--func F] [--show N] [-- <cl args>]
                                                            black-box IL-boundary NColor simulation & parity check
                                                            (@NColor@4 pre-RA IL -> ncolsim -> @dop2_CodegenUpdate@4
-                                                           post-RA ground truth; works on 17.00, 19.16, 19.29 x64)
+                                                           post-RA ground truth; works on 17.00, 19.16, 19.29, 19.38 x64)
 
 EXPORT.json: `tools/c2ncol.py SRC --export FILE -- FLAGS` (candidates with appearances and ranges, the liveness
 arrays, the initial availability lists of rax..r15).
