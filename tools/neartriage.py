@@ -1203,8 +1203,10 @@ def _next_step(res, ctx):
                              "this build)" % (u, S, F, FL),
                 "issue-order": "%sc2trace.py il %s --func %s --at @Schedule@8,@Encode@4 -- %s   (c2sched_x64 is not "
                                "ported to this build)" % (u, S, F, FL),
-                "slots": "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2slots is not ported to "
-                         "this build)" % (u, S, F, FL),
+                "slots": ("%sc2slots.py %s --func %s -- %s" % (u, S, F, FL)
+                          if "slots" in (c2build.get("hooks") or {}) else
+                          "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2slots is not ported to "
+                          "this build)" % (u, S, F, FL)),
                 "frame-size": "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s" % (u, S, F, FL),
                 "tail-merge": "%sc2trace.py il %s --func %s --at @FgDoLateFlowOpts@8,@Encode@4 -- %s" % (u, S, F, FL),
                 "block-order": "%sc2trace.py il %s --func %s --at @FgCodeMotion@4,@Encode@4 -- %s" % (u, S, F, FL),

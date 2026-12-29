@@ -2265,7 +2265,29 @@
    "@dop2_EncodeAndRelated@4",
    "@EncEmitFunc@4"
   ],
-  "il_spec": "=te1e4>0>0>0xc$,te1e4>0>8>0>0x1c%"
+  "il_spec": "=te1e4>0>0>0xc$,te1e4>0>8>0>0x1c%",
+  "slots": [
+   "1012aab6=te1e4>0>0>0xc$,s1,ecx>0x10,ecx>0x44,s2",
+   "1012aba8={SYM:ebx},ebx>8>0x32,ebx>8>0x18",
+   "1012abff={LOD:edx}",
+   "1012ac56=ebp>-0x14,ebp>-0xc,edi>0xc",
+   "1012acdc=ebp>-0x14,{SYM:ebx}",
+   "1012acfe={LOD:edx}",
+   "101f8f08={SYM:s1},ecx>0x40,ecx>0x44",
+   "101f8f34=ebp>-0x10,edi>0x24",
+   "101f9111=ebp>-0x10",
+   "101f912f={LOD:esi}",
+   "101f8fcd={LOD:s1}",
+   "101f9370=eax",
+   "101f927f=eax",
+   "1012ad40=ebp>-0x10,ebp>-0x18",
+   null,
+   "1012ad95=edi>0x40,ebp>-0x10,edi>0x44,esi>0x68,esi>0xfc,tb10>0>0xfd8,te22c>0,esi>0x48",
+   "1012adf0=ebp>-0x1c,esi",
+   "1012ae84=esi,esi>0x40,ebx",
+   "1022d777=te1e4>0>0>0xc$,esi>0xb0,ebx,eax,esi>0xc4,esi>0x7c,esi>0x80,t12268>0,esi>0x58,esi>0x48,esi>0xfc,esi>0x100",
+   "101f475e=ecx>0>0xc$,ecx>0x70"
+  ]
  },
  "image_base": "10000000",
  "kinds": {
@@ -2996,6 +3018,40 @@
   "97": "tr1",
   "98": "tr2",
   "99": "tr3"
+ },
+ "slots": {
+  "alloca_bits": [
+   262144,
+   131072
+  ],
+  "argarea": true,
+  "capdef": 16,
+  "gs_join_probe": true,
+  "gsbit": 262144,
+  "palign": true,
+  "regsym_stride": 96,
+  "sbv": {
+   "bits": 64,
+   "next": 0,
+   "words": 4
+  },
+  "size_over_80": true,
+  "sort": "stdsort",
+  "sorted": [
+   "ncol",
+   "T",
+   "nparams",
+   "pad",
+   "fflags",
+   "gsopt",
+   "alloc",
+   "cap"
+  ],
+  "sym": "{x},{x}>0x40,{x}>0x24,{x}>0x3c,{x}>0xc,{x}>4,{x}>8>0xc$,{x}>0x30,{x}>0,{x}>8>0x28",
+  "tround": 16,
+  "undo": false,
+  "up": true,
+  "v13": false
  },
  "tls": {
   "_CurFunc": "e1e4"

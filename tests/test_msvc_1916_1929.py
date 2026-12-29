@@ -96,9 +96,17 @@ class Msvc1916And1929Tests(unittest.TestCase):
             for force_flag in ("fqtls", "fwl17", "flim"):
                 self.assertNotIn(force_flag, dll)
 
-            # Unported 17.00 deep hooks / force / probes must stay absent
-            for forbidden_hook in ("ncol", "ncol_state", "ncol_pref", "slots", "symkeys", "constfold"):
+            # Unported 17.00 deep hooks / force / probes must stay absent (19.29 has slots ported)
+            forbidden = ("ncol", "ncol_state", "ncol_pref", "symkeys", "constfold") if ver.startswith("19.29") else \
+                ("ncol", "ncol_state", "ncol_pref", "slots", "symkeys", "constfold")
+            for forbidden_hook in forbidden:
                 self.assertNotIn(forbidden_hook, t["hooks"])
+            if ver.startswith("19.29"):
+                self.assertIn("slots", t["hooks"])
+                self.assertEqual(len(t["hooks"]["slots"]), 20)
+                self.assertIsNone(t["hooks"]["slots"][14])
+                self.assertEqual(t["slots"]["sort"], "stdsort")
+                self.assertTrue(t["slots"]["size_over_80"])
             self.assertNotIn("force", t)
             self.assertNotIn("probes", t)
 
@@ -244,6 +252,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
             for script, args, needle in cases:
                 if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py"):
                     continue  # c2ncol and c2sched_x64 are ported on 19.38
+                if ver == "19.29" and script == "c2slots.py":
+                    continue  # c2slots is ported on 19.29
                 with self.subTest(ver=ver, script=script, arg=args[0]):
                     p = subprocess.run(
                         [sys.executable, "-B", str(ROOT / "tools" / script), "--c2", ver] + args,
@@ -3514,6 +3524,54 @@ class Msvc1916And1929Tests(unittest.TestCase):
         )
         src_live, _ = L.unit(_TlsImg(c_grd_live), 0x140001000, len(c_grd_live))
         self.assertIn("g_140005020", src_live)
+
+    def test_r10c_c2slots_1929_table_rules(self):
+        import c2slots
+        # 1. lod_bits next=0 node layout ([next, base, lo, hi]) vs 17.00 next=12 ([base, lo, hi, next])
+        bits_1929, tr_1929 = c2slots.lod_bits([[0, 64, 0b101, 0b10]], {"bits": 64, "next": 0, "words": 4})
+        self.assertEqual(bits_1929, {64, 66, 97})
+        self.assertFalse(tr_1929)
+        bits_1700, tr_1700 = c2slots.lod_bits([[64, 0b101, 0b10, 0]], {"bits": 64, "next": 12, "words": 4})
+        self.assertEqual(bits_1700, {64, 66, 97})
+        self.assertFalse(tr_1700)
+
+        # 2. size_over_80 skips the 2x limit only when BOTH element and colour are > 0x80
+        elems = {
+            0: {"idx": 0, "size": 64, "uses": 10, "param": False, "never": False, "align": 4, "gs": 0, "lod": [2, 3]},
+            1: {"idx": 1, "size": 200, "uses": 5, "param": False, "never": False, "align": 4, "gs": 0, "lod": [2, 3]},
+            2: {"idx": 2, "size": 200, "uses": 10, "param": False, "never": False, "align": 4, "gs": 0, "lod": [0, 1]},
+            3: {"idx": 3, "size": 500, "uses": 5, "param": False, "never": False, "align": 4, "gs": 0, "lod": [0, 1]},
+        }
+        base_fn = {"npc": 0, "ebp": False, "nparams": 0, "gs": 0, "gscopies": 0, "alloc": 0, "cap": 16,
+                   "tround": 16, "undo": False, "up": True, "palign": True}
+        m_new = c2slots.Model(elems, {i: elems[i]["lod"] for i in elems}, dict(base_fn, size_over_80=True), 4).run([0, 1, 2, 3])
+        m_old = c2slots.Model(elems, {i: elems[i]["lod"] for i in elems}, dict(base_fn, size_over_80=False), 4).run([0, 1, 2, 3])
+        self.assertEqual(len(m_new["cols"]), 3)  # (200+500) share; (64+200) does not
+        self.assertEqual(len(m_old["cols"]), 4)  # old rule also splits 500 from 200
+
+        # 3. stdsort vs qsort produces exact MSVC std::sort ordering for > 32 colours
+        big_elems = {
+            i: {"idx": i, "size": 16, "uses": (i % 7) + 1, "param": False, "never": False,
+                "align": 4, "gs": 0, "lod": [j for j in range(40) if j != i]}
+            for i in range(40)
+        }
+        r_std = c2slots.Model(big_elems, {i: big_elems[i]["lod"] for i in big_elems},
+                              dict(base_fn, sort="stdsort"), 40).run(list(range(40)))
+        r_qs = c2slots.Model(big_elems, {i: big_elems[i]["lod"] for i in big_elems},
+                             dict(base_fn, sort="qsort"), 40).run(list(range(40)))
+        # Both must be non-increasing by 1000*uses//size, while tie order differs between std::sort and qsort
+        keys_std = [1000 * c["uses"] // c["size"] for c in r_std["cols"]]
+        self.assertEqual(keys_std, sorted(keys_std, reverse=True))
+        self.assertNotEqual([c["created"] for c in r_std["cols"]], [c["created"] for c in r_qs["cols"]])
+
+        # 4. build_info exposes 19.29 regsym_stride and alloca_bits
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+            info = c2slots.build_info()
+            self.assertEqual(info["regsym_stride"], 0x60)
+            self.assertEqual(info["alloca_bits"], [0x40000, 0x20000])
+            self.assertEqual(info["sbv"]["next"], 0)
+            self.assertTrue(info["rules"]["size_over_80"])
+            self.assertEqual(info["rules"]["sort"], "stdsort")
 
 
 if __name__ == "__main__":
