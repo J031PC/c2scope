@@ -2744,6 +2744,74 @@ def sched17_alias_il_tests():
           (False, True, True, None))
 
 
+def sched17_1938_tests():
+    """tools/c2sched17.py on cl 19.38 x64 (docs/c2/port-1938.md): tests/data/sched17/1938/*.json.gz are
+    `c2sched17.py --il --export` of tests/data/ncol's c1, sum and xmm/xmm.c under --c2 19.38 /O2 (Atom default).
+    Offline: the 19.38 facts are in the export (fusion on every region, raw_opc/widen per node, kill sets
+    translated to the 17.00 model's register families, opcode remap); the replay holds macro-fusion on Atom and
+    the prediction from the IL reproduces the traced DAG (opcode remap fallback, kill translation, partial-vector
+    anti-edge root widening)."""
+    import gzip, io, contextlib, tempfile
+    os.environ.setdefault("C2_BUILD", "14.00")
+    import c2sched17 as S
+    check("sched17 19.38: register-set kill ids -> the 17.00 model families",
+          [S._kill_reg_1938(r) for r in (1, 120, 126, 135, 136, 151, 152, 183, 184, 199, 200, 231,
+                                         104, 111, 424, 427, 439)],
+          [1, 112, 118, 127, 616, 631, 112, 631, 112, 127, 112, 631, 500, 507, 520, 523, 439])
+    d = tempfile.mkdtemp()
+    paths = {}
+    for n in ("c1", "sum", "xmm"):
+        p = os.path.join(d, n + ".json")
+        with open(p, "wb") as f:
+            f.write(gzip.open(os.path.join(HERE, "tests", "data", "sched17", "1938", n + ".json.gz")).read())
+        paths[n] = p
+    fns = []
+    for n in ("c1", "sum", "xmm"):
+        fns += S.load_export(paths[n])
+    xm = {f["func"]: f for f in S.load_export(paths["xmm"])}
+    k = xm["f_keep"]["regions"][0]["kill"]
+    remapped = {(n.get("raw_opc"), n["opc"]) for f in fns for r in f["regions"] for n in r["nodes"]}
+    widen = {(n.get("raw_opc"), bool(n.get("widen"))) for f in fns for r in f["regions"] for n in r["nodes"]}
+    check("sched17 19.38: fixtures are Atom regions with fusion, remapped opcodes, widen flags and translated kills",
+          (len(fns), sum(len(f["regions"]) for f in fns), sorted({f.get("model") for f in fns}),
+           all(r.get("fusion") for f in fns for r in f["regions"]),
+           (256, 255) in remapped, (360, 359) in remapped, (2201, 0) in remapped,
+           any(w for _, w in widen), any(not w for _, w in widen), (360, False) in widen, (276, True) in widen,
+           all(x in k["13"] for x in (500, 507, 113, 117, 520, 523)),
+           not any(x in k["13"] for x in list(range(104, 112)) + list(range(424, 428)))),
+          (13, 57, ["atom"], True, True, True, True, True, True, True, True, True, True))
+    with contextlib.redirect_stdout(io.StringIO()):
+        got = S.check(fns, 0)
+    check("sched17 19.38: every region issued in the model's order (Atom replay with the macro-fusion hold)", got,
+          (57, 57))
+    rb = S.rust_engine()
+    if rb:
+        same = True
+        for n in ("c1", "sum", "xmm"):
+            r = subprocess.run([rb, "sched17", "check", paths[n]], capture_output=True, text=True)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                S.check(S.load_export(paths[n]), 0)
+            same = same and r.returncode == 0 and r.stdout == buf.getvalue()
+        check("sched17 19.38: the Rust engine prints the Python replay result (fusion hold)", same, True)
+        import schedwant as SW, types
+        f = next(f for f in fns if any(r.get("fusion") and len(r["sel"]) >= 8 for r in f["regions"]))
+        r = next(r for r in f["regions"] if r.get("fusion") and len(r["sel"]) >= 8)
+        reg = SW.Region17(S, r, f.get("model", "atom"), S.fn_alias_info(f))
+        req = SW.rust_request(reg, reg.order, types.SimpleNamespace(depth=1, top=1, edges=False))
+        check("sched17 19.38: the Rust sched want request carries the fusion hold", req.get("fusion"), True)
+    if not S.have_c2_1700():
+        print("  sched17 19.38 predict: skipped (reads OpSchedInfoAtom from the 17.00 c2.dll, which is not set up here)")
+        return
+    c, bad = S.compare_dag(fns)
+    check("sched17 19.38 predict: traced edges, DAG exact, node fields and issue order from the IL (Atom)",
+          (c["regions"], c["edges both"], c["edges traced"], c["edges predicted"], c["edges same type+lat"],
+           c["dag exact"], c["nodes"], c["lat"], c["unit"], c["height"], c["static"],
+           c["order predicted dag"], c["order traced dag"]),
+          (57, 676, 676, 676, 676, 57, 390, 390, 390, 390, 390, 57, 57))
+    check("sched17 19.38 predict: no differing region", [(x[0], x[1]) for x in bad], [])
+
+
 def sched17_schedwant_tests():
     """schedwant.py on the x64 scheduler (C2_BUILD=17.00 K8/Atom, 19.38 Atom; docs/c2/sched.md, sched17.md 6.3): our own compile of
     tests/data/sched17/schedwant17b.c is the original, schedwant17.c the same function with q[0] = y above the
@@ -3029,6 +3097,7 @@ sched17_tests()
 sched17_predict_tests()
 sched17_atom_tests()
 sched17_alias_il_tests()
+sched17_1938_tests()
 sched17_schedwant_tests()
 ncolsim_il_tests()
 ncolsim_ilmodel_tests()

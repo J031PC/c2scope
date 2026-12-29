@@ -126,9 +126,11 @@ struct Pe {
     live: bool,
 }
 
-/// c2sched17.simulate(region, issue_rate, traced_bonus, breaks, model) -> lexical indices (None: a node is None)
-pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str) -> Option<Vec<i64>> {
+/// c2sched17.simulate(region, issue_rate, traced_bonus, breaks, model, fusion) -> lexical indices (None: a node
+/// is None). fusion: the macro-fusion hold stays on under the Atom model (19.38; 17.00 disables it for Atom).
+pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str, fusion: bool) -> Option<Vec<i64>> {
     let atom = model == "atom";
+    let hold = !atom || fusion;
     let issue_rate = if atom { 2 } else { issue_rate };
     if sel.is_empty() || sel.iter().any(|s| s.node.is_none()) {
         return None;
@@ -290,7 +292,7 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
                 // held(n): SchmdShouldDelayForMacroFusion; inc / dec / add / sub / and write src1, so one that writes
                 // memory (flag 0x08) never fuses and is not held for the branch; then the operand forms and the
                 // branch's condition code (fusible)
-                if !atom && FUSIBLE.contains(&s.op.as_str()) && s.flags & 8 == 0 && s.succ.len() == 1 {
+                if hold && FUSIBLE.contains(&s.op.as_str()) && s.flags & 8 == 0 && s.succ.len() == 1 {
                     let to = s.succ[0].0;
                     if jcc.contains(&to) && *npred.get(&to).unwrap_or(&0) != 1 && fusible(s, by[&to].cc) {
                         continue;
@@ -417,7 +419,7 @@ mod tests {
             sel(4, "dec", 0x800000, dec_flags, vec![(5, 1)]),
             sel(5, "_jcc", 0x10, 0x20, vec![]),
         ];
-        assert_eq!(simulate(&region(0), 3, false, true, "k8"), Some(vec![1, 3, 2, 4, 5]));
-        assert_eq!(simulate(&region(0xc), 3, false, true, "k8"), Some(vec![1, 3, 4, 2, 5]));
+        assert_eq!(simulate(&region(0), 3, false, true, "k8", false), Some(vec![1, 3, 2, 4, 5]));
+        assert_eq!(simulate(&region(0xc), 3, false, true, "k8", false), Some(vec![1, 3, 4, 2, 5]));
     }
 }

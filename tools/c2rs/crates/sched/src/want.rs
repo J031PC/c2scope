@@ -39,6 +39,7 @@ pub struct R17 {
     pub sel: Vec<(i64, Sel, i64)>,
     pub nn: i64,
     pub model: String,
+    pub fusion: bool,
 }
 
 impl R17 {
@@ -94,7 +95,7 @@ impl R17 {
             out.push(x);
         }
         out.sort_by_key(|x| x.lex);
-        (simulate(&out, 3, false, true, &self.model).unwrap_or_default(), prio)
+        (simulate(&out, 3, false, true, &self.model, self.fusion).unwrap_or_default(), prio)
     }
 }
 
@@ -145,7 +146,8 @@ pub fn analyse(req: &Value, out: &mut String) -> Result<(), Fail> {
     if is64 {
         let sel = req["sel"].as_array().cloned().unwrap_or_default().iter()
             .map(|x| (int(x.get("lex")).unwrap_or(0), Sel::from_value(x), int(x.get("flags")).unwrap_or(0))).collect();
-        reg = Reg::X64(R17 { sel, nn: int(req.get("nn")).unwrap_or(0), model: req["model"].as_str().unwrap_or("k8").to_string() });
+        reg = Reg::X64(R17 { sel, nn: int(req.get("nn")).unwrap_or(0), model: req["model"].as_str().unwrap_or("k8").to_string(),
+                              fusion: req.get("fusion").and_then(|v| v.as_bool()).unwrap_or(false) });
     } else {
         let mut n = HashMap::new();
         for nd in req["nodes"].as_array().cloned().unwrap_or_default() {

@@ -865,7 +865,8 @@ Every model test in the scheduler (`xref.py 398` / `11c48`) **[C]**:
 | weights W (0x10006194 + 18) | W[4] = 3 | W[4] = 25; the static terms are the same |
 
 `SchSelectInstrs` itself has no model test: the skip rules of 1.6 step 3 hold, with `SchAtomGetFuncUnit` through
-the pointer TLS+0x11c44, `d = max(busy[unit], 0)` of the node's own unit, and the macro-fusion test always false.
+the pointer TLS+0x11c44, `d = max(busy[unit], 0)` of the node's own unit, and the macro-fusion test always false on
+17.00 (cl 19.38's Atom build keeps it on: port-1938.md).
 
 ### 7.1 OPSCHEDINFO Atom: latency, throughput, port **[C]**
 
@@ -1001,7 +1002,8 @@ does not apply the operand rewrite.
 ### 7.4 Replay and prediction (`c2sched17.py`, model "atom")
 
 `simulate(region, model="atom")`: issue rate 2, `SchAtomPairing` at the start of each cycle (dyn never reset), the
-unit test of `SchAtomGetFuncUnit` including the pairing test for slot 1, no macro-fusion hold, busy = max(busy,
+unit test of `SchAtomGetFuncUnit` including the pairing test for slot 1, no macro-fusion hold (17.00; cl 19.38 keeps
+the hold on its Atom model, `hold=True`/region `fusion`, port-1938.md), busy = max(busy,
 throughput) for real opcodes; ports and throughputs from OpSchedInfoAtom and the callbacks (`atom_port`,
 `atom_throughput`, `atom_latency`, from a tuple view: the issue probe now also logs the tuple's type word and the
 type / value words of its first four sources and two destinations, fields 17..20). `predict_dag(region,

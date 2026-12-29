@@ -39,18 +39,24 @@ _OPC38 = None
 
 
 def _opc_1938(opc):
-    """19.38 tuple opcode -> the 17.00 opcode with the same name (k-th occurrence in both tables): the scheduler's
-    model tables and the callback rules are written in 17.00 opcode numbers. Unmapped (new) opcodes become 0, so
-    prediction disagrees with the trace and the caller falls back to the traced DAG."""
+    """19.38 tuple opcode -> a 17.00 opcode with the same scheduler model row: the model tables and callback rules
+    are written in 17.00 opcode numbers. 19.38's name table has duplicates (two movsd / movss / movd / movq,
+    pslld, unpcklps, ...) and renamed entries (17.00 movsdx is 19.38 movsd): after the k-th same-name occurrence,
+    an extra occurrence takes the 17.00 opcode `_name` or the same name whose OpSchedInfoAtom row is equal, and
+    movsd maps to movsdx / _movsd by row. Ambiguous or new opcodes become 0, so prediction disagrees with the trace
+    and the caller falls back to the traced DAG."""
     global _OPC38
     if _OPC38 is None:
         import struct, pefile, json
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         empty_key = "__proto__"
+        ATOM38, ATOM17 = 0x1006ca68, 0x10023ac0    # OpSchedInfoAtom in 19.38.33145-x64 / 17.00.61030-x64
 
-        def names(path, va, count):
+        def image(path):
             pe = pefile.PE(path, fast_load=True)
-            img, base = pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase
+            return pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase
+
+        def names(img, base, va, count):
             out = []
             for i in range(count):
                 p = struct.unpack_from("<I", img, va - base + 4 * i)[0]
@@ -60,28 +66,97 @@ def _opc_1938(opc):
                 else:
                     out.append(empty_key)
             return out
+
+        def rows(img, base, va, n):
+            if not 0 < va - base < len(img):
+                return [None] * n
+            return [struct.unpack_from("<III", img, va - base + 12 * i) if va - base + 12 * i + 12 <= len(img)
+                    else None for i in range(n)]
+
         t38 = c2build.table() or {}
         t17 = json.load(open(os.path.join(here, "tools", "c2builds", "17.00.61030-x64.json")))
-        n38 = names(c2build.orig_c2(), int(t38["dll"]["opname"], 16), int(t38["dll"]["opcount"], 16))
+        im38, b38 = image(c2build.orig_c2())
+        n38 = names(im38, b38, int(t38["dll"]["opname"], 16), int(t38["dll"]["opcount"], 16))
         c17 = [os.path.join(here, "work", "vs2012", "bin", "c2_x64_1700.dll"),
                os.path.join(here, "work", "toolchain", "c2-17.00.61030-x64", "VC", "Bin", "c2.dll")]
         p17 = next((c for c in c17 if os.path.exists(c)), None)
         if p17 is None:
             _OPC38 = {}
         else:
-            n17 = names(p17, int(t17["dll"]["opname"], 16), int(t17["dll"]["opcount"], 16))
+            im17, b17 = image(p17)
+            n17 = names(im17, b17, int(t17["dll"]["opname"], 16), int(t17["dll"]["opcount"], 16))
+            r38 = rows(im38, b38, ATOM38, len(n38))
+            r17 = rows(im17, b17, ATOM17, len(n17))
             from collections import defaultdict
             occ17 = defaultdict(list)
             for i, nm in enumerate(n17):
                 occ17[nm].append(i)
+
+            def find17(nm, row):
+                c = {j for j in occ17.get(nm, []) if r17[j] == row}
+                return c.pop() if len(c) == 1 else 0
+
+            alias = {"movsd": ("movsdx", "_movsd")}   # 19.38 renamed 17.00's movsdx / _movsd
             seen = defaultdict(int)
             m = {}
             for i, nm in enumerate(n38):
                 k = seen[nm]
                 seen[nm] += 1
-                m[i] = occ17[nm][k] if k < len(occ17[nm]) else 0
+                if nm in alias:
+                    m[i] = find17(alias[nm][k], r38[i]) if k < len(alias[nm]) else 0
+                elif k < len(occ17[nm]):
+                    m[i] = occ17[nm][k]
+                else:
+                    m[i] = find17(nm, r38[i]) or find17("_" + nm, r38[i])
             _OPC38 = m
     return _OPC38.get(opc, 0)
+
+
+_C2_38 = {}
+
+
+def _widen_1938(opc):
+    """19.38 DagBuildGraph 0x102b2f1a / 0x102b35dc: for a destination register SYM whose class bits are 0xe000 /
+    0xf000 / 0x10000 (vector partial/full registers), the anti-edge check (destination against stored uses, 2b2f42)
+    replaces it by its root SYM when the per-opcode word at 0x100890f0 + 8*opcode lacks bit 0x100000.  True/output
+    edges and the stored definitions keep the partial SYM. -> True when that root replacement applies."""
+    if "widen" not in _C2_38:
+        import struct, pefile
+        pe = pefile.PE(c2build.orig_c2(), fast_load=True)
+        img = pe.get_memory_mapped_image()
+        tab = 0x890f0
+
+        def f(op):
+            o = tab + 8 * op
+            if op < 0 or o + 8 > len(img):
+                return False
+            return (struct.unpack_from("<Q", img, o)[0] & 0x100000) == 0
+
+        _C2_38["widen"] = f
+    return _C2_38["widen"](opc)
+
+
+def _kill_reg_1938(r):
+    """A bit in a 19.38 register set (SparseBitVector, DagAddRegsetDef) -> the driven 17.00 model's register
+    number: a zmm/ymm/xmm 512-bit root is vector family 112+N (17.00 ymmN, size 256; 19.38 has zmm0..31, 17.00's
+    model only 16 classes, so zmm16..31 get unique synthetic ids), k0..7 and bnd0..3 get synthetic ids that cannot
+    overlap GP/vector/mmx registers."""
+    if 120 <= r <= 151:      # zmm0..31
+        n = r - 120
+        return 112 + n if n < 16 else 600 + n
+    if 152 <= r <= 183:      # ymm0..31
+        n = r - 152
+        return 112 + n if n < 16 else 600 + n
+    if 184 <= r <= 199:      # ymm0h..ymm15h
+        return 112 + (r - 184)
+    if 200 <= r <= 231:      # xmm0..31
+        n = r - 200
+        return 112 + n if n < 16 else 600 + n
+    if 104 <= r <= 111:      # k0..k7
+        return 500 + (r - 104)
+    if 424 <= r <= 427:      # bnd0..bnd3
+        return 520 + (r - 424)
+    return r
 
 
 def hooks(ready, il=False):
@@ -274,6 +349,8 @@ def parse(text):
         if kind == KILL and th in graph:
             lo, hi = pairs(v[1]), pairs(v[2])
             regs = [b + i for (b, w), (_, w2) in zip(lo, hi) for i in range(64) if (w | w2 << 32) >> i & 1]
+            if is_1938():
+                regs = [_kill_reg_1938(r) for r in regs]
             graph[th]["kill"].append((int(v[0], 16) & 0xffff, regs))
             continue
         if kind == GRAPH:
@@ -283,10 +360,14 @@ def parse(text):
             hx = lambda x: int(x, 16)
             kd = hx(v[1])
             hq = lambda x: int(x, 16) if x not in ("?", "") else None
-            lastnode[th] = dict(opc=(_opc_1938(hx(v[0])) if is_1938() else hx(v[0])),
+            raw0 = hx(v[0])
+            lastnode[th] = dict(opc=(_opc_1938(raw0) if is_1938() else raw0),
                                 kind=kd & 0xff, tflags=kd >> 8 & 0xff, cc=kd >> 24 & 0x1f,
                                 type=hx(v[2]) & 0xffff, node=hx(v[3]), lex=hx(v[4]) & 0xffff,
                                 src=leafwords(v[5]), dst=leafwords(v[6]), il=None)
+            if is_1938():
+                lastnode[th]["raw_opc"] = raw0
+                lastnode[th]["widen"] = _widen_1938(raw0)
             if len(v) > 9:     # leaf +0x24 / +0x28 words; SYM kind / flags of src 0..2, dst 0..1
                 lastnode[th]["src2"] = pairs(v[8])
                 lastnode[th]["dst2"] = pairs(v[9])
@@ -311,7 +392,7 @@ def parse(text):
                 cur[th]["model"] = "atom" if ((mv != 0) if is_1938() else (mv & 0x40)) else "k8"
             fns.append(cur[th])
         elif th in cur and kind == REGION:
-            reg[th] = dict(sel=[], ready=[])
+            reg[th] = dict(sel=[], ready=[], fusion=is_1938())
             if th in graph:      # the IL of this region's DAG (the graph SchSchedGraph is given was built last)
                 g = graph.pop(th)
                 reg[th]["nodes"] = g["nodes"]
@@ -629,9 +710,13 @@ def rust_engine():
 
 def load_export(path):
     import json
-    fns = json.load(open(path))["functions"]
+    d = json.load(open(path))
+    fns = d["functions"]
+    fusion = str(d.get("c2", "")).startswith("19.38")
     for f in fns:
         for r in f["regions"]:
+            if fusion:
+                r["fusion"] = True
             for x in r["sel"]:
                 x["succ"] = [tuple(e) for e in x["succ"]]
     return _sel_cc(fns)
@@ -692,16 +777,19 @@ def fusible(s, cc=None):
     return cc is None or 1 <= cc <= FUSE_CC[op]
 
 
-def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8"):
+def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8", hold=None):
     """The order SchSchedGraph issues the region's nodes in, from the traced DAG (successor edges, latencies,
     static priorities, units) by the rules of docs/c2/sched17.md 1.6 / 1.8. Decoder pairing (+8) is taken from the
     trace (dyn - static at issue). breaks: also the breakable dependences (6.x): an edge whose latency word has a
     break kind (bits 16..20) does not hold its consumer back (ready when npred == nbreak), is broken (removed) when
     the consumer issues first, and a node waits while a producer of an anti break (kind >= 0x10) could issue by
     the next cycle. model "atom": the Atom path (sched17.md 7: SchAtomPairing, SchAtomGetFuncUnit, 2 issues, busy
-    = max(busy, throughput), no macro-fusion hold). -> [lexical index, ...]"""
+    = max(busy, throughput), no macro-fusion hold unless hold=True: 19.38 keeps the macro-fusion hold on its
+    Atom model, where 17.00 disabled it). -> [lexical index, ...]"""
     sel = region["sel"]
     atom = model == "atom"
+    if hold is None:
+        hold = not atom           # 17.00: K8 holds a fusible flag setter, Atom does not (sched17.md 1.8, 7)
     if atom:
         issue_rate = 2
     if not sel or any(s["node"] is None for s in sel):
@@ -809,7 +897,7 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8")
         return slot != 0 and not can_pair(issued[0], n)
 
     def held(n):
-        if atom:
+        if not hold:
             return False
         s = by[n]
         # inc / dec / add / sub / and write src1: one that writes memory (flag 0x08) never macro-fuses, so it is not held
@@ -916,7 +1004,7 @@ def check(fns, show=10):
         for k, r in enumerate(f["regions"]):
             if len(r["sel"]) < 2:
                 continue
-            sim = simulate(r, model=f.get("model", "k8"))
+            sim = simulate(r, model=f.get("model", "k8"), hold=r.get("fusion"))
             if sim is None:
                 continue
             tr = [s["lex"] for s in r["sel"]]
@@ -1353,7 +1441,7 @@ def il_tuple(n):
     physical register number of a REG leaf, pas / base / index of a memory leaf)."""
     il = n.get("il")
     t = dict(opc=n["opc"], kind=n["kind"], instr=bool(n["tflags"] & 1), op="", dst=[], src=[], cc=n["cc"],
-             type=n["type"])
+             type=n["type"], raw_opc=n.get("raw_opc"), widen=bool(n.get("widen")))
     if not il or il == "L":
         return t
     head, _, ops = il.partition(" | ")
@@ -1854,7 +1942,7 @@ def predict_dag(region, alias=True, model="k8", info=None):
         lat = 0 if pt is not None and pt["opc"] == 0x517 else nodes[prod]["lat"] + agi(prod, n, reg)
         e["lat"] = max(e["lat"], lat)
 
-    def reg_def(n, r, cc_free=False):
+    def reg_def(n, r, cc_free=False, anti_r=None):
         if not cc_free:
             for (dr, dn) in st["defs"]:
                 if not isinstance(dr, int) or not _overlap(dr, r):
@@ -1866,9 +1954,22 @@ def predict_dag(region, alias=True, model="k8", info=None):
                     continue                           # a flags definition kills nothing
                 if _covers(dr, r):
                     break
+        ar = r if anti_r is None else anti_r
         for (ur, un) in st["uses"]:
-            if isinstance(ur, int) and _overlap(ur, r):
+            if isinstance(ur, int) and _overlap(ur, ar):
                 mk(un, n, 2)
+
+    def anti_reg(t, l):
+        """The widened root replaced in the destination's anti-edge check (19.38: _widen_1938 and a vector partial
+        register's SYM class bits; text names xmmN / ymmNh / ymmN, not the scalar fxmmN* pseudo-registers)."""
+        if not t.get("widen") or l["reg"] is None:
+            return None
+        nm = _rvar(l)[0]
+        if nm.startswith(("xmm", "ymm")):
+            fam, sz, off = reginfo(l["reg"])
+            if 112 <= fam <= 127:
+                return fam
+        return None
 
     def pseudo_cc(n, l):
         """SchmdPseudoCCDef 0x100e51c0 (and the same walk inline at 0x100e3624): an unnamed flags clobber (the leaf's
@@ -1936,7 +2037,7 @@ def predict_dag(region, alias=True, model="k8", info=None):
             if zero:     # DagMakeAntiOutputDeps 0x100e4e10: the destinations' output / anti edges only
                 for l in dsts:
                     if l["kind"] == 1 and l["reg"] is not None:
-                        reg_def(n, l["reg"], pseudo_cc(n, l))
+                        reg_def(n, l["reg"], pseudo_cc(n, l), anti_reg(t, l))
             else:
                 for l in srcs:
                     if l["kind"] == 1 and l["reg"] is not None:
@@ -1959,7 +2060,7 @@ def predict_dag(region, alias=True, model="k8", info=None):
                                 mk(mn, n, 0x20)
                 for i, l in enumerate(dsts):
                     if l["kind"] == 1 and l["reg"] is not None:
-                        reg_def(n, l["reg"], pseudo_cc(n, l))
+                        reg_def(n, l["reg"], pseudo_cc(n, l), anti_reg(t, l))
                     elif l["kind"] == 2 and not is_mem(l):
                         sym_defs(sv(l), n, 0x80)
                         sym_refs(sv(l), n, 0x40)
@@ -2353,8 +2454,8 @@ def compare_dag(fns, show=0, alias=True):
                 c["unit"] += p["u"] == s["u"]
                 c["static"] += p["static"] == s["static"]
                 c["height"] += p["height"] == s["height"]
-            ok_tr = simulate(r, model=model) == [s["lex"] for s in r["sel"]]
-            ok_pr = simulate(dict(sel=list(pr.values())), breaks=True, model=model) == [s["lex"] for s in r["sel"]]
+            ok_tr = simulate(r, model=model, hold=r.get("fusion")) == [s["lex"] for s in r["sel"]]
+            ok_pr = simulate(dict(sel=list(pr.values())), breaks=True, model=model, hold=r.get("fusion")) == [s["lex"] for s in r["sel"]]
             c["order traced dag"] += ok_tr
             c["order predicted dag"] += ok_pr
             if te != pe or ok_tr != ok_pr:

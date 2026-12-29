@@ -48,7 +48,8 @@ pub fn check17(fns: &Value, show: usize) -> Option<String> {
             if sel.iter().all(|s| s.node.is_some()) && !sim17::have_tables(&sel, model == "atom") {
                 return None;
             }
-            let sim = match sim17::simulate(&sel, 3, false, false, &model) {
+            let fusion = r.get("fusion").and_then(|v| v.as_bool()).unwrap_or(false);
+            let sim = match sim17::simulate(&sel, 3, false, false, &model, fusion) {
                 Some(s) => s,
                 None => continue,
             };
