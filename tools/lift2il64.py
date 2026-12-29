@@ -143,7 +143,32 @@ for _m, _f in (("pslld", "slli_epi32"), ("psrld", "srli_epi32"), ("psrad", "srai
 SS_ON_VEC = {"addss": "_mm_add_ss", "subss": "_mm_sub_ss", "mulss": "_mm_mul_ss", "divss": "_mm_div_ss",
              "minss": "_mm_min_ss", "maxss": "_mm_max_ss"}
 SCALAR_DEF = ("cvtsi2ss", "addss", "subss", "mulss", "divss", "cvtsd2ss", "minss", "maxss")
-VEC_MOVES = ("movaps", "movups", "movdqa", "movdqu", "movss", "movd", "movq", "movmskps", "pinsrw", "pextrw",
+PACKED["sqrtpd"] = ("_mm_sqrt_pd", "un", "d", "d")
+PACKED["pmulld"] = ("_mm_mullo_epi32", "bin", "i", "i")
+PACKED["pmuludq"] = ("_mm_mul_epu32", "bin", "i", "i")
+PACKED["pmuldq"] = ("_mm_mul_epi32", "bin", "i", "i")
+for _m, _f in (("pminsd", "min_epi32"), ("pmaxsd", "max_epi32"), ("pminud", "min_epu32"), ("pmaxud", "max_epu32"),
+               ("pminsb", "min_epi8"), ("pmaxsb", "max_epi8"), ("pminuw", "min_epu16"), ("pmaxuw", "max_epu16"),
+               ("pminub", "min_epu8"), ("pmaxub", "max_epu8"), ("pminsw", "min_epi16"), ("pmaxsw", "max_epi16")):
+    PACKED[_m] = ("_mm_" + _f, "bin", "i", "i")
+for _m, _f in (("pabsb", "abs_epi8"), ("pabsw", "abs_epi16"), ("pabsd", "abs_epi32")):
+    PACKED[_m] = ("_mm_" + _f, "un", "i", "i")
+PACKED["blendps"] = ("_mm_blend_ps", "bini", "f", "f")
+PACKED["blendpd"] = ("_mm_blend_pd", "bini", "d", "d")
+PACKED["pblendw"] = ("_mm_blend_epi16", "bini", "i", "i")
+PACKED["roundps"] = ("_mm_round_ps", "uni", "f", "f")
+PACKED["roundpd"] = ("_mm_round_pd", "uni", "d", "d")
+PACKED["dpps"] = ("_mm_dp_ps", "bini", "f", "f")
+PACKED["dppd"] = ("_mm_dp_pd", "bini", "d", "d")
+_PMOV_SPEC = {
+    "sxbw": ("epi8_epi16", 8), "sxbd": ("epi8_epi32", 4), "sxbq": ("epi8_epi64", 2),
+    "sxwd": ("epi16_epi32", 8), "sxwq": ("epi16_epi64", 4), "sxdq": ("epi32_epi64", 8),
+    "zxbw": ("epu8_epi16", 8), "zxbd": ("epu8_epi32", 4), "zxbq": ("epu8_epi64", 2),
+    "zxwd": ("epu16_epi32", 8), "zxwq": ("epu16_epi64", 4), "zxdq": ("epu32_epi64", 8),
+}
+for _sfx, (_fn, _nb) in _PMOV_SPEC.items():
+    PACKED["pmov" + _sfx] = ("_mm_cvt" + _fn, "un", "i", "i")
+VEC_MOVES = ("movaps", "movups", "movdqa", "movdqu", "movss", "movd", "movq", "movmskps", "pmovmskb", "pinsrw", "pextrw",
              "sqrtss", "rsqrtss", "rcpss")
 NEUTRAL = ("andps", "andnps", "orps", "xorps", "andpd", "xorpd", "pand", "pxor", "por")
 
@@ -156,16 +181,47 @@ VEX_SCALAR_OPS = {"vaddss": ("add", "e004"), "vsubss": ("sub", "e004"), "vmulss"
                   "vmulsd": ("OPMUL", "e008"), "vdivsd": ("OPDIV", "e008")}
 VEX_SCALAR_MINMAX = {"vminss": ("_mm_min_ss", "f", "e004"), "vmaxss": ("_mm_max_ss", "f", "e004"),
                      "vminsd": ("_mm_min_sd", "d", "e008"), "vmaxsd": ("_mm_max_sd", "d", "e008")}
+VEX_SCALAR_SQRT = ("vsqrtss", "vsqrtsd", "vrsqrtss", "vrcpss")
+VEX_SCALAR_ROUND = ("vroundss", "vroundsd", "roundss", "roundsd")
 VEX_CMP = ("vcomiss", "vucomiss", "vcomisd", "vucomisd")
 VEX_PACKED = {"v" + _k: _v for _k, _v in PACKED.items()}
+VEX_PACKED["vpblendd"] = ("_mm_blend_epi32", "bini", "i", "i")
+VEX_PACKED["vpermilps"] = ("_mm_permute_ps", "uni", "f", "f")
+VEX_PACKED["vpermilpd"] = ("_mm_permute_pd", "uni", "d", "d")
 _VEX_PACKED_256_SKIP = frozenset(
-    ("vmovhlps", "vmovlhps") +
+    ("vmovhlps", "vmovlhps", "vdppd") +
+    tuple("vpmov" + _s for _s in _PMOV_SPEC) +
     tuple("vcmp%sp%s" % (c, s) for c in ("eq", "lt", "le", "neq", "nlt", "nle", "ord", "unord") for s in ("s", "d"))
 )
 VEX_PACKED_256 = {
     _k: (_v[0].replace("_mm_", "_mm256_").replace("si128", "si256"), _v[1], "y" + _v[2], "y" + _v[3])
     for _k, _v in VEX_PACKED.items()
     if _k not in _VEX_PACKED_256_SKIP
+}
+VEX_BLENDV = {
+    "vblendvps": ("_mm_blendv_ps", "_mm256_blendv_ps", "f"),
+    "vblendvpd": ("_mm_blendv_pd", "_mm256_blendv_pd", "d"),
+    "vpblendvb": ("_mm_blendv_epi8", "_mm256_blendv_epi8", "i"),
+}
+VEX_PBCAST = {
+    "vpbroadcastb": ("_mm_set1_epi8", "_mm256_set1_epi8", "1001", 1),
+    "vpbroadcastw": ("_mm_set1_epi16", "_mm256_set1_epi16", "1002", 2),
+    "vpbroadcastd": ("_mm_set1_epi32", "_mm256_set1_epi32", "1004", 4),
+    "vpbroadcastq": ("_mm_set1_epi64x", "_mm256_set1_epi64x", "1008", 8),
+}
+VEX_PERM256 = {
+    "vpermps": ("_mm256_permutevar8x32_ps", "bin_rev", "yf", "yi", "yf"),
+    "vpermd": ("_mm256_permutevar8x32_epi32", "bin_rev", "yi", "yi", "yi"),
+    "vpermq": ("_mm256_permute4x64_epi64", "uni", "yi", "yi", "yi"),
+    "vpermpd": ("_mm256_permute4x64_pd", "uni", "yd", "yd", "yd"),
+}
+VEX_PMOV_256 = {"vpmov" + _s: ("_mm256_cvt" + _fn, _nb * 2) for _s, (_fn, _nb) in _PMOV_SPEC.items()}
+VEX_F16C = ("vcvtph2ps", "vcvtps2ph")
+MOVMSK_OPS = {
+    "movmskps": ("_mm_movemask_ps", "f"), "movmskpd": ("_mm_movemask_pd", "d"),
+    "pmovmskb": ("_mm_movemask_epi8", "i"),
+    "vmovmskps": ("_mm_movemask_ps", "f"), "vmovmskpd": ("_mm_movemask_pd", "d"),
+    "vpmovmskb": ("_mm_movemask_epi8", "i"),
 }
 VEX_NEUTRAL = tuple("v" + _m for _m in NEUTRAL)
 VEX_FMA = {}
@@ -668,6 +724,7 @@ class Lifter:
         # Instructions guaranteed to overwrite all arithmetic flags (CF, OF, SF, ZF).
         # Excludes inc/dec (preserve CF), not (no flags), shifts/rotates (partial flags).
         flag_killers = {"add", "sub", "and", "or", "xor", "cmp", "test", "neg", "imul", "mul",
+                        "andn", "blsr", "blsi", "blsmsk", "bextr",
                         "comiss", "ucomiss", "comisd", "ucomisd", "call"} | set(VEX_CMP)
         flag_readers = {"sbb", "adc", "lahf", "pushf", "pushfq"}
 
@@ -1280,16 +1337,19 @@ class Lifter:
         m = i.mnemonic
         return m in SSE_OPS or m in SSE_MOVES or m in SSE_CMP or m in (
             "xorps", "xorpd", "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd", "cvtsd2ss", "movd", "movq",
-            "cvtps2pd", "cvtpd2ps", "sqrtss", "maxss", "minss", "cvtdq2pd", "sqrtsd") or \
-            m in VEX_SCALAR_OPS or m in VEX_SCALAR_MINMAX or m in VEX_CMP or m in VEX_MOVES or \
+            "cvtps2pd", "cvtpd2ps", "sqrtss", "maxss", "minss", "cvtdq2pd", "sqrtsd",
+            "vcvtsi2ss", "vcvtsi2sd", "vcvttss2si", "vcvttsd2si", "vcvtss2sd", "vcvtsd2ss",
+            "vcvtps2pd", "vcvtpd2ps", "vmovd", "vmovq") or \
+            m in VEX_SCALAR_OPS or m in VEX_SCALAR_MINMAX or m in VEX_SCALAR_SQRT or m in VEX_SCALAR_ROUND or \
+            m in VEX_CMP or m in VEX_MOVES or \
             (m in VEX_FMA and VEX_FMA[m][3])
 
     def src_ty(self, i):
         """The type an SSE instruction reads its source as (a conversion reads the other type)."""
         m = i.mnemonic
-        if m in ("cvtsd2ss", "cvtpd2ps", "cvttsd2si", "cvtsd2si"):
+        if m in ("cvtsd2ss", "cvtpd2ps", "cvttsd2si", "cvtsd2si", "vcvtsd2ss", "vcvtpd2ps", "vcvttsd2si", "vcvtsd2si"):
             return "e008"
-        if m in ("cvtss2sd", "cvtps2pd", "cvttss2si", "cvtss2si"):
+        if m in ("cvtss2sd", "cvtps2pd", "cvttss2si", "cvtss2si", "vcvtss2sd", "vcvtps2pd", "vcvttss2si", "vcvtss2si"):
             return "e004"
         return self.sse_ty(i)
 
@@ -1297,7 +1357,7 @@ class Lifter:
         m = i.mnemonic
         if m in ("cvtpd2ps", "vcvtpd2ps"):
             return "e004"
-        return "e008" if m.endswith(("sd", "pd")) or m in ("cvtsi2sd", "cvtss2sd", "movapd", "vmovapd", "vmovupd") else "e004"
+        return "e008" if m.endswith(("sd", "pd")) or m in ("cvtsi2sd", "cvtss2sd", "vcvtsi2sd", "vcvtss2sd", "movapd", "vmovapd", "vmovupd") else "e004"
 
     def gaddr(self, i, m):
         return i.address + i.size + m.disp
@@ -1327,7 +1387,7 @@ class Lifter:
             return "%d:%s" % (v, ty)
         m = op.mem
         ty = ty_hint or MTY.get(op.size, "1008")
-        if self.is_sse(i) and not ty_hint and i.mnemonic not in ("cvtsi2ss", "cvtsi2sd", "movd", "movq"):
+        if self.is_sse(i) and not ty_hint and i.mnemonic not in ("cvtsi2ss", "cvtsi2sd", "vcvtsi2ss", "vcvtsi2sd", "movd", "movq", "vmovd", "vmovq"):
             ty = "e008" if op.size == 8 else "e004"
         if m.segment != X.X86_REG_INVALID:
             raise Unsupported("segment operand (TLS)")
@@ -2015,8 +2075,14 @@ class Lifter:
         is_vex_packed = lambda i: (i.mnemonic in VEX_PACKED and not (
             i.mnemonic in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and
             i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and
-            i.operands[1].reg == i.operands[2].reg)) or (i.mnemonic in VEX_FMA and not VEX_FMA[i.mnemonic][3]) or \
-            (i.mnemonic in VEX_BCAST_256 and self._is_ymm_insn(i)) or i.mnemonic in VEX_LANE_256
+            i.operands[1].reg == i.operands[2].reg) and not (
+            i.mnemonic in VEX_NEUTRAL and len(i.operands) == 3 and i.operands[2].type == X.X86_OP_MEM)) or \
+            (i.mnemonic in VEX_FMA and not VEX_FMA[i.mnemonic][3]) or \
+            (i.mnemonic in VEX_BCAST_256 and self._is_ymm_insn(i)) or \
+            i.mnemonic in VEX_LANE_256 or i.mnemonic in VEX_BLENDV or \
+            i.mnemonic in VEX_PBCAST or i.mnemonic in VEX_PERM256 or \
+            i.mnemonic in VEX_F16C or i.mnemonic in ("ptest", "vptest") or \
+            i.mnemonic in MOVMSK_OPS
         self.vec_used = any(i.mnemonic in PACKED or copy16(k, i) or copy32(k, i) or is_vex_packed(i)
                             for k, i in enumerate(self.ins))
         if not self.vec_used:
@@ -2083,10 +2149,77 @@ class Lifter:
                     else:
                         mark(self.root_r(k, rn_), op_kind)
                 continue
+            if m in VEX_PBCAST:
+                kout = ("y" if is256 else "") + "i"
+                if i.operands and i.operands[0].type == X.X86_OP_REG:
+                    r = canon(self.md.reg_name(i.operands[0].reg))
+                    if self.find((k, r)) in origin:
+                        raise Unsupported("a vector written into a scalar argument's web")
+                    mark(self.find((k, r)), kout)
+                continue
+            if m in VEX_BLENDV:
+                bk = ("y" if is256 else "") + VEX_BLENDV[m][2]
+                for n in self.xmm_ops(i):
+                    r = canon(self.md.reg_name(i.operands[n].reg))
+                    if n == 0:
+                        if self.find((k, r)) in origin:
+                            raise Unsupported("a vector written into a scalar argument's web")
+                        mark(self.find((k, r)), bk)
+                    else:
+                        mark(self.root_r(k, r), bk)
+                continue
+            if m in VEX_PERM256:
+                _fn, form_p, kd, ki, ks = VEX_PERM256[m]
+                for n in self.xmm_ops(i):
+                    r = canon(self.md.reg_name(i.operands[n].reg))
+                    if n == 0:
+                        if self.find((k, r)) in origin:
+                            raise Unsupported("a vector written into a scalar argument's web")
+                        mark(self.find((k, r)), kd)
+                    elif form_p == "bin_rev" and n == 1:
+                        mark(self.root_r(k, r), ki)
+                    else:
+                        mark(self.root_r(k, r), ks)
+                continue
+            if m in VEX_PMOV_256 and is256:
+                for n in self.xmm_ops(i):
+                    r = canon(self.md.reg_name(i.operands[n].reg))
+                    if n == 0:
+                        if self.find((k, r)) in origin:
+                            raise Unsupported("a vector written into a scalar argument's web")
+                        mark(self.find((k, r)), "yi")
+                    else:
+                        mark(self.root_r(k, r), "i")
+                continue
+            if m in VEX_F16C:
+                is_to_f = (m == "vcvtph2ps")
+                kout = (("y" if is256 else "") + "f") if is_to_f else "i"
+                kin = "i" if is_to_f else (("y" if is256 else "") + "f")
+                for n in self.xmm_ops(i):
+                    r = canon(self.md.reg_name(i.operands[n].reg))
+                    if n == 0:
+                        if self.find((k, r)) in origin:
+                            raise Unsupported("a vector written into a scalar argument's web")
+                        mark(self.find((k, r)), kout)
+                    else:
+                        mark(self.root_r(k, r), kin)
+                continue
+            if m in ("ptest", "vptest"):
+                pk = "yi" if is256 else "i"
+                for n in self.xmm_ops(i):
+                    mark(self.root_r(k, canon(self.md.reg_name(i.operands[n].reg))), pk)
+                continue
+            if m in MOVMSK_OPS:
+                mk = ("y" if is256 else "") + MOVMSK_OPS[m][1]
+                for n in self.xmm_ops(i):
+                    mark(self.root_r(k, canon(self.md.reg_name(i.operands[n].reg))), mk)
+                continue
             if m in VEX_PACKED:
                 if m in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and \
                         i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and \
                         i.operands[1].reg == i.operands[2].reg:
+                    continue
+                if not is256 and m in VEX_NEUTRAL and len(i.operands) == 3 and i.operands[2].type == X.X86_OP_MEM:
                     continue
                 if is256:
                     if m not in VEX_PACKED_256:
@@ -2198,6 +2331,14 @@ class Lifter:
                         i.operands[0].type == X.X86_OP_REG:
                     r = self.md.reg_name(i.operands[0].reg)
                     a, b = self.find((k, r)), self.root_r(k, r)
+                    kind = self.vk.get(a) or self.vk.get(b)
+                    if kind:
+                        changed |= mark(a, kind) | mark(b, kind)
+                elif i.mnemonic in VEX_NEUTRAL and len(i.operands) == 3 and i.operands[2].type == X.X86_OP_MEM and \
+                        i.operands[0].type == X.X86_OP_REG and i.operands[1].type == X.X86_OP_REG:
+                    rd = canon(self.md.reg_name(i.operands[0].reg))
+                    rs = canon(self.md.reg_name(i.operands[1].reg))
+                    a, b = self.find((k, rd)), self.root_r(k, rs)
                     kind = self.vk.get(a) or self.vk.get(b)
                     if kind:
                         changed |= mark(a, kind) | mark(b, kind)
@@ -2481,6 +2622,10 @@ class Lifter:
             v = self.vread(k, ops[1], "f")
             self.intrin(k, "_mm_movemask_ps", self.dst(k, ops[0]).rsplit(":", 1)[0] + ":1004", [(v, "")])
             return True
+        if m == "pmovmskb":
+            v = self.vread(k, ops[1], "i")
+            self.intrin(k, "_mm_movemask_epi8", self.dst(k, ops[0]).rsplit(":", 1)[0] + ":1004", [(v, "")])
+            return True
         if m in ("movd", "movq"):
             w = 4 if m == "movd" else 8
             if ops[0].type == X.X86_OP_REG and self.md.reg_name(ops[0].reg).startswith("xmm"):
@@ -2577,8 +2722,93 @@ class Lifter:
                 self.intrin(k, name, tv, [(a, "") for a in args])
                 self.intrin(k, "_mm_cvtss_f32" if kind == "f" else "_mm_cvtsd_f64", self.dst(k, ops[0], ty), [(tv, "")])
             return True
+        # 2b. 128-bit vpbroadcastb/w/d/q
+        if m in VEX_PBCAST and len(ops) == 2 and ops[0].type == X.X86_OP_REG:
+            intr128, _intr256, sty, nb = VEX_PBCAST[m]
+            if ops[1].type == X.X86_OP_MEM:
+                sv = self.opnd(k, ops[1], sty)
+            elif ops[1].type == X.X86_OP_REG and self.md.reg_name(ops[1].reg).startswith("xmm"):
+                t_i = self.vread(k, ops[1], "i")
+                sv = self.vtemp(sty)
+                if nb == 8:
+                    self.intrin(k, "_mm_cvtsi128_si64", sv, [(t_i, "")])
+                else:
+                    t32 = self.vtemp("1004") if nb < 4 else sv
+                    self.intrin(k, "_mm_cvtsi128_si32", t32, [(t_i, "")])
+                    if nb < 4:
+                        self.emit(k, "OPASSIGN", [sv], [t32])
+            else:
+                sv = self.opnd(k, ops[1], sty)
+            self.vwrite(k, ops[0], "i", lambda d: self.intrin(k, intr128, d, [(sv, "")]))
+            return True
+        # 2c. 128-bit vblendvps/vblendvpd/vpblendvb
+        if m in VEX_BLENDV and len(ops) == 4:
+            intr128, _intr256, kind = VEX_BLENDV[m]
+            a, b, mask = self.vread(k, ops[1], kind), self.vread(k, ops[2], kind), self.vread(k, ops[3], kind)
+            self.vwrite(k, ops[0], kind, lambda d: self.intrin(k, intr128, d, [(a, ""), (b, ""), (mask, "")]))
+            return True
+        # 2d. 128-bit vmovmskps/vmovmskpd/vpmovmskb
+        if m in MOVMSK_OPS and len(ops) == 2:
+            intr, kind = MOVMSK_OPS[m]
+            v = self.vread(k, ops[1], kind)
+            self.intrin(k, intr, self.dst(k, ops[0]).rsplit(":", 1)[0] + ":1004", [(v, "")])
+            return True
+        # 2e. 128-bit F16C: vcvtph2ps / vcvtps2ph
+        if m == "vcvtph2ps" and len(ops) == 2:
+            if ops[1].type == X.X86_OP_MEM:
+                t = self.vtemp(VT["i"])
+                self.intrin(k, "_mm_loadl_epi64", t, [(self.opnd(k, ops[1], VT["i"]), "i")])
+                a = t
+            else:
+                a = self.vread(k, ops[1], "i")
+            self.vwrite(k, ops[0], "f", lambda d: self.intrin(k, "_mm_cvtph_ps", d, [(a, "")]))
+            return True
+        if m == "vcvtps2ph" and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
+            a = self.vread(k, ops[1], "f")
+            imm = "%d:1004" % (ops[2].imm & 0xFF)
+            if ops[0].type == X.X86_OP_MEM:
+                t = self.vtemp(VT["i"])
+                self.intrin(k, "_mm_cvtps_ph", t, [(a, ""), (imm, "")])
+                self.intrin(k, "_mm_storel_epi64", None, [(self.opnd(k, ops[0], VT["i"]), "i"), (t, "")])
+            else:
+                self.vwrite(k, ops[0], "i", lambda d: self.intrin(k, "_mm_cvtps_ph", d, [(a, ""), (imm, "")]))
+            return True
+        # 2f. 128-bit vpmovsx*/vpmovzx* with narrow memory source
+        if m.startswith("vpmov") and m[5:] in _PMOV_SPEC and len(ops) == 2 and ops[1].type == X.X86_OP_MEM:
+            intr = VEX_PACKED[m][0]
+            nb = _PMOV_SPEC[m[5:]][1]
+            t = self.vtemp(VT["i"])
+            if nb == 8:
+                self.intrin(k, "_mm_loadl_epi64", t, [(self.opnd(k, ops[1], VT["i"]), "i")])
+            elif nb == 4:
+                self.intrin(k, "_mm_cvtsi32_si128", t, [(self.opnd(k, ops[1], "1004"), "")])
+            else:
+                t16 = self.vtemp("2002")
+                self.emit(k, "OPASSIGN", [t16], [self.opnd(k, ops[1], "2002")])
+                self.intrin(k, "_mm_cvtsi32_si128", t, [(t16, "")])
+            self.vwrite(k, ops[0], "i", lambda d: self.intrin(k, intr, d, [(t, "")]))
+            return True
         # 3. 128-bit packed VEX ops (3-operand bin/bini or 2-operand un/uni/shi)
         if m in VEX_PACKED and (touch or m not in VEX_NEUTRAL or len(ops) == 3):
+            # Scalar RIP-relative sign/abs masks on 3-op VEX logic ops: -x / fabsf(x) / fabs(x)
+            if not touch and m in ("vxorps", "vxorpd", "vandps", "vandpd") and len(ops) == 3 and ops[2].type == X.X86_OP_MEM:
+                mem = ops[2].mem
+                if not mem.base or self.md.reg_name(mem.base) != "rip":
+                    raise Unsupported("%s with a non-constant" % m)
+                dbl = m.endswith("pd")
+                b = self.img.read(self.gaddr(i, mem), 8)
+                lo = int.from_bytes(b[:8] if dbl else b[:4], "little")
+                ty = "e008" if dbl else "e004"
+                sign = 1 << (63 if dbl else 31)
+                d, a = self.dst(k, ops[0], ty), self.opnd(k, ops[1], ty)
+                if m.startswith("vxor") and lo == sign:
+                    self.emit(k, "neg", [d], [a])
+                    return True
+                if m.startswith("vand") and lo == sign - 1:
+                    self.intrin(k, "fabs" if dbl else "fabsf", d, [(a, "")])
+                    self.math_used = True
+                    return True
+                raise Unsupported("%s with a constant 0x%x" % (m, lo))
             name, form, kin, kout = VEX_PACKED[m]
             if form == "bin" and len(ops) == 3:
                 a, b = self.vread(k, ops[1], kin), self.vread(k, ops[2], kin)
@@ -2695,6 +2925,123 @@ class Lifter:
                 self.emit(k, "OPCMP", [t], [a, b])
                 cc = "l" if m.startswith("vmin") else "g"
                 self.emit(k, "OPCMOV", [self.dst(k, ops[0], ty)], [t, a, b], "cc=%s" % cc)
+            return True
+        # 8. Scalar VEX conversions: vcvtsi2ss/sd, vcvttss2si/sd2si, vcvtss2sd/sd2ss, vcvtps2pd/pd2ps
+        if m in ("vcvtsi2ss", "vcvtsi2sd") and len(ops) == 3:
+            ty = "e004" if m == "vcvtsi2ss" else "e008"
+            s = self.opnd(k, ops[2])
+            s = s.rsplit(":", 1)[0] + ":" + ("1008" if ops[2].size == 8 else "1004")
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], ty)], [s])
+            return True
+        if m in ("vcvttss2si", "vcvttsd2si") and len(ops) == 2:
+            sty = "e004" if m == "vcvttss2si" else "e008"
+            d = self.dst(k, ops[0]).rsplit(":", 1)[0] + (":1008" if ops[0].size == 8 else ":1004")
+            self.emit(k, "OPASSIGN", [d], [self.opnd(k, ops[1], sty)])
+            return True
+        if m in ("vcvtss2sd", "vcvtsd2ss") and len(ops) == 3:
+            dty, sty = ("e008", "e004") if m == "vcvtss2sd" else ("e004", "e008")
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], dty)], [self.opnd(k, ops[2], sty)])
+            return True
+        if m in ("vcvtps2pd", "vcvtpd2ps") and len(ops) == 2 and not touch:
+            dty, sty = ("e008", "e004") if m == "vcvtps2pd" else ("e004", "e008")
+            self.emit(k, "OPASSIGN", [self.dst(k, ops[0], dty)], [self.opnd(k, ops[1], sty)])
+            return True
+        # 9. Scalar VEX sqrt/rsqrt/rcp: vsqrtss/vsqrtsd/vrsqrtss/vrcpss
+        if m in VEX_SCALAR_SQRT and len(ops) == 3:
+            is_d = (m == "vsqrtsd")
+            kind, ty = ("d", "e008") if is_d else ("f", "e004")
+            stem = m[1:-2]  # sqrt / rsqrt / rcp
+            if not touch and is_d:
+                self.intrin(k, "sqrt", self.dst(k, ops[0], ty), [(self.opnd(k, ops[2], ty), "")])
+                self.math_used = True
+                return True
+            if not touch and stem == "sqrt" and self.opts.get("sqrt") == "f":
+                self.intrin(k, "sqrtf", self.dst(k, ops[0], ty), [(self.opnd(k, ops[2], ty), "")])
+                self.math_used = True
+                return True
+            if touch:
+                if ops[2].type == X.X86_OP_MEM:
+                    b = self.vtemp(VT[kind])
+                    self.intrin(k, "_mm_load_sd" if is_d else "_mm_load_ss", b, [(self.opnd(k, ops[2], ty), kind)])
+                else:
+                    b = self.vread(k, ops[2], kind)
+                t = self.vtemp(VT[kind])
+                self.intrin(k, "_mm_%s_%s" % (stem, "sd" if is_d else "ss"), t, [(b, "")])
+                a = self.vread(k, ops[1], kind)
+                self.vwrite(k, ops[0], kind, lambda d: self.intrin(
+                    k, "_mm_move_sd" if is_d else "_mm_move_ss", d, [(a, ""), (t, "")]))
+            else:
+                t1, t2 = self.vtemp(VT[kind]), self.vtemp(VT[kind])
+                if ops[2].type == X.X86_OP_MEM:
+                    self.intrin(k, "_mm_load_ss", t1, [(self.opnd(k, ops[2], ty), "f")])
+                else:
+                    self.intrin(k, "_mm_set_ss", t1, [(self.opnd(k, ops[2], ty), "")])
+                self.intrin(k, "_mm_%s_ss" % stem, t2, [(t1, "")])
+                self.intrin(k, "_mm_cvtss_f32", self.dst(k, ops[0], ty), [(t2, "")])
+            return True
+        # 10. Scalar VEX round: vroundss/vroundsd
+        if m in ("vroundss", "vroundsd") and len(ops) == 4 and ops[3].type == X.X86_OP_IMM:
+            is_d = (m == "vroundsd")
+            kind, ty = ("d", "e008") if is_d else ("f", "e004")
+            imm = "%d:1004" % (ops[3].imm & 0xFF)
+            if touch:
+                a = self.vread(k, ops[1], kind)
+                if ops[2].type == X.X86_OP_MEM:
+                    b = self.vtemp(VT[kind])
+                    self.intrin(k, "_mm_load_sd" if is_d else "_mm_load_ss", b, [(self.opnd(k, ops[2], ty), kind)])
+                else:
+                    b = self.vread(k, ops[2], kind)
+                self.vwrite(k, ops[0], kind, lambda d: self.intrin(
+                    k, "_mm_round_sd" if is_d else "_mm_round_ss", d, [(a, ""), (b, ""), (imm, "")]))
+            else:
+                t1, t2 = self.vtemp(VT[kind]), self.vtemp(VT[kind])
+                if ops[2].type == X.X86_OP_MEM:
+                    self.intrin(k, "_mm_load_sd" if is_d else "_mm_load_ss", t1, [(self.opnd(k, ops[2], ty), kind)])
+                else:
+                    self.intrin(k, "_mm_set_sd" if is_d else "_mm_set_ss", t1, [(self.opnd(k, ops[2], ty), "")])
+                self.intrin(k, "_mm_round_sd" if is_d else "_mm_round_ss", t2, [(t1, ""), (t1, ""), (imm, "")])
+                self.intrin(k, "_mm_cvtsd_f64" if is_d else "_mm_cvtss_f32", self.dst(k, ops[0], ty), [(t2, "")])
+            return True
+        # 11. vmovd / vmovq (scalar float-bitcast and vector paths)
+        if m in ("vmovd", "vmovq") and len(ops) == 2:
+            w = 4 if m == "vmovd" else 8
+            if ops[0].type == X.X86_OP_REG and self.md.reg_name(ops[0].reg).startswith("xmm"):
+                if not touch and ops[1].type == X.X86_OP_MEM and w == 4:
+                    self.emit(k, "OPASSIGN", [self.dst(k, ops[0], "e004")], [self.opnd(k, ops[1], "e004")])
+                    return True
+                if not touch and ops[1].type == X.X86_OP_REG and w == 4:
+                    src = self.opnd(k, ops[1]).rsplit(":", 1)[0] + ":1004"
+                    t1, t2 = self.vtemp(VT["i"]), self.vtemp(VT["f"])
+                    self.intrin(k, "_mm_cvtsi32_si128", t1, [(src, "")])
+                    self.intrin(k, "_mm_castsi128_ps", t2, [(t1, "")])
+                    self.intrin(k, "_mm_cvtss_f32", self.dst(k, ops[0], "e004"), [(t2, "")])
+                    return True
+                if ops[1].type == X.X86_OP_MEM and w == 8:
+                    self.vwrite(k, ops[0], "i", lambda d: self.intrin(
+                        k, "_mm_loadl_epi64", d, [(self.opnd(k, ops[1], VT["i"]), "i")]))
+                    return True
+                src = self.opnd(k, ops[1]).rsplit(":", 1)[0] + (":1004" if w == 4 else ":1008")
+                self.vwrite(k, ops[0], "i", lambda d: self.intrin(
+                    k, "_mm_cvtsi32_si128" if w == 4 else "_mm_cvtsi64_si128", d, [(src, "")]))
+            else:
+                if not touch and ops[0].type == X.X86_OP_REG and w == 4:
+                    f = self.opnd(k, ops[1], "e004")
+                    t1, t2 = self.vtemp(VT["f"]), self.vtemp(VT["i"])
+                    self.intrin(k, "_mm_set_ss", t1, [(f, "")])
+                    self.intrin(k, "_mm_castps_si128", t2, [(t1, "")])
+                    self.intrin(k, "_mm_cvtsi128_si32", self.dst(k, ops[0]).rsplit(":", 1)[0] + ":1004", [(t2, "")])
+                    return True
+                v = self.vread(k, ops[1], "i")
+                if ops[0].type == X.X86_OP_MEM:
+                    if w == 8:
+                        self.intrin(k, "_mm_storel_epi64", None, [(self.opnd(k, ops[0], VT["i"]), "i"), (v, "")])
+                        return True
+                    t = self.vtemp("1004")
+                    self.intrin(k, "_mm_cvtsi128_si32", t, [(v, "")])
+                    self.emit(k, "OPASSIGN", [self.opnd(k, ops[0], "1004")], [t])
+                    return True
+                d = self.dst(k, ops[0]).rsplit(":", 1)[0] + (":1004" if w == 4 else ":1008")
+                self.intrin(k, "_mm_cvtsi128_si32" if w == 4 else "_mm_cvtsi128_si64", d, [(v, "")])
             return True
         raise Unsupported("vex %s" % m)
 
@@ -2825,6 +3172,88 @@ class Lifter:
             b = self.vread(k, ops[2], k256)
             imm = ops[3].imm & 0xFF
             self.vwrite(k, ops[0], k256, lambda d: self.intrin(k, intr, d, [(a, ""), (b, ""), ("%d:1004" % imm, "")]))
+            return True
+        # 7. 256-bit vpbroadcastb/w/d/q
+        if m in VEX_PBCAST and len(ops) == 2 and ops[0].type == X.X86_OP_REG:
+            _intr128, intr256, sty, nb = VEX_PBCAST[m]
+            if ops[1].type == X.X86_OP_MEM:
+                sv = self.opnd(k, ops[1], sty)
+            elif ops[1].type == X.X86_OP_REG and self.md.reg_name(ops[1].reg).startswith("xmm"):
+                t_i = self.vread(k, ops[1], "i")
+                sv = self.vtemp(sty)
+                if nb == 8:
+                    self.intrin(k, "_mm_cvtsi128_si64", sv, [(t_i, "")])
+                else:
+                    t32 = self.vtemp("1004") if nb < 4 else sv
+                    self.intrin(k, "_mm_cvtsi128_si32", t32, [(t_i, "")])
+                    if nb < 4:
+                        self.emit(k, "OPASSIGN", [sv], [t32])
+            else:
+                sv = self.opnd(k, ops[1], sty)
+            self.vwrite(k, ops[0], "yi", lambda d: self.intrin(k, intr256, d, [(sv, "")]))
+            return True
+        # 8. 256-bit vblendvps/vblendvpd/vpblendvb
+        if m in VEX_BLENDV and len(ops) == 4:
+            _intr128, intr256, kind = VEX_BLENDV[m]
+            yk = "y" + kind
+            a, b, mask = self.vread(k, ops[1], yk), self.vread(k, ops[2], yk), self.vread(k, ops[3], yk)
+            self.vwrite(k, ops[0], yk, lambda d: self.intrin(k, intr256, d, [(a, ""), (b, ""), (mask, "")]))
+            return True
+        # 9. 256-bit vmovmskps/vmovmskpd/vpmovmskb
+        if m in MOVMSK_OPS and len(ops) == 2:
+            intr128, kind = MOVMSK_OPS[m]
+            intr256 = intr128.replace("_mm_", "_mm256_")
+            v = self.vread(k, ops[1], "y" + kind)
+            self.intrin(k, intr256, self.dst(k, ops[0]).rsplit(":", 1)[0] + ":1004", [(v, "")])
+            return True
+        # 10. 256-bit AVX2 permutes (note vpermps/vpermd reverse intrinsic arg order: (vals, idx))
+        if m in VEX_PERM256:
+            intr, form_p, kd, ki, ks = VEX_PERM256[m]
+            if form_p == "bin_rev" and len(ops) == 3:
+                idx_v = self.vread(k, ops[1], ki)
+                val_v = self.vread(k, ops[2], ks)
+                self.vwrite(k, ops[0], kd, lambda d: self.intrin(k, intr, d, [(val_v, ""), (idx_v, "")]))
+                return True
+            if form_p == "uni" and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
+                a = self.vread(k, ops[1], ks)
+                imm = "%d:1004" % (ops[2].imm & 0xFF)
+                self.vwrite(k, ops[0], kd, lambda d: self.intrin(k, intr, d, [(a, ""), (imm, "")]))
+                return True
+        # 11. 256-bit vpmovsx*/vpmovzx* (xmm or narrow mem -> ymm)
+        if m in VEX_PMOV_256 and len(ops) == 2:
+            intr, nb = VEX_PMOV_256[m]
+            if ops[1].type == X.X86_OP_MEM:
+                t = self.vtemp(VT["i"])
+                if nb >= 16:
+                    self.intrin(k, "_mm_loadu_si128", t, [(self.opnd(k, ops[1], VT["i"]), "i")])
+                elif nb == 8:
+                    self.intrin(k, "_mm_loadl_epi64", t, [(self.opnd(k, ops[1], VT["i"]), "i")])
+                else:
+                    self.intrin(k, "_mm_cvtsi32_si128", t, [(self.opnd(k, ops[1], "1004"), "")])
+                a = t
+            else:
+                a = self.vread(k, ops[1], "i")
+            self.vwrite(k, ops[0], "yi", lambda d: self.intrin(k, intr, d, [(a, "")]))
+            return True
+        # 12. 256-bit F16C: vcvtph2ps (xmm/m128 -> ymm) / vcvtps2ph (ymm -> xmm/m128)
+        if m == "vcvtph2ps" and len(ops) == 2:
+            if ops[1].type == X.X86_OP_MEM:
+                t = self.vtemp(VT["i"])
+                self.intrin(k, "_mm_loadu_si128", t, [(self.opnd(k, ops[1], VT["i"]), "i")])
+                a = t
+            else:
+                a = self.vread(k, ops[1], "i")
+            self.vwrite(k, ops[0], "yf", lambda d: self.intrin(k, "_mm256_cvtph_ps", d, [(a, "")]))
+            return True
+        if m == "vcvtps2ph" and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
+            a = self.vread(k, ops[1], "yf")
+            imm = "%d:1004" % (ops[2].imm & 0xFF)
+            if ops[0].type == X.X86_OP_MEM:
+                t = self.vtemp(VT["i"])
+                self.intrin(k, "_mm256_cvtps_ph", t, [(a, ""), (imm, "")])
+                self.intrin(k, "_mm_storeu_si128", None, [(self.opnd(k, ops[0], VT["i"]), "i"), (t, "")])
+            else:
+                self.vwrite(k, ops[0], "i", lambda d: self.intrin(k, "_mm256_cvtps_ph", d, [(a, ""), (imm, "")]))
             return True
         raise Unsupported("256-bit VEX %s" % m)
 
@@ -3651,6 +4080,16 @@ class Lifter:
                             self.emit(k, "and", [t], [t0, "1:%s" % lt])
                     flags = (t, "0:%s" % ty, "bt")
                     continue
+                if m in ("ptest", "vptest") and len(ops) == 2:
+                    is256 = self._is_ymm_insn(i)
+                    kind = "yi" if is256 else "i"
+                    intr = "_mm256_testz_si256" if is256 else "_mm_testz_si128"
+                    a, b = self.vread(k, ops[0], kind), self.vread(k, ops[1], kind)
+                    t = self.vtemp("1004")
+                    self.intrin(k, intr, t, [(a, ""), (b, "")])
+                    # testz returns 1 iff (a & b) == 0, i.e. ZF == 1; so je (e) checks t == 1, jne (ne) checks t != 1.
+                    flags = (t, "1:1004", "zonly")
+                    continue
                 if self.vex_insn(k, i):
                     continue
                 if self.vec_insn(k, i):
@@ -3796,7 +4235,7 @@ class Lifter:
                     dreg = canon(self.md.reg_name(ops[0].reg))
                     src = self.opnd(k, ops[1], sty)
                     ds = self.reach_defs.get((k, dreg), set())
-                    keep_old = any(d[0] != "undef" for d in ds)
+                    keep_old = any(d[0] not in ("undef", "entry") or (d[0] == "entry" and dreg in ARGR) for d in ds)
                     hlp = "_c2_%s%d%s" % (m, 64 if w == 8 else 32, "" if keep_old else "_nz")
                     if keep_old:
                         old_tok = "%s:%s" % (self.var_read(k, dreg), sty)
@@ -3804,6 +4243,88 @@ class Lifter:
                     else:
                         self.intrin(k, hlp, self.dst(k, ops[0], sty), [(src, "")])
                     flags = (src, "0:%s" % sty, "zonly")
+                    continue
+                if m == "andn" and len(ops) == 3 and ops[0].type == X.X86_OP_REG:
+                    w = ops[0].size
+                    if w not in (4, 8):
+                        raise Unsupported("instruction andn (size %d)" % w)
+                    sty = "2008" if w == 8 else "2004"
+                    s1, s2 = self.opnd(k, ops[1], sty), self.opnd(k, ops[2], sty)
+                    t = self.temp(sty)
+                    self.emit(k, "not", [t], [s1])
+                    d = self.dst(k, ops[0], sty)
+                    self.emit(k, "and", [d], [t, s2])
+                    flags = (d, "0:%s" % sty, "and")
+                    continue
+                if m in ("shlx", "shrx", "sarx") and len(ops) == 3 and ops[0].type == X.X86_OP_REG:
+                    w = ops[0].size
+                    if w not in (4, 8):
+                        raise Unsupported("instruction %s (size %d)" % (m, w))
+                    op = "shl" if m == "shlx" else "shr" if m == "shrx" else "sar"
+                    ty = ("1" if m == "sarx" else "2") + ("008" if w == 8 else "004")
+                    self.emit(k, op, [self.dst(k, ops[0], ty)], [self.opnd(k, ops[1], ty), self.opnd(k, ops[2], "2004")])
+                    # BMI2 shifts preserve EFLAGS.
+                    continue
+                if m == "rorx" and len(ops) == 3 and ops[0].type == X.X86_OP_REG and ops[2].type == X.X86_OP_IMM:
+                    w = ops[0].size
+                    if w not in (4, 8):
+                        raise Unsupported("instruction rorx (size %d)" % w)
+                    sty = "2008" if w == 8 else "2004"
+                    self.intrin(k, "_rotr64" if w == 8 else "_rotr", self.dst(k, ops[0], sty),
+                                [(self.opnd(k, ops[1], sty), ""), ("%d:1004" % (ops[2].imm & 63), "")])
+                    # BMI2 rorx preserves EFLAGS.
+                    continue
+                if m in ("blsr", "blsi", "blsmsk") and len(ops) == 2 and ops[0].type == X.X86_OP_REG:
+                    w = ops[0].size
+                    if w not in (4, 8):
+                        raise Unsupported("instruction %s (size %d)" % (m, w))
+                    sty = "2008" if w == 8 else "2004"
+                    s = self.opnd(k, ops[1], sty)
+                    t = self.temp(sty)
+                    if m == "blsr":
+                        self.emit(k, "sub", [t], [s, "1:%s" % sty])
+                        self.emit(k, "and", [self.dst(k, ops[0], sty)], [s, t])
+                    elif m == "blsi":
+                        self.emit(k, "neg", [t], [s])
+                        self.emit(k, "and", [self.dst(k, ops[0], sty)], [s, t])
+                    else:
+                        self.emit(k, "sub", [t], [s, "1:%s" % sty])
+                        self.emit(k, "xor", [self.dst(k, ops[0], sty)], [s, t])
+                    flags = None
+                    continue
+                if m == "bextr" and len(ops) == 3 and ops[0].type == X.X86_OP_REG:
+                    w = ops[0].size
+                    if w not in (4, 8):
+                        raise Unsupported("instruction bextr (size %d)" % w)
+                    sty = "2008" if w == 8 else "2004"
+                    ctl = self.opnd(k, ops[2], "2004")
+                    t_st, t_sh, t_ln = self.temp("2004"), self.temp("2004"), self.temp("2004")
+                    self.emit(k, "and", [t_st], [ctl, "255:2004"])
+                    self.emit(k, "shr", [t_sh], [ctl, "8:2001"])
+                    self.emit(k, "and", [t_ln], [t_sh, "255:2004"])
+                    self.intrin(k, "_bextr_u64" if w == 8 else "_bextr_u32", self.dst(k, ops[0], sty),
+                                [(self.opnd(k, ops[1], sty), ""), (t_st, ""), (t_ln, "")])
+                    flags = None
+                    continue
+                if m in ("shrd", "shld") and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
+                    w = ops[0].size
+                    if w not in (4, 8):
+                        raise Unsupported("instruction %s (size %d)" % (m, w))
+                    bits = 8 * w
+                    cnt = ops[2].imm & (bits - 1)
+                    sty = "2008" if w == 8 else "2004"
+                    dst_v = self.opnd(k, ops[0], sty)
+                    src_v = self.opnd(k, ops[1], sty)
+                    d = self.dst(k, ops[0], sty)
+                    if cnt == 0:
+                        self.emit(k, "OPASSIGN", [d], [dst_v])
+                    else:
+                        t1, t2 = self.temp(sty), self.temp(sty)
+                        op1, op2 = ("shr", "shl") if m == "shrd" else ("shl", "shr")
+                        self.emit(k, op1, [t1], [dst_v, "%d:2001" % cnt])
+                        self.emit(k, op2, [t2], [src_v, "%d:2001" % (bits - cnt)])
+                        self.emit(k, "or", [d], [t1, t2])
+                    flags = None
                     continue
                 if m.startswith("rep ") and m[4:-1] in ("stos", "movs") and m[-1] in "bwdq":
                     ch = m[-1]
@@ -4297,6 +4818,18 @@ class Lifter:
                 self.intrin(k, "_mm_set_ss", t1, [(f, "")])
                 self.intrin(k, "_mm_castps_si128", t2, [(t1, "")])
                 self.intrin(k, "_mm_cvtsi128_si32", self.dst(k, ops[0]).rsplit(":", 1)[0] + ":1004", [(t2, "")])
+            return flags
+        if m in ("roundss", "roundsd") and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
+            is_d = (m == "roundsd")
+            kind, ty = ("d", "e008") if is_d else ("f", "e004")
+            imm = "%d:1004" % (ops[2].imm & 0xFF)
+            t1, t2 = self.vtemp(VT[kind]), self.vtemp(VT[kind])
+            if ops[1].type == X.X86_OP_MEM:
+                self.intrin(k, "_mm_load_sd" if is_d else "_mm_load_ss", t1, [(self.opnd(k, ops[1], ty), kind)])
+            else:
+                self.intrin(k, "_mm_set_sd" if is_d else "_mm_set_ss", t1, [(self.opnd(k, ops[1], ty), "")])
+            self.intrin(k, "_mm_round_sd" if is_d else "_mm_round_ss", t2, [(t1, ""), (t1, ""), (imm, "")])
+            self.intrin(k, "_mm_cvtsd_f64" if is_d else "_mm_cvtss_f32", self.dst(k, ops[0], ty), [(t2, "")])
             return flags
         if m in ("cvtss2sd", "cvtsd2ss", "cvtps2pd", "cvtpd2ps"):     # the packed forms on a scalar: cl's
             dty, sty = ("e008", "e004") if m in ("cvtss2sd", "cvtps2pd") else ("e004", "e008")   # conversions
@@ -7638,9 +8171,13 @@ def unit(img, va, size, opts=None):
         body = eh_wrap(body, lf.opts["eh"], ret)
     typed = ["%s a%d" % (CT.get(lf.args_read.get(p, "1008"), "__int64"), p) for p in range(nargs)]
     need_imm = any(k in body or k in ret for k in (
-        "_mm_fmadd_", "_mm_fmsub_", "_mm_fnmadd_", "_mm_fnmsub_", "_mm256_", "__m256", "_tzcnt_u"))
+        "_mm_fmadd_", "_mm_fmsub_", "_mm_fnmadd_", "_mm_fnmsub_", "_mm256_", "__m256", "_tzcnt_u", "_bextr_u",
+        "_mm_cvtph_ps", "_mm_cvtps_ph", "_mm_round_", "_mm_dp_", "_mm_blend", "_mm_mullo_epi32",
+        "_mm_min_epi32", "_mm_max_epi32", "_mm_min_epu", "_mm_max_epu", "_mm_min_epi8", "_mm_max_epi8",
+        "_mm_min_epi16", "_mm_max_epi16", "_mm_abs_epi", "_mm_cvtepi", "_mm_cvtepu", "_mm_testz_",
+        "_mm_mul_epi32", "_mm_mul_epu32", "_mm_permute_"))
     head = ["#include <immintrin.h>"] if need_imm else (["#include <intrin.h>"] if em.intrin or "__m128" in body else [])
-    if ("__lzcnt" in body or "__lzcnt" in ret) and "#include <intrin.h>" not in head:
+    if any(k in body or k in ret for k in ("__lzcnt", "_rotr", "_rotl", "_BitScan")) and "#include <intrin.h>" not in head:
         head.append("#include <intrin.h>")
     if getattr(em, "mathh", False):
         head.insert(0, "#include <math.h>")

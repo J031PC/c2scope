@@ -102,12 +102,12 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertNotIn("force", t)
             self.assertNotIn("probes", t)
 
-            # Internal-linkage NCol* helpers must stay in absent_functions, never guessed in functions
+            # Internal NCol* helpers from public PDB module streams (S_LPROC32/S_GPROC32)
             fn_bases = {c2build.base_name(k) for k in t["functions"]}
             absent = set(t["absent_functions"])
             for sym in static_ncol:
-                self.assertNotIn(sym, fn_bases)
-                self.assertIn(sym, absent)
+                self.assertIn(sym, fn_bases)
+                self.assertNotIn(sym, absent)
             self.assertIn("NColor", fn_bases)
             self.assertIn("NColMdPerFuncInit", fn_bases)
 
@@ -3179,6 +3179,107 @@ class Msvc1916And1929Tests(unittest.TestCase):
             ncolil.infer_callee_clobbers(pairs_ext, "19.16.27054-x64", ltcg=True, exported_syms={"ext_helper"}),
             {},
         )
+
+    def test_pdb_lproc_ncol_entries_1916_1929(self):
+        core = (
+            "NColProcessCandidate",
+            "NColProcessCandidateRegion",
+            "NColBestCoverage",
+            "NColDeterminePhysregAvail",
+            "NColRewriteCandidate",
+            "NColSpillAllocatedReg",
+            "NColSubsumption",
+        )
+        for ver, exp_funcs, exp_absent, extra in (
+            ("19.16.27054-x64", 350, 69, ("@tailmatch@12",)),
+            ("19.29.30159-x64", 352, 66, ("@tailmatch@12", "@GetInlinee@28", "@InlineInlinee@28")),
+        ):
+            t = json.loads((ROOT / "tools" / "c2builds" / f"{ver}.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(t["functions"]), exp_funcs)
+            self.assertEqual(len(t["absent_functions"]), exp_absent)
+            for fn in core:
+                self.assertIn("@" + fn + "@4", t["functions"])
+                self.assertNotIn(fn, t["absent_functions"])
+                self.assertEqual(t["functions"]["@" + fn + "@4"][2], "pdb")
+            for k in extra:
+                self.assertIn(k, t["functions"])
+
+    def test_lift2il64_r8_vex_sse41_f16c_bmi_shrd_and_guards(self):
+        try:
+            import capstone as real_cs
+            if not hasattr(real_cs, "CS_OP_MEM"):
+                raise ModuleNotFoundError
+        except ModuleNotFoundError:
+            self.skipTest("capstone unavailable")
+        import lift2il64 as L
+
+        md = real_cs.Cs(real_cs.CS_ARCH_X86, real_cs.CS_MODE_64)
+        md.detail = True
+
+        class _TinyImg:
+            base = 0x180000000
+            dir64 = set()
+
+            def __init__(self, code):
+                self._c = code
+                self.md = md
+
+            def is_code(self, va):
+                return 0x180001000 <= va < 0x180001000 + len(self._c)
+
+            def is_ro(self, va, n):
+                return False
+
+            def read(self, va, n):
+                off = va - 0x180001000
+                return self._c[off:off + n]
+
+            def insns(self, va, sz):
+                return list(self.md.disasm(self.read(va, sz), va))
+
+            def tls_start(self):
+                return None
+
+        # vpermps ymm0, ymm1, ymm2; ret -> arg order must be (vals=a2/ymm2, idx=a1/ymm1)
+        src_perm, _ = L.unit(_TinyImg(bytes.fromhex("c4e27516c2 c3")), 0x180001000, 6)
+        self.assertIn("_mm256_permutevar8x32_ps", src_perm)
+        self.assertIn("#include <immintrin.h>", src_perm)
+
+        # vcvtph2ps ymm0, xmm0; ret
+        src_f16, _ = L.unit(_TinyImg(bytes.fromhex("c4e27d13c0 c3")), 0x180001000, 6)
+        self.assertIn("_mm256_cvtph_ps", src_f16)
+
+        # vptest xmm0, xmm1; je +6; mov eax, 2; ret; mov eax, 1; ret
+        # il2c inverts the early-return branch: if (testz != 1) return 2; return 1;
+        code_pt = bytes.fromhex("c4e27917c1 7406 b802000000 c3 b801000000 c3")
+        src_pt, _ = L.unit(_TinyImg(code_pt), 0x180001000, len(code_pt))
+        self.assertIn("_mm_testz_si128", src_pt)
+        self.assertIn("!= (int)1", src_pt)
+
+        # vptest xmm0, xmm1; jl +5; mov eax, 1; ret -> must reject undefined flag after vptest
+        code_pt_bad = bytes.fromhex("c4e27917c1 7c05 b801000000 c3")
+        with self.assertRaises(L.Unsupported):
+            L.unit(_TinyImg(code_pt_bad), 0x180001000, len(code_pt_bad))
+
+        # bsf eax, ecx; cmovne edx, eax; mov eax, edx; ret -> eax not live-in, must use _nz
+        src_bsf, _ = L.unit(_TinyImg(bytes.fromhex("0fbcc1 0f45d0 8bc2 c3")), 0x180001000, 9)
+        self.assertIn("_c2_bsf32_nz", src_bsf)
+        self.assertNotIn("v1001", src_bsf)
+
+        # andn eax, ecx, edx; ret
+        src_andn, _ = L.unit(_TinyImg(bytes.fromhex("c4e270f2c2 c3")), 0x180001000, 6)
+        self.assertIn("~", src_andn)
+        self.assertIn("&", src_andn)
+
+        # rorx rax, rcx, 17; ret
+        src_rorx, _ = L.unit(_TinyImg(bytes.fromhex("c4e3fbf0c111 c3")), 0x180001000, 7)
+        self.assertIn("_rotr64", src_rorx)
+        self.assertIn("#include <intrin.h>", src_rorx)
+
+        # shrd eax, edx, 24; ret
+        src_shrd, _ = L.unit(_TinyImg(bytes.fromhex("0facd018 c3")), 0x180001000, 5)
+        self.assertIn(">> (unsigned char)24", src_shrd)
+        self.assertIn("<< (unsigned char)8", src_shrd)
 
 
 if __name__ == "__main__":
