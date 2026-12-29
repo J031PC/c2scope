@@ -180,6 +180,7 @@ VEX_BCAST_256 = {
     "vbroadcastss": ("_mm256_broadcast_ss", "_mm256_set1_ps", "yf", "e004", "f"),
     "vbroadcastsd": ("_mm256_broadcast_sd", "_mm256_set1_pd", "yd", "e008", "d"),
 }
+VEX_LANE_256 = ("vinsertf128", "vextractf128", "vinserti128", "vextracti128", "vperm2f128", "vperm2i128")
 
 
 
@@ -384,6 +385,8 @@ class Lifter:
             rn.discard(canon(self.md.reg_name(i.operands[1].reg)))
         if m.startswith("cmov") and i.operands and i.operands[0].type == X.X86_OP_REG:
             rn.add(canon(self.md.reg_name(i.operands[0].reg)))     # the value kept when the condition fails
+        if m in ("bsf", "bsr") and i.operands and i.operands[0].type == X.X86_OP_REG:
+            rn.add(canon(self.md.reg_name(i.operands[0].reg)))     # dst preserved when src == 0
         if m in ("cmp", "test", "bt", "comiss", "ucomiss", "comisd", "ucomisd", "push") or m in VEX_CMP or m.startswith("j"):
             wn = set()                       # (capstone lists the first operand of test / cmp as written)
         if m in ("cmp", "test"):             # and leaves out a register operand of `test word ptr [m], dx`
@@ -1793,6 +1796,8 @@ class Lifter:
             return {"jb": "ne", "jae": "e"}.get(jm)
         if fl == "neg":                        # after neg x: CF = (x != 0), ZF = (x == 0)
             return {"jb": "ne", "jae": "e", "je": "e", "jne": "ne"}.get(jm)
+        if fl == "zonly":                      # after bsf/bsr: only ZF = (src == 0) is defined
+            return {"je": "e", "jne": "ne"}.get(jm)
         return CCOF.get(jm)
 
     # ---- division by a constant: cl's multiply-high sequences
@@ -2011,7 +2016,7 @@ class Lifter:
             i.mnemonic in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and
             i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and
             i.operands[1].reg == i.operands[2].reg)) or (i.mnemonic in VEX_FMA and not VEX_FMA[i.mnemonic][3]) or \
-            (i.mnemonic in VEX_BCAST_256 and self._is_ymm_insn(i))
+            (i.mnemonic in VEX_BCAST_256 and self._is_ymm_insn(i)) or i.mnemonic in VEX_LANE_256
         self.vec_used = any(i.mnemonic in PACKED or copy16(k, i) or copy32(k, i) or is_vex_packed(i)
                             for k, i in enumerate(self.ins))
         if not self.vec_used:
@@ -2053,6 +2058,30 @@ class Lifter:
                     if self.find((k, r)) in origin:
                         raise Unsupported("a vector written into a scalar argument's web")
                     mark(self.find((k, r)), kout)
+                continue
+            if m in VEX_LANE_256:
+                if m in ("vinserti128", "vextracti128", "vperm2i128"):
+                    k256, k128 = "yi", "i"
+                else:
+                    # Keep yd if any operand web is already yd; default to yf.
+                    is_d = False
+                    for n in self.xmm_ops(i):
+                        rn_ = canon(self.md.reg_name(i.operands[n].reg))
+                        wk_ = self.vk.get(self.find((k, rn_)) if n == 0 else self.root_r(k, rn_))
+                        if wk_ in ("yd", "d"):
+                            is_d = True
+                            break
+                    k256, k128 = ("yd", "d") if is_d else ("yf", "f")
+                for n in self.xmm_ops(i):
+                    rn_ = canon(self.md.reg_name(i.operands[n].reg))
+                    op_kind = k128 if (m in ("vinsertf128", "vinserti128") and n == 2) or \
+                        (m in ("vextractf128", "vextracti128") and n == 0) else k256
+                    if n == 0:
+                        if self.find((k, rn_)) in origin:
+                            raise Unsupported("a vector written into a scalar argument's web")
+                        mark(self.find((k, rn_)), op_kind)
+                    else:
+                        mark(self.root_r(k, rn_), op_kind)
                 continue
             if m in VEX_PACKED:
                 if m in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and \
@@ -2741,6 +2770,61 @@ class Lifter:
                 st = ({"yf": "_mm256_storeu_ps", "yd": "_mm256_storeu_pd", "yi": "_mm256_storeu_si256"} if una else
                       {"yf": "_mm256_store_ps", "yd": "_mm256_store_pd", "yi": "_mm256_store_si256"})[kind]
                 self.intrin(k, st, None, [(mt, pc), (v, "")])
+            return True
+        # 6. AVX1/AVX2 256-bit lane insert / extract / permute
+        if m in ("vinsertf128", "vinserti128") and len(ops) == 4 and ops[3].type == X.X86_OP_IMM:
+            if m == "vinserti128":
+                k256, k128, intr, ldm, mty, pc = "yi", "i", "_mm256_inserti128_si256", "_mm_loadu_si128", "1001", "i"
+            else:
+                wk = self.vkind_w(k, self.md.reg_name(ops[0].reg)) if ops[0].type == X.X86_OP_REG else None
+                rk = self.vkind_r(k, self.md.reg_name(ops[1].reg)) if ops[1].type == X.X86_OP_REG else None
+                is_d = (wk == "yd" or rk == "yd")
+                k256, k128 = ("yd", "d") if is_d else ("yf", "f")
+                intr = "_mm256_insertf128_pd" if is_d else "_mm256_insertf128_ps"
+                ldm = "_mm_loadu_pd" if is_d else "_mm_loadu_ps"
+                mty, pc = ("e008", "d") if is_d else ("e004", "f")
+            a = self.vread(k, ops[1], k256)
+            if ops[2].type == X.X86_OP_MEM:
+                b = self.vtemp(VT[k128])
+                self.intrin(k, ldm, b, [(self.opnd(k, ops[2], mty), pc)])
+            else:
+                b = self.vread(k, ops[2], k128)
+            imm = ops[3].imm & 1
+            self.vwrite(k, ops[0], k256, lambda d: self.intrin(k, intr, d, [(a, ""), (b, ""), ("%d:1004" % imm, "")]))
+            return True
+        if m in ("vextractf128", "vextracti128") and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
+            if m == "vextracti128":
+                k256, k128, intr, stm, mty, pc = "yi", "i", "_mm256_extracti128_si256", "_mm_storeu_si128", "1001", "i"
+            else:
+                rk = self.vkind_r(k, self.md.reg_name(ops[1].reg)) if ops[1].type == X.X86_OP_REG else None
+                wk = self.vkind_w(k, self.md.reg_name(ops[0].reg)) if ops[0].type == X.X86_OP_REG else None
+                is_d = (rk == "yd" or wk == "d")
+                k256, k128 = ("yd", "d") if is_d else ("yf", "f")
+                intr = "_mm256_extractf128_pd" if is_d else "_mm256_extractf128_ps"
+                stm = "_mm_storeu_pd" if is_d else "_mm_storeu_ps"
+                mty, pc = ("e008", "d") if is_d else ("e004", "f")
+            a = self.vread(k, ops[1], k256)
+            imm = ops[2].imm & 1
+            if ops[0].type == X.X86_OP_REG:
+                self.vwrite(k, ops[0], k128, lambda d: self.intrin(k, intr, d, [(a, ""), ("%d:1004" % imm, "")]))
+            else:
+                t = self.vtemp(VT[k128])
+                self.intrin(k, intr, t, [(a, ""), ("%d:1004" % imm, "")])
+                self.intrin(k, stm, None, [(self.opnd(k, ops[0], mty), pc), (t, "")])
+            return True
+        if m in ("vperm2f128", "vperm2i128") and len(ops) == 4 and ops[3].type == X.X86_OP_IMM:
+            if m == "vperm2i128":
+                k256, intr = "yi", "_mm256_permute2x128_si256"
+            else:
+                wk = self.vkind_w(k, self.md.reg_name(ops[0].reg)) if ops[0].type == X.X86_OP_REG else None
+                rk = self.vkind_r(k, self.md.reg_name(ops[1].reg)) if ops[1].type == X.X86_OP_REG else None
+                is_d = (wk == "yd" or rk == "yd")
+                k256 = "yd" if is_d else "yf"
+                intr = "_mm256_permute2f128_pd" if is_d else "_mm256_permute2f128_ps"
+            a = self.vread(k, ops[1], k256)
+            b = self.vread(k, ops[2], k256)
+            imm = ops[3].imm & 0xFF
+            self.vwrite(k, ops[0], k256, lambda d: self.intrin(k, intr, d, [(a, ""), (b, ""), ("%d:1004" % imm, "")]))
             return True
         raise Unsupported("256-bit VEX %s" % m)
 
@@ -3694,6 +3778,33 @@ class Lifter:
                     self.intrin(k, "__popcnt64" if w == 8 else "__popcnt", self.dst(k, ops[0]), [(src, "")])
                     flags = None
                     continue
+                if m in ("tzcnt", "lzcnt"):
+                    w = ops[0].size
+                    if w not in (4, 8) or ops[0].type != X.X86_OP_REG:
+                        raise Unsupported("instruction %s (size %d)" % (m, w))
+                    src = self.opnd(k, ops[1], "2008" if w == 8 else "2004")
+                    intr = ("_tzcnt_u64" if w == 8 else "_tzcnt_u32") if m == "tzcnt" else \
+                        ("__lzcnt64" if w == 8 else "__lzcnt")
+                    self.intrin(k, intr, self.dst(k, ops[0], "2008" if w == 8 else "2004"), [(src, "")])
+                    flags = None
+                    continue
+                if m in ("bsf", "bsr"):
+                    w = ops[0].size
+                    if w not in (4, 8) or ops[0].type != X.X86_OP_REG:
+                        raise Unsupported("instruction %s (size %d)" % (m, w))
+                    sty = "2008" if w == 8 else "2004"
+                    dreg = canon(self.md.reg_name(ops[0].reg))
+                    src = self.opnd(k, ops[1], sty)
+                    ds = self.reach_defs.get((k, dreg), set())
+                    keep_old = any(d[0] != "undef" for d in ds)
+                    hlp = "_c2_%s%d%s" % (m, 64 if w == 8 else 32, "" if keep_old else "_nz")
+                    if keep_old:
+                        old_tok = "%s:%s" % (self.var_read(k, dreg), sty)
+                        self.intrin(k, hlp, self.dst(k, ops[0], sty), [(src, ""), (old_tok, "")])
+                    else:
+                        self.intrin(k, hlp, self.dst(k, ops[0], sty), [(src, "")])
+                    flags = (src, "0:%s" % sty, "zonly")
+                    continue
                 if m.startswith("rep ") and m[4:-1] in ("stos", "movs") and m[-1] in "bwdq":
                     ch = m[-1]
                     pty = {"b": "2001", "w": "2002", "d": "2004", "q": "2008"}[ch]
@@ -4628,6 +4739,21 @@ def make_emitter(il, params, ret):
                             % (S, S, S, S))
                 if nm == "hold16p" and not any("Hold16 " in p for p in self.prelude):
                     self.prelude.append(HOLD16P)
+                mbs = re.match(r"^_c2_(bsf|bsr)(32|64)(_nz)?$", nm)
+                if mbs and not any(" " + nm + "(" in p for p in self.prelude):
+                    kind_b, bits_b, nz_b = mbs.groups()
+                    scan = "_BitScanForward" if kind_b == "bsf" else "_BitScanReverse"
+                    if bits_b == "64":
+                        scan += "64"
+                    ct = "unsigned __int64" if bits_b == "64" else "unsigned int"
+                    if nz_b:
+                        self.prelude.append(
+                            "static __forceinline %s %s(%s x) { unsigned long i = 0; %s(&i, x); return (%s)i; }\n"
+                            % (ct, nm, ct, scan, ct))
+                    else:
+                        self.prelude.append(
+                            "static __forceinline %s %s(%s x, %s old) { unsigned long i; return %s(&i, x) ? (%s)i : old; }\n"
+                            % (ct, nm, ct, ct, scan, ct))
                 mnc = re.match(r"^nullcast_(down|up)(\d+)$", nm)
                 if mnc:
                     K = int(mnc.group(2))
@@ -5752,6 +5878,121 @@ def _eh_intervals_overlap(a0, a1, b0, b1):
     return a0 < b1 and b0 < a1
 
 
+def _eh_callee_this_extent(img, callee_va):
+    """Conservative upper bound of [rcx + disp] byte offsets directly accessed by `callee_va`
+    (bounded <= 64 instructions / 16 blocks, following at most one direct jmp rel32 ILT thunk).
+    Returns 0 if nothing is proved; cached per-Image on img._eh_this_ext_cache."""
+    if not callee_va:
+        return 0
+    cache = getattr(img, "_eh_this_ext_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            img._eh_this_ext_cache = cache
+        except Exception:
+            pass
+    if callee_va in cache:
+        return cache[callee_va]
+
+    def _finish(val):
+        cache[callee_va] = val
+        return val
+
+    if not hasattr(img, "is_code") or not img.is_code(callee_va):
+        return _finish(0)
+    va = callee_va
+    first = img.insns(va, 16)
+    if first and first[0].mnemonic == "jmp" and first[0].operands and first[0].operands[0].type == X.X86_OP_IMM:
+        tgt = first[0].operands[0].imm
+        if not img.is_code(tgt):
+            return _finish(0)
+        va = tgt
+    pd, _begins, _ends = _eh_pdata_index(img)
+    if va in pd:
+        span = min(pd[va][0] - va, 512)
+    else:
+        span = 256
+    if span <= 0:
+        return _finish(0)
+    insns = img.insns(va, span)
+    if not insns:
+        return _finish(0)
+    by_addr = {ins.address: ins for ins in insns}
+    max_ext = 0
+    # Worklist entries: (addr, frozenset of GPRs currently aliasing entry rcx)
+    work = [(insns[0].address, frozenset(("rcx",)))]
+    seen = {}
+    n_insns = 0
+    blocks_seen = set()
+    vol_gpr = frozenset(("rax", "rcx", "rdx", "r8", "r9", "r10", "r11"))
+    while work and n_insns < 64 and len(blocks_seen) <= 16:
+        addr, aliases = work.pop()
+        if addr not in by_addr:
+            continue
+        prev = seen.get(addr)
+        if prev is not None and aliases <= prev:
+            continue
+        seen[addr] = aliases if prev is None else (prev & aliases)
+        aliases = seen[addr]
+        if not aliases:
+            continue
+        blocks_seen.add(addr)
+        cur = addr
+        while cur in by_addr and n_insns < 64:
+            ins = by_addr[cur]
+            n_insns += 1
+            m, ops = ins.mnemonic, ins.operands
+            # Collect direct [this_alias + disp] reads/writes (no index register)
+            for op in ops:
+                if op.type == X.X86_OP_MEM and op.mem.base and not op.mem.index:
+                    bname = canon(img.md.reg_name(op.mem.base))
+                    if bname in aliases and 0 <= op.mem.disp < 4096 and op.size > 0:
+                        if op.mem.disp + op.size > max_ext:
+                            max_ext = op.mem.disp + op.size
+            # Update alias set on simple mov / call / writes
+            nxt_aliases = set(aliases)
+            if m == "mov" and len(ops) == 2 and ops[0].type == X.X86_OP_REG:
+                dst = canon(img.md.reg_name(ops[0].reg))
+                if ops[1].type == X.X86_OP_REG and ops[0].size == 8 and ops[1].size == 8:
+                    src = canon(img.md.reg_name(ops[1].reg))
+                    if src in aliases:
+                        nxt_aliases.add(dst)
+                    else:
+                        nxt_aliases.discard(dst)
+                else:
+                    nxt_aliases.discard(dst)
+            elif m == "call":
+                nxt_aliases -= vol_gpr
+            else:
+                try:
+                    _rd, wr = ins.regs_access()
+                except Exception:
+                    wr = ()
+                for r in wr:
+                    rn = canon(img.md.reg_name(r))
+                    if rn in nxt_aliases:
+                        nxt_aliases.discard(rn)
+                for op in ops:
+                    if op.type == X.X86_OP_REG and (op.access & capstone.CS_AC_WRITE):
+                        nxt_aliases.discard(canon(img.md.reg_name(op.reg)))
+            aliases = frozenset(nxt_aliases)
+            if m in ("ret", "repz ret", "rep ret"):
+                break
+            if m == "jmp":
+                if ops and ops[0].type == X.X86_OP_IMM and ops[0].imm in by_addr and aliases:
+                    work.append((ops[0].imm, aliases))
+                break
+            if m in _EH_CFG_COND_MNEMS:
+                if ops and ops[0].type == X.X86_OP_IMM and ops[0].imm in by_addr and aliases:
+                    work.append((ops[0].imm, aliases))
+                cur = ins.address + ins.size
+                continue
+            if m in _EH_CFG_FORBIDDEN_MNEMS or not aliases:
+                break
+            cur = ins.address + ins.size
+    return _finish(max_ext)
+
+
 _EH_CFG_MAX_INSNS = 128
 _EH_CFG_MAX_NO_PDATA_BYTES = 256
 _EH_CFG_MAX_PDATA_BYTES = 4096
@@ -6853,6 +7094,81 @@ def rebuild_eh_raii_scopes(text, lf):
                 if len(hits) != 1:
                     return _decline("ctor_dtor_match_failed")
 
+    # 6b. Expand frame EH object size past interior-field LEAs ONLY when binary-proved by ctor/dtor
+    # [rcx+disp] accesses and strictly bounded inside the object's matched scope and hard neighbors.
+    for s in range(n_states):
+        if st_info[s]["kind"] != "frame":
+            continue
+        fo = st_info[s]["loc_key"][1]
+        old_sz = st_info[s]["obj_size"]
+        old_hi = fo + old_sz
+        hard_bounds = [f for f in eh_frame_fos if f > fo]
+        hard_bounds += [f for f in other_local_fos if f > fo]
+        hard_bounds += [sfo for sfo in saves if sfo > fo]
+        if eh_help is not None and eh_help > fo:
+            hard_bounds.append(eh_help)
+        if gs_cookie_fo is not None and gs_cookie_fo > fo:
+            hard_bounds.append(gs_cookie_fo)
+        if push_bot > fo:
+            hard_bounds.append(push_bot)
+        if fr_hi is not None and fr_hi > fo:
+            hard_bounds.append(fr_hi)
+        if not hard_bounds:
+            continue
+        hard_hi = min(hard_bounds)
+        if old_hi >= hard_hi or not any(old_hi == f for f in non_eh_lea_fos):
+            continue
+        ext_ctor = _eh_callee_this_extent(lf.img, matched[s]["ctor"]["callee"])
+        ext_dtor = _eh_callee_this_extent(lf.img, st_info[s]["dtor_va"])
+        callee_ext = max(ext_ctor, ext_dtor)
+        proved_hi = min(hard_hi, fo + callee_ext)
+        if proved_hi <= old_hi:
+            continue
+        # Verify zero overlap with any other EH object, local, save, eh_help, gs cookie, or indexed array
+        ok_exp = True
+        if gs_cookie_fo is not None and _eh_intervals_overlap(fo, proved_hi, gs_cookie_fo, gs_cookie_fo + 8):
+            ok_exp = False
+        if eh_help is not None and _eh_intervals_overlap(fo, proved_hi, eh_help, eh_help + 8):
+            ok_exp = False
+        for sfo, sreg in saves.items():
+            sw = 16 if str(sreg).startswith("xmm") else 8
+            if _eh_intervals_overlap(fo, proved_hi, sfo, sfo + sw):
+                ok_exp = False
+        for l0, l1 in other_local_spans:
+            if _eh_intervals_overlap(fo, proved_hi, l0, l1):
+                ok_exp = False
+        for s2 in range(n_states):
+            if s2 != s and st_info[s2]["kind"] == "frame":
+                fo2, hi2 = st_info[s2]["loc_key"][1], st_info[s2]["loc_key"][1] + st_info[s2]["obj_size"]
+                if _eh_intervals_overlap(fo, proved_hi, fo2, hi2):
+                    ok_exp = False
+        for _, ifo, _ in lframe_idxs:
+            if ifo < proved_hi:
+                ok_exp = False
+        # Every deref/lea in [old_hi, proved_hi) must stay inside s's matched scope, outside switch, non-straddling
+        new_lines = set()
+        cblk = matched[s]["ctor_block"]
+        c_li, se_li = matched[s]["ctor"]["line"], matched[s]["scope_end"]
+        for li, dfo, dw, _doff, _dty in lframe_derefs:
+            if _eh_intervals_overlap(dfo, dfo + dw, old_hi, proved_hi):
+                if not (fo <= dfo and dfo + dw <= proved_hi):
+                    ok_exp = False
+                    break
+                if not (is_anc_blk(cblk, block_of[li]) and c_li <= li <= se_li) or blk_in_switch(block_of[li]):
+                    ok_exp = False
+                    break
+                new_lines.add(li)
+        if ok_exp:
+            for li, lfo, _loff in lframe_leas:
+                if old_hi <= lfo < proved_hi:
+                    if not (is_anc_blk(cblk, block_of[li]) and c_li <= li <= se_li) or blk_in_switch(block_of[li]):
+                        ok_exp = False
+                        break
+                    new_lines.add(li)
+        if ok_exp:
+            st_info[s]["obj_size"] = proved_hi - fo
+            loc_extra_uses[st_info[s]["loc_key"]].update(new_lines)
+
     # 7. Verify exact lexical nesting matches info["states"] parent chain
     def in_state_scope(q, li):
         m = matched[q]
@@ -7321,8 +7637,11 @@ def unit(img, va, size, opts=None):
     if lf.opts.get("eh"):
         body = eh_wrap(body, lf.opts["eh"], ret)
     typed = ["%s a%d" % (CT.get(lf.args_read.get(p, "1008"), "__int64"), p) for p in range(nargs)]
-    need_imm = any(k in body or k in ret for k in ("_mm_fmadd_", "_mm_fmsub_", "_mm_fnmadd_", "_mm_fnmsub_", "_mm256_", "__m256"))
+    need_imm = any(k in body or k in ret for k in (
+        "_mm_fmadd_", "_mm_fmsub_", "_mm_fnmadd_", "_mm_fnmsub_", "_mm256_", "__m256", "_tzcnt_u"))
     head = ["#include <immintrin.h>"] if need_imm else (["#include <intrin.h>"] if em.intrin or "__m128" in body else [])
+    if ("__lzcnt" in body or "__lzcnt" in ret) and "#include <intrin.h>" not in head:
+        head.append("#include <intrin.h>")
     if getattr(em, "mathh", False):
         head.insert(0, "#include <math.h>")
     if em.prelude:
@@ -7403,25 +7722,89 @@ def unit(img, va, size, opts=None):
 _pe = {}
 
 
+def pdata_span(img, va=None):
+    """Map primary (non-chained) .pdata entries to contiguous function extents, merging trailing
+    UNW_FLAG_CHAININFO fragments whose chain walk terminates at the same primary entry.
+
+    Returns `{entry_va: {"size": total_bytes, "fragments": count}}`, or a single tuple
+    `(total_bytes, count)` when `va` is specified (None if not a primary entry).
+    """
+    import struct
+    dd = img.pe.OPTIONAL_HEADER.DATA_DIRECTORY[3]
+    raw = img.pe.get_data(dd.VirtualAddress, dd.Size) if dd.Size else b""
+    ents = []
+    for k in range(0, len(raw) - 11, 12):
+        b, e, u = struct.unpack_from("<III", raw, k)
+        if not b or e <= b:
+            continue
+        ents.append((b, e, u))
+
+    def _uflags(u_rva):
+        try:
+            b0, _plen, ncode, _freg = struct.unpack_from("<BBBB", img.pe.get_data(u_rva, 4), 0)
+            return b0 >> 3, ncode
+        except Exception:
+            return None, 0
+
+    def _chain_root(u_rva):
+        cur = u_rva
+        seen = set()
+        for _ in range(16):
+            if cur in seen:
+                return None
+            seen.add(cur)
+            fl, ncode = _uflags(cur)
+            if fl is None:
+                return None
+            if not (fl & 4):
+                return cur
+            off = cur + 4 + ((ncode + 1) & ~1) * 2
+            try:
+                cb, _ce, cu = struct.unpack_from("<III", img.pe.get_data(off, 12), 0)
+            except Exception:
+                return None
+            if not cb:
+                return None
+            cur = cu
+        return None
+
+    by_begin = {}
+    root_by_unwind = {}
+    for b, e, u in ents:
+        fl, _nc = _uflags(u)
+        if fl is None:
+            continue
+        by_begin.setdefault(b, (b, e, u, fl))
+    out = {}
+    for b, e, u, fl in by_begin.values():
+        if fl & 4:
+            continue
+        end = e
+        n_frags = 1
+        while end in by_begin:
+            nb, ne, nu, nfl = by_begin[end]
+            if not (nfl & 4):
+                break
+            if nu not in root_by_unwind:
+                root_by_unwind[nu] = _chain_root(nu)
+            if root_by_unwind[nu] != u:
+                break
+            end = ne
+            n_frags += 1
+        out[img.base + b] = {"size": end - b, "fragments": n_frags}
+    if va is not None:
+        rec = out.get(va)
+        return (rec["size"], rec["fragments"]) if rec else None
+    return out
+
+
 def index(img=None):
-    """va -> {"size": N, "flags": [...]} from INDEX, else from the image's .pdata (unchained entries)."""
+    """va -> {"size": N, "flags": [...]} from INDEX, else from the image's .pdata (merging
+    contiguous UNW_FLAG_CHAININFO fragments that belong to the same primary entry)."""
     if INDEX:
         d = json.load(open(INDEX))
         return {int(f["address"], 16): f for f in d["functions"]}
-    import struct
-    img = img or Image()
-    dd = img.pe.OPTIONAL_HEADER.DATA_DIRECTORY[3]
-    raw = img.pe.get_data(dd.VirtualAddress, dd.Size) if dd.Size else b""
-    out = {}
-    for k in range(0, len(raw) - 11, 12):
-        b, e, u = struct.unpack_from("<III", raw, k)
-        try:
-            flags = img.pe.get_data(u, 1)[0] >> 3
-        except Exception:
-            continue
-        if b and not flags & 4:                    # UNW_FLAG_CHAININFO: a later part of a split function
-            out[img.base + b] = {"size": e - b}
-    return out
+    return pdata_span(img or Image())
 
 
 EXTRA_SETS = []      # --extra-set: whole flag sets tried after the usual ones

@@ -149,6 +149,8 @@ def ctor_text(img, va, size, opts=None):
         c = s.get("cleanup")
         if not c or len(c["calls"]) != 1:
             return None
+        if c["calls"][0].get("via") in ("icall", "ijmp"):
+            return None
         r = c["calls"][0]["rcx"]
         if not r or r[0] != "home" or r[1] != 0:
             return None
@@ -157,7 +159,7 @@ def ctor_text(img, va, size, opts=None):
         states[r[2]] = c["calls"][0]["target"]
     if not states:
         return None
-    o = dict(opts or {}, callee_args=1)
+    o = dict(opts or {}, callee_args=1, noehraii=1)
     o.pop("eh", None)
     text, lf = L.unit(img, va, size, o)
     try:

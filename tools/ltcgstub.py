@@ -65,6 +65,10 @@ INORDER64 = ARGS64 + ("rax", "r10", "r11") + SAVED64 + tuple("xmm%d" % k for k i
 
 def full(name, x64=False):
     if x64:
+        if name and name.startswith(("ymm", "zmm")) and name[3:].isdigit():
+            k = int(name[3:])
+            if 0 <= k < 16:
+                return "xmm%d" % k
         return calleesum.FULL64.get(name, name if name.startswith("xmm") else None)
     return calleesum.FULL.get(name, name if name.startswith("xmm") else None)
 
@@ -202,7 +206,7 @@ class Code:
         w = set()
         for a in seen:
             i = self.ins(a)
-            if i.id == X.X86_INS_CALL:
+            if i.id == X.X86_INS_CALL or i.mnemonic == "vzeroupper":
                 continue
             try:
                 _, wr = i.regs_access()
@@ -260,14 +264,20 @@ class Code:
             a = work.pop()
             d = set(IN[a])
             i = self.ins(a)
-            try:
-                rd, wr = i.regs_access()
-            except capstone.CsError:
-                rd, wr = [], []
-            rd = {self.full(i.reg_name(r)) for r in rd} & gpr
-            wr = {self.full(i.reg_name(r)) for r in wr} & gpr
+            if i.mnemonic == "vzeroupper":
+                rd, wr = set(), set()
+            else:
+                try:
+                    rd, wr = i.regs_access()
+                except capstone.CsError:
+                    rd, wr = [], []
+                rd = {self.full(i.reg_name(r)) for r in rd} & gpr
+                wr = {self.full(i.reg_name(r)) for r in wr} & gpr
             if i.id in SELF_XOR and len(i.operands) == 2 and \
                     i.operands[0].type == i.operands[1].type == X.X86_OP_REG and i.operands[0].reg == i.operands[1].reg:
+                rd = set()
+            if i.mnemonic in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and \
+                    i.operands[1].type == i.operands[2].type == X.X86_OP_REG and i.operands[1].reg == i.operands[2].reg:
                 rd = set()
             if i.id == X.X86_INS_PUSH and i.operands[0].type == X.X86_OP_REG and \
                     self.full(i.reg_name(i.operands[0].reg)) in self.SAVED:
@@ -276,11 +286,12 @@ class Code:
                     i.operands[1].type == X.X86_OP_IMM and \
                     (i.operands[1].imm & 0xffffffff) == (0xffffffff if i.id == X.X86_INS_OR else 0):
                 rd = set()                                  # `or r, -1` / `and r, 0`: a constant, not a read
-            if self.x64 and i.id in (X.X86_INS_MOV, X.X86_INS_MOVAPS, X.X86_INS_MOVDQA) and len(i.operands) == 2 and \
+            if self.x64 and (i.id in (X.X86_INS_MOV, X.X86_INS_MOVAPS, X.X86_INS_MOVDQA) or
+                             i.mnemonic in ("vmovaps", "vmovups", "vmovdqa", "vmovdqu")) and len(i.operands) == 2 and \
                     i.operands[0].type == X.X86_OP_MEM and i.operands[1].type == X.X86_OP_REG and \
                     i.operands[0].mem.base in (X.X86_REG_RSP, X.X86_REG_RBP) and \
                     (self.full(i.reg_name(i.operands[1].reg)) in self.SAVED or
-                     i.reg_name(i.operands[1].reg) in ("xmm%d" % k for k in range(6, 16))):
+                     self.full(i.reg_name(i.operands[1].reg)) in ("xmm%d" % k for k in range(6, 16))):
                 rd = set()                                  # x64 prologue: a callee-saved register saved to the frame
             if not self.x64 and i.id == X.X86_INS_PUSH and i.operands[0].type == X.X86_OP_REG and \
                     full(i.reg_name(i.operands[0].reg)) == "ecx" and "ecx" not in d and a == va:
@@ -753,7 +764,10 @@ def main():
     ap.add_argument("--protos")
     ap.add_argument("--out")
     ap.add_argument("--prelude")
+    ap.add_argument("--c2", help="select c2scope compiler build (e.g. 17.00, 19.16, 19.29)")
     a = ap.parse_args(argv)
+    if a.c2:
+        os.environ["C2_BUILD"] = a.c2
     exe = calleesum.Exe(a.exe)
     code = Code(exe)
     if sub == "facts":
