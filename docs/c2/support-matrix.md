@@ -169,3 +169,4 @@ has no table: every tool was written for it first.
   now exact on c1 11/11, sum 13/13, xmm 33/33 (553/553 edges, 293 nodes), fold 22/22, vm 55/55, lz 66/66, sortx
   96/96 order (710/712 edges); offline fixtures `tests/data/sched17/1938/` and `sched17_1938_tests` (port-1938.md).
 - 2026-12-29: clarified the 19.38 `c2sched` and `schedwant` matrix cells into what works, what is still missing, and the one known limitation; implementation details remain in port-1938.md.
+- 2026-12-29: port-1938.md: corrected the unmapped-opcode example (raw 2201 is the label pseudo-opcode, not a new instruction) and named actual 19.38-only instructions with no 17.00 model row.
