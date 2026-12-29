@@ -305,6 +305,10 @@ class Image:
         for sec in self.pe.sections:
             if sec.Name.rstrip(b"\0").startswith(b".tls"):
                 return self.base + sec.VirtualAddress
+        d = self.pe.OPTIONAL_HEADER.DATA_DIRECTORY[9]      # StartAddressOfRawData when .tls is merged into .rdata
+        if d.VirtualAddress and d.Size >= 8:
+            val = int.from_bytes(self.read(self.base + d.VirtualAddress, 8), "little")
+            return val or None
         return None
 
     def is_code(self, va):
@@ -1800,15 +1804,200 @@ class Lifter:
         direct = d0 if depth == 0 and len(ds) == 1 and self.ins[d0].operands[1].type == X.X86_OP_IMM else None
         return vals.pop(), direct
 
+    def _is_tls_mem(self, k, op):
+        """True if memory operand op reads from a TLS base/address register discovered by find_tls()."""
+        if op.type != X.X86_OP_MEM or op.mem.segment != X.X86_REG_INVALID:
+            return False
+        m = op.mem
+        base = canon(self.md.reg_name(m.base)) if m.base else None
+        idx = canon(self.md.reg_name(m.index)) if m.index else None
+        if base and not idx:
+            ds = self.reach_defs.get((k, base), set())
+            if ds and all(d[0] in self.tls_base or d[0] in self.tls_addr for d in ds):
+                return True
+        if base and idx and m.scale == 1:
+            b_ds = self.reach_defs.get((k, base), set())
+            i_ds = self.reach_defs.get((k, idx), set())
+            if (b_ds and all(d[0] in self.tls_base for d in b_ds) and self.const_of(k, idx) is not None) or \
+                    (i_ds and all(d[0] in self.tls_base for d in i_ds) and self.const_of(k, base) is not None):
+                return True
+        return False
+
+    def _tls_slot_key(self, k, op):
+        """Normalized TLS slot key for matching a guard load and its post-call reload, or None."""
+        if not self._is_tls_mem(k, op):
+            return None
+        m = op.mem
+        base = canon(self.md.reg_name(m.base)) if m.base else None
+        idx = canon(self.md.reg_name(m.index)) if m.index else None
+        if base and not idx:
+            ds = self.reach_defs.get((k, base), set())
+            if ds and all(d[0] in self.tls_addr for d in ds):
+                addrs = {self.tls_addr[d[0]] + m.disp for d in ds}
+                return ("va", next(iter(addrs))) if len(addrs) == 1 else None
+            return ("off", m.disp)
+        b_ds = self.reach_defs.get((k, base), set())
+        if b_ds and all(d[0] in self.tls_base for d in b_ds):
+            v = self.const_of(k, idx)
+            return ("off", v + m.disp) if v is not None else None
+        v = self.const_of(k, base)
+        return ("off", v + m.disp) if v is not None else None
+
+    def find_tls_guards(self):
+        """Strip compiler-emitted /GA on-demand TLS guard checks (`cmp/movzx byte [tls+guard], 0; jne skip; call init;
+        [movzx reload]`) so lifted code can declare plain `extern __declspec(thread)` and recompile with /GA."""
+        self.tls_guard_insns = set()
+        if not (self.tls_base or self.tls_addr):
+            return
+        ins = self.ins
+        n = len(ins)
+        if n < 3:
+            return
+        guard_loads = set()
+        guard_calls = set()
+        # All jump targets pointing strictly inside an instruction index
+        addr_to_idx = {x.address: q for q, x in enumerate(ins)}
+        # Map each (k, r) def -> instruction indices reading it
+        def _users_of(def_k, r):
+            return [kk for (kk, rr), ds in self.reach_defs.items()
+                    if rr == r and kk != "exit" and isinstance(kk, int) and
+                    r in self.acc[kk][0] and (def_k, r) in ds]
+
+        cand_guard_slots = set()
+        for k in range(n - 1):
+            i = ins[k]
+            if i.mnemonic != "jne" or not i.operands or i.operands[0].type != X.X86_OP_IMM:
+                continue
+            tgt_va = i.operands[0].imm
+            if k + 1 >= n or ins[k + 1].mnemonic != "call" or ins[k + 1].operands[0].type != X.X86_OP_IMM:
+                continue
+            skip_set = {k, k + 1}
+            after_call = k + 2
+            reloaded = None
+            if after_call < n and ins[after_call].address == tgt_va:
+                pass
+            elif after_call + 1 < n and ins[after_call + 1].address == tgt_va and \
+                    ins[after_call].mnemonic == "movzx" and len(ins[after_call].operands) == 2 and \
+                    ins[after_call].operands[1].type == X.X86_OP_MEM and ins[after_call].operands[1].size == 1 and \
+                    self._is_tls_mem(after_call, ins[after_call].operands[1]):
+                reloaded = after_call
+                skip_set.add(after_call)
+            else:
+                continue
+            # Identify the preceding cmp or test instruction
+            prev = ins[k - 1]
+            if prev.mnemonic == "cmp" and len(prev.operands) == 2 and prev.operands[0].type == X.X86_OP_MEM and \
+                    prev.operands[0].size == 1 and prev.operands[1].type == X.X86_OP_IMM and \
+                    prev.operands[1].imm == 0 and self._is_tls_mem(k - 1, prev.operands[0]):
+                slot = self._tls_slot_key(k - 1, prev.operands[0])
+                if reloaded is not None and self._tls_slot_key(reloaded, ins[reloaded].operands[1]) != slot:
+                    continue
+                if slot is not None:
+                    cand_guard_slots.add(slot)
+                skip_set.add(k - 1)
+                self.tls_guard_insns |= skip_set
+                guard_calls.add(k + 1)
+                continue
+            if prev.mnemonic == "test" and len(prev.operands) == 2 and \
+                    prev.operands[0].type == X.X86_OP_REG and prev.operands[1].type == X.X86_OP_REG and \
+                    prev.operands[0].reg == prev.operands[1].reg and prev.operands[0].size == 1:
+                gr = canon(self.md.reg_name(prev.operands[0].reg))
+                ds = self.reach_defs.get((k - 1, gr), set())
+                if not ds or any(not isinstance(d[0], int) for d in ds):
+                    continue
+                slots = set()
+                ok_defs = True
+                for d in ds:
+                    di = ins[d[0]]
+                    if di.mnemonic == "movzx" and len(di.operands) == 2 and \
+                            di.operands[1].type == X.X86_OP_MEM and di.operands[1].size == 1 and \
+                            self._is_tls_mem(d[0], di.operands[1]):
+                        sk = self._tls_slot_key(d[0], di.operands[1])
+                        if sk is None:
+                            ok_defs = False
+                            break
+                        slots.add(sk)
+                    else:
+                        ok_defs = False
+                        break
+                if not ok_defs or len(slots) != 1:
+                    continue
+                slot = next(iter(slots))
+                if reloaded is not None and self._tls_slot_key(reloaded, ins[reloaded].operands[1]) != slot:
+                    continue
+                cand_guard_slots.add(slot)
+                skip_set.add(k - 1)
+                guard_loads |= {d[0] for d in ds}
+                self.tls_guard_insns |= skip_set
+                guard_calls.add(k + 1)
+        if not self.tls_guard_insns:
+            return
+        # Reject any jump that targets inside a skipped block (other than its own jne skipped target)
+        # Keep guard loads / reloads only if all their users are also in tls_guard_insns (fixed point).
+        cand_loads = set(guard_loads)
+        # Any movzx in tls_guard_insns (post-call reload) can stay skipped only if its users are all skipped.
+        changed = True
+        while changed:
+            changed = False
+            for ld in list(cand_loads):
+                dr = canon(self.md.reg_name(ins[ld].operands[0].reg))
+                us = _users_of(ld, dr)
+                if all(u in self.tls_guard_insns for u in us):
+                    if ld not in self.tls_guard_insns:
+                        self.tls_guard_insns.add(ld)
+                        changed = True
+                else:
+                    # Wait: if a real instruction uses this guard byte value, do not drop the load (or the guard)!
+                    cand_loads.discard(ld)
+        # Verify every skipped call's post-call reload is dead outside tls_guard_insns
+        for ld in list(self.tls_guard_insns):
+            if ins[ld].mnemonic == "movzx" and ins[ld].operands[0].type == X.X86_OP_REG:
+                dr = canon(self.md.reg_name(ins[ld].operands[0].reg))
+                us = _users_of(ld, dr)
+                if any(u not in self.tls_guard_insns for u in us):
+                    self.tls_guard_insns.discard(ld)
+        # Also skip constant offset movs that ONLY feed tls_guard_insns
+        for k, i in enumerate(ins):
+            if k in self.tls_guard_insns or k in self.tls_skip:
+                continue
+            if i.mnemonic == "mov" and len(i.operands) == 2 and i.operands[0].type == X.X86_OP_REG and \
+                    i.operands[1].type == X.X86_OP_IMM:
+                dr = canon(self.md.reg_name(i.operands[0].reg))
+                us = _users_of(k, dr)
+                if us and all(u in self.tls_guard_insns for u in us):
+                    self.tls_guard_insns.add(k)
+        # Do not skip a call if a non-skipped jump lands on it
+        for k, i in enumerate(ins):
+            if k in self.tls_guard_insns:
+                continue
+            if i.mnemonic.startswith("j") and i.operands and i.operands[0].type == X.X86_OP_IMM:
+                ti = addr_to_idx.get(i.operands[0].imm)
+                if ti in guard_calls:
+                    # Abort stripping that call's guard to be safe
+                    self.tls_guard_insns.discard(ti)
+                    if ti - 1 in self.tls_guard_insns and ins[ti - 1].mnemonic == "jne":
+                        self.tls_guard_insns.discard(ti - 1)
+                        if ti - 2 in self.tls_guard_insns:
+                            self.tls_guard_insns.discard(ti - 2)
+        self.tls_skip |= self.tls_guard_insns
+
     def find_tls(self):
         """`mov e, [rip+_tls_index]; mov b, gs:[0x58]; mov c, [b+e*8]`: c is this thread's TLS block; [c+D] is the
-        __declspec(thread) variable at .tls+D."""
+        __declspec(thread) variable at .tls+D. Also handles /GA (index 0 folded in): `mov b, gs:[0x58]` followed by
+        `mov c, [b]` or `add r, [b]`."""
         self.tls_base, self.tls_skip, self.tls_addr = set(), set(), {}
+        self.tls_guard_insns = set()
         ins = self.ins
+        tls_start = None
         for k, i in enumerate(ins):
             if not (i.mnemonic == "mov" and "gs:[0x58]" in i.op_str):
                 continue
+            if tls_start is None:
+                tls_start = self.img.tls_start()
+                if tls_start is None:
+                    raise Unsupported("TLS base unavailable")
             b = i.operands[0].reg
+            b_name = canon(self.md.reg_name(b))
             adds = [q for q in range(k + 1, min(k + 14, len(ins))) if ins[q].mnemonic == "add" and
                     ins[q].operands[1].type == X.X86_OP_MEM and ins[q].operands[1].mem.base == b and
                     ins[q].operands[1].mem.scale == 8]
@@ -1819,7 +2008,7 @@ class Lifter:
                 if d is None or d[0] in ("entry", "undef") or ins[d[0]].mnemonic != "mov" or \
                         ins[d[0]].operands[1].type != X.X86_OP_IMM:
                     raise Unsupported("TLS address shape")
-                self.tls_addr[q] = self.img.tls_start() + ins[d[0]].operands[1].imm
+                self.tls_addr[q] = tls_start + ins[d[0]].operands[1].imm
                 self.tls_skip.add(d[0])
             j = next((q for q in range(k + 1, min(k + 14, len(ins))) if ins[q].mnemonic == "mov" and
                       ins[q].operands[1].type == X.X86_OP_MEM and ins[q].operands[1].mem.base == b and
@@ -1833,6 +2022,47 @@ class Lifter:
                 self.tls_skip |= {q, k}
                 continue
             if j is None:
+                # /GA form (TLS index 0 folded in): `mov b, gs:[0x58]` followed by `mov c, [b]` and/or `add r, [b]`
+                adds0, j0 = [], None
+                for q in range(k + 1, min(k + 24, len(ins))):
+                    iq = ins[q]
+                    if len(iq.operands) == 2 and iq.operands[1].type == X.X86_OP_MEM and \
+                            iq.operands[1].mem.base == b and not iq.operands[1].mem.index and \
+                            not iq.operands[1].mem.disp:
+                        if iq.mnemonic == "add" and iq.operands[0].type == X.X86_OP_REG:
+                            adds0.append(q)
+                        elif iq.mnemonic == "mov" and iq.operands[0].type == X.X86_OP_REG and j0 is None:
+                            j0 = q
+                    if b_name in self.acc[q][1]:
+                        break
+                if adds0:
+                    for q in adds0:
+                        r = canon(self.md.reg_name(ins[q].operands[0].reg))
+                        got = self.imm_through_copies(q, r)
+                        if got is None:
+                            raise Unsupported("TLS address shape")
+                        self.tls_addr[q] = tls_start + got[0]
+                        if got[1] is not None:
+                            self.tls_skip.add(got[1])
+                    self.tls_skip.add(k)
+                if j0 is not None:
+                    self.tls_skip |= {k, j0}
+                    self.tls_base.add(j0)
+                    c = canon(self.md.reg_name(ins[j0].operands[0].reg))
+                    for q2 in range(j0 + 1, min(j0 + 14, len(ins))):
+                        i2 = ins[q2]
+                        if i2.mnemonic == "add" and len(i2.operands) == 2 and i2.operands[0].type == X.X86_OP_REG and \
+                                canon(self.md.reg_name(i2.operands[0].reg)) == c and i2.operands[1].type == X.X86_OP_REG:
+                            got = self.imm_through_copies(q2, canon(self.md.reg_name(i2.operands[1].reg)))
+                            if got is not None:
+                                self.tls_addr[q2] = tls_start + got[0]
+                                if got[1] is not None:
+                                    self.tls_skip.add(got[1])
+                            break
+                        if c in (canon(self.md.reg_name(x)) for x in i2.regs_access()[1]):
+                            break
+                if adds0 or j0 is not None:
+                    continue
                 raise Unsupported("TLS access shape")
             ir = ins[j].operands[1].mem.index
             q = self.tls_index_def(j, ir, k)
@@ -1850,12 +2080,33 @@ class Lifter:
                         canon(self.md.reg_name(i2.operands[0].reg)) == c and i2.operands[1].type == X.X86_OP_REG:
                     got = self.imm_through_copies(q2, canon(self.md.reg_name(i2.operands[1].reg)))
                     if got is not None:
-                        self.tls_addr[q2] = self.img.tls_start() + got[0]
+                        self.tls_addr[q2] = tls_start + got[0]
                         if got[1] is not None:
                             self.tls_skip.add(got[1])
                     break
                 if c in (canon(self.md.reg_name(x)) for x in i2.regs_access()[1]):
-                    break                                # c written by something else first
+                    break
+        # Global pass: recognize `add r_const, r_tls_base` anywhere in the function (not just within 14 insns).
+        if self.tls_base and tls_start is not None:
+            for q2, i2 in enumerate(ins):
+                if q2 in self.tls_addr or i2.mnemonic != "add" or len(i2.operands) != 2:
+                    continue
+                if i2.operands[0].type != X.X86_OP_REG or i2.operands[1].type != X.X86_OP_REG:
+                    continue
+                r_dst = canon(self.md.reg_name(i2.operands[0].reg))
+                r_src = canon(self.md.reg_name(i2.operands[1].reg))
+                ds_src = self.reach_defs.get((q2, r_src), set())
+                if ds_src and all(d[0] in self.tls_base for d in ds_src):
+                    got = self.imm_through_copies(q2, r_dst)
+                    if got is not None and got[0] >= 0:
+                        self.tls_addr[q2] = tls_start + got[0]
+                        if got[1] is not None:
+                            def_r = canon(self.md.reg_name(ins[got[1]].operands[0].reg))
+                            users = [kk for (kk, rr), ds in self.reach_defs.items()
+                                     if rr == def_r and isinstance(kk, int) and
+                                     def_r in self.acc[kk][0] and (got[1], def_r) in ds]
+                            if users == [q2]:
+                                self.tls_skip.add(got[1])                                # c written by something else first
 
     @staticmethod
     def cc_of(jm, fl):
@@ -3276,11 +3527,12 @@ class Lifter:
         self.reaching()
         self.real_maybe = set()
         self.find_tls()
+        self.find_tls_guards()
         pro = self.prologue()
-        self.pro = pro
+        self.pro = pro | self.tls_guard_insns
         self.find_gs_cookie(pro)
-        if self.gs_insns:
-            pro = pro | self.gs_insns
+        if self.gs_insns or self.tls_guard_insns:
+            pro = self.pro | self.gs_insns
             self.pro = pro
             self.reaching()
         self.find_out_slots()
@@ -3352,7 +3604,7 @@ class Lifter:
         # pass 1: decide call arguments and returns (which maybe-reads are real), then the webs
         self.call_toks = {}
         for k, i in enumerate(self.ins):
-            if k in self.gs_insns:
+            if k in self.gs_insns or k in self.tls_guard_insns:
                 continue
             if i.mnemonic == "call" or self.is_tailjmp(i):
                 self.call_toks[k] = None

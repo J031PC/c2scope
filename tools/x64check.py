@@ -93,7 +93,14 @@ class Pe:
             vsize, rva, rawsize, rawptr = struct.unpack_from("<IIII", d, h + 8)
             self.secs.append((d[h:h + 8].rstrip(b"\0").decode("latin-1"), self.base + rva, vsize, rawptr, rawsize))
         tls_rva, tls_size = struct.unpack_from("<II", d, pe + 24 + 112 + 8 * 9)   # data directory 9: TLS
-        self.tls_index = struct.unpack_from("<Q", self.read(self.base + tls_rva, 24), 16)[0] if tls_size else None
+        if tls_size:
+            tdir = self.read(self.base + tls_rva, max(min(tls_size, 40), 24))
+            self.tls_start, self.tls_end, self.tls_index = struct.unpack_from("<QQQ", tdir, 0)
+            zero_fill = struct.unpack_from("<I", tdir, 32)[0] if len(tdir) >= 36 else 0
+            self.tls_span = (self.tls_end - self.tls_start + zero_fill) if self.tls_end >= self.tls_start else 0
+        else:
+            self.tls_start = self.tls_end = self.tls_index = None
+            self.tls_span = 0
 
     def read(self, va, n):
         for _, v, vs, p, ps in self.secs:
@@ -104,9 +111,40 @@ class Pe:
 
     def secrel(self, va):
         tls = [s for s in self.secs if s[0].startswith(".tls")]
-        if not tls or not tls[0][1] <= va < tls[0][1] + max(tls[0][2], 1):
-            raise ValueError("SECREL target 0x%x is not in .tls" % va)
-        return va - tls[0][1]
+        if tls:
+            if not tls[0][1] <= va < tls[0][1] + max(tls[0][2], 1):
+                raise ValueError("SECREL target 0x%x is not in .tls" % va)
+            return va - tls[0][1]
+        if self.tls_start is not None and self.tls_start <= va < self.tls_start + max(self.tls_span, 1):
+            return va - self.tls_start
+        raise ValueError("SECREL target 0x%x is not in .tls" % va)
+
+
+def load_names(path):
+    """Load an external {symbol_name: va_int} map from JSON ({name: addr} or {symbols: {name: addr}})
+    or two-column text lines (`NAME 0xADDR`)."""
+    import json
+    raw = open(path, encoding="utf-8").read()
+    out = {}
+    if raw.lstrip().startswith("{"):
+        data = json.loads(raw)
+        if isinstance(data.get("symbols"), dict):
+            data = data["symbols"]
+        for k, v in data.items():
+            if isinstance(v, int):
+                out[k] = v
+            elif isinstance(v, str):
+                s = v.strip()
+                out[k] = int(s, 16) if s.lower().startswith("0x") else int(s, 0)
+        return out
+    for line in raw.splitlines():
+        line = line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            out[parts[0]] = int(parts[1], 16) if parts[1].lower().startswith("0x") else int(parts[1], 0)
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------- compare
@@ -140,8 +178,10 @@ def literal_bytes(coff, sym):
     return b""
 
 
-def compare(coff, pe, target, va, size):
+def compare(coff, pe, target, va, size, names=None):
     """-> list of errors (empty: the same function)."""
+    if names is None and os.environ.get("X64CHECK_NAMES"):
+        names = load_names(os.environ["X64CHECK_NAMES"])
     sec = coff.sections[target["section"]]
     start = target["value"]
     mine, orig = sec["data"][start:start + size], pe.read(va, size)
@@ -156,6 +196,8 @@ def compare(coff, pe, target, va, size):
             return pe.base + addend
         if sym["name"] == "_tls_index" and pe.tls_index is not None:     # from the image's TLS directory
             return pe.tls_index + addend
+        if names and sym["name"] in names:
+            return names[sym["name"]] + addend
         m = PLACEHOLDER.search(sym["name"])
         if m and sym["section"] <= 0:
             return int(m.group(1), 16) + addend
@@ -245,7 +287,7 @@ def run_cl(args, cwd):
     return p.returncode, p.stdout.decode("utf-8", "replace")
 
 
-def check(pe, va, size, src, flags, warn_clean=False, full_diff=None):
+def check(pe, va, size, src, flags, warn_clean=False, full_diff=None, names=None):
     """Compile src (a path) under flags and compare with the function at va. -> dict(status=match / no match /
     does not build, flags, errors, differing_instructions, diff)."""
     res = dict(address="0x%x" % va, flags=list(flags))
@@ -272,7 +314,7 @@ def check(pe, va, size, src, flags, warn_clean=False, full_diff=None):
             res.update(status="no match", errors=[why])
             return res
         res["target"] = target["name"]
-        errs = compare(coff, pe, target, va, size)
+        errs = compare(coff, pe, target, va, size, names=names)
         if not errs:
             res["status"] = "match"
             return res
@@ -305,8 +347,10 @@ def main(argv):
     ap.add_argument("--flags", default="/O2,/GS-")
     ap.add_argument("--warn-clean", action="store_true", help="fail on /W3 warnings")
     ap.add_argument("--full-diff")
+    ap.add_argument("--names", help="optional JSON or text symbol-to-VA map (or X64CHECK_NAMES)")
     a = ap.parse_args(argv)
-    r = check(Pe(a.binary), int(a.va, 16), a.size, a.source, a.flags.split(","), a.warn_clean, a.full_diff)
+    names = load_names(a.names) if a.names else None
+    r = check(Pe(a.binary), int(a.va, 16), a.size, a.source, a.flags.split(","), a.warn_clean, a.full_diff, names=names)
     print(r["status"].upper(), r.get("differing_instructions", ""), " ".join(r["flags"]))
     for e in r.get("errors") or []:
         print("  " + e)

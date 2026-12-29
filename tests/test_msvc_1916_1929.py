@@ -3367,6 +3367,154 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertIn("_mm_move_ss", src_ss)
             self.assertNotIn("v_u_xmm", src_ss)
 
+    def test_r10b_x64check_tls_dir_names_and_lift2il64_ga_tls(self):
+        import struct
+        import tempfile
+        import x64check as xc
+
+        # Build minimal synthetic PE32+ bytes with NO .tls section and a TLS directory in .rdata
+        base = 0x140000000
+        tls_start = base + 0x2100
+        tls_end = tls_start + 0x40
+        tls_idx_va = base + 0x2080
+        guard_va = tls_start + 0x14
+        init_va = base + 0x1080
+        fn_va = base + 0x1000
+        # Code: 5-byte call rel32 to init_va, 4-byte placeholder imm (SECREL guard_va), ret
+        disp_init = (init_va - (fn_va + 5)) & 0xFFFFFFFF
+        text = bytearray(0x200)
+        text[0:10] = b"\xe8" + struct.pack("<I", disp_init) + struct.pack("<I", 0x14) + b"\xc3"
+        rdata = bytearray(0x200)
+        # TLS directory at rdata+0x00 (RVA 0x2000)
+        struct.pack_into("<QQQQII", rdata, 0x00, tls_start, tls_end, tls_idx_va, 0, 0, 0)
+        struct.pack_into("<Q", rdata, 0x80, 0)
+        buf = bytearray(0x600)
+        struct.pack_into("<2s", buf, 0, b"MZ")
+        struct.pack_into("<I", buf, 0x3C, 0x80)
+        pe_off = 0x80
+        buf[pe_off:pe_off + 4] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", buf, pe_off + 4, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+        opt = pe_off + 24
+        struct.pack_into("<H", buf, opt, 0x20B)
+        struct.pack_into("<Q", buf, opt + 24, base)
+        # DATA_DIRECTORY[9] (TLS)
+        struct.pack_into("<II", buf, opt + 112 + 8 * 9, 0x2000, 0x28)
+        sec_off = opt + 0xF0
+        struct.pack_into("<8sIIIIIIHHI", buf, sec_off, b".text\0\0\0", 0x200, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+        struct.pack_into("<8sIIIIIIHHI", buf, sec_off + 40, b".rdata\0\0", 0x200, 0x2000, 0x200, 0x400, 0, 0, 0, 0, 0x40000040)
+        buf[0x200:0x400] = text
+        buf[0x400:0x600] = rdata
+
+        with tempfile.TemporaryDirectory() as td:
+            pe_path = Path(td) / "syn.exe"
+            pe_path.write_bytes(bytes(buf))
+            pe = xc.Pe(str(pe_path))
+            self.assertEqual(pe.secrel(guard_va), 0x14)
+            with self.assertRaises(ValueError):
+                pe.secrel(tls_end + 0x10)
+
+            names_json = Path(td) / "names.json"
+            names_json.write_text(json.dumps({
+                "__tls_guard": hex(guard_va),
+                "__dyn_tls_on_demand_init": hex(init_va),
+            }), encoding="utf-8")
+            nmap = xc.load_names(str(names_json))
+            self.assertEqual(nmap["__tls_guard"], guard_va)
+            self.assertEqual(nmap["__dyn_tls_on_demand_init"], init_va)
+
+            names_txt = Path(td) / "names.txt"
+            names_txt.write_text(f"# comment\n__tls_guard {hex(guard_va)}\n__dyn_tls_on_demand_init {hex(init_va)}\n", encoding="utf-8")
+            self.assertEqual(xc.load_names(str(names_txt)), nmap)
+
+            class _FakeCoff:
+                sections = [None, {"data": b"\xe8\x00\x00\x00\x00\x00\x00\x00\x00\xc3", "relocs": [(1, 1, 0x04), (5, 2, 0x0B)]}]
+                symbols = {
+                    0: {"name": "FUN_140001000", "value": 0, "section": 1, "type": 0x20, "storage": 2},
+                    1: {"name": "__dyn_tls_on_demand_init", "value": 0, "section": 0, "type": 0, "storage": 2},
+                    2: {"name": "__tls_guard", "value": 0, "section": 0, "type": 0, "storage": 2},
+                }
+
+                def functions(self):
+                    return [self.symbols[0]]
+
+            fc = _FakeCoff()
+            # Positive match with names map
+            self.assertEqual(xc.compare(fc, pe, fc.symbols[0], fn_va, 10, names=nmap), [])
+            # Negative: missing names map fails cleanly
+            errs_missing = xc.compare(fc, pe, fc.symbols[0], fn_va, 10, names={})
+            self.assertTrue(any("__dyn_tls_on_demand_init" in e for e in errs_missing))
+            self.assertTrue(any("__tls_guard" in e for e in errs_missing))
+            # Negative: wrong VA fails cleanly
+            bad_map = dict(nmap, __tls_guard=guard_va + 4)
+            errs_bad = xc.compare(fc, pe, fc.symbols[0], fn_va, 10, names=bad_map)
+            self.assertTrue(any("__tls_guard" in e for e in errs_bad))
+
+        try:
+            import capstone as real_cs
+            if not hasattr(real_cs, "CS_OP_MEM"):
+                raise ModuleNotFoundError
+        except ModuleNotFoundError:
+            self.skipTest("capstone unavailable")
+        import lift2il64 as L
+
+        md = real_cs.Cs(real_cs.CS_ARCH_X86, real_cs.CS_MODE_64)
+        md.detail = True
+
+        class _TlsImg:
+            base = 0x140000000
+            dir64 = set()
+
+            def __init__(self, code):
+                self._c = code
+                self.md = md
+
+            def is_code(self, va):
+                return 0x140001000 <= va < 0x140002000
+
+            def is_ro(self, va, n):
+                return False
+
+            def read(self, va, n):
+                off = va - 0x140001000
+                return self._c[off:off + n] if 0 <= off < len(self._c) else b""
+
+            def insns(self, va, sz):
+                return list(self.md.disasm(self.read(va, sz), va))
+
+            def tls_start(self):
+                return 0x140005000
+
+        # /GA mov form: mov rax, gs:[0x58]; mov rcx, [rax]; mov eax, [rcx+0x10]; ret
+        c_mov = bytes.fromhex("65488b042558000000 488b08 8b4110 c3")
+        src_mov, _ = L.unit(_TlsImg(c_mov), 0x140001000, len(c_mov))
+        self.assertIn("extern __declspec(thread) unsigned char g_140005010[];", src_mov)
+
+        # /GA add form: mov rax, gs:[0x58]; mov ecx, 0x10; add rcx, [rax]; mov eax, [rcx]; ret
+        c_add = bytes.fromhex("65488b042558000000 b910000000 480308 8b01 c3")
+        src_add, _ = L.unit(_TlsImg(c_add), 0x140001000, len(c_add))
+        self.assertIn("extern __declspec(thread) unsigned char g_140005010[];", src_add)
+
+        # /GA add r_const, r_tls_base form: mov rax, gs:[0x58]; mov rbx, [rax]; mov ecx, 0x10; add rcx, rbx; mov eax, [rcx]; ret
+        c_add2 = bytes.fromhex("65488b042558000000 488b18 b910000000 4801d9 8b01 c3")
+        src_add2, _ = L.unit(_TlsImg(c_add2), 0x140001000, len(c_add2))
+        self.assertIn("extern __declspec(thread) unsigned char g_140005010[];", src_add2)
+
+        # /GA guard+init stripped cleanly when guard byte is not read afterwards (offset in callee-saved r12)
+        c_grd = bytes.fromhex(
+            "65488b042558000000 488b18 41bc20000000 420fb60c23 84c9 750a e820000000 420fb60c23 8b4310 c3"
+        )
+        src_grd, lf_grd = L.unit(_TlsImg(c_grd), 0x140001000, len(c_grd))
+        self.assertTrue(bool(lf_grd.tls_guard_insns))
+        self.assertNotIn("FUN_140001041", src_grd)
+        self.assertIn("extern __declspec(thread) unsigned char g_140005010[];", src_grd)
+
+        # Negative guard test: when the loaded TLS byte IS returned (live user), its load must NOT be dropped
+        c_grd_live = bytes.fromhex(
+            "65488b042558000000 488b18 41bc20000000 420fb60c23 84c9 7505 e820000000 89c8 c3"
+        )
+        src_live, _ = L.unit(_TlsImg(c_grd_live), 0x140001000, len(c_grd_live))
+        self.assertIn("g_140005020", src_live)
+
 
 if __name__ == "__main__":
     unittest.main()
