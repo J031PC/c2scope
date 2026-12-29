@@ -37,7 +37,9 @@ under /LTCG with only /GL callers reproduces the register argument (FUN_011f3540
 # listing of an LTCG build: map file + per-function disassembly of the output image (capstone, /FAsc line format)
 uv run tools/c2ltcg.py --c2 13.10 asm a.c --with b.c [--export SYM] [--func NAME] [--out DIR] -- /MD /Gy /TP
 # the trace reports, and the tools that need a listing, on an LTCG build (the template / TU is a.c)
-uv run tools/c2ltcg.py --c2 13.10 regs|scratch|il|regmap|tsweep|rwsweep|helpersweep a.c --with b.c ... -- <cl args>
+uv run tools/c2ltcg.py --c2 13.10 regs|scratch|slots|il|regmap|tsweep|rwsweep|helpersweep a.c --with b.c ... -- <cl args>
+# pre-built objects / static libraries (--obj or --with), non-/GL stub sources (--nongl), and tool snapshot export (--snap)
+uv run tools/c2ltcg.py --c2 19.29 slots a.cpp --with b.cpp --obj stub.obj,ext.lib --nongl boundary.cpp --func F --snap snap.json -- /O2 /GS
 # callee facts from the original executable, stubs, and the comparison (section 6)
 uv run tools/ltcgstub.py facts|callees|stub|stubs|cmp EXE ...
 ```
@@ -46,6 +48,9 @@ uv run tools/ltcgstub.py facts|callees|stub|stubs|cmp EXE ...
 `ltcg.map`, `ltcg.asm` (every function of the map, publics and statics, `NAME PROC` .. `NAME ENDP`, lines
 `  OOOOO<tab>bytes<tab> mnemonic<tab> operands`, offsets from the function start, so they equal the IL's encoded
 offsets) and, under `--out`, one `NAME.s` per function in the `VA mnemonic operands` format that `--asm-vs` takes.
+`c2ltcg slots` traces `ColorStackElements` inside `link /LTCG` (`model == trace`, and `--snap` exports snapshots
+for offline `c2slots.py what`), while `ltcg.asm` is disassembled from `ltcg.dll` without MASM symbol headers (so
+listing symbol-offset checks report `0/0`).
 In the traced subcommands the listing is also copied to the `.asm` path a traced compile would have written,
 which is what `tsweep.listing_instrs`, `listing_offsets` and `regmap` read; their non-LTCG behaviour is unchanged.
 Function extents come from the map (up to the next symbol, int3/zero padding after the last instruction dropped).

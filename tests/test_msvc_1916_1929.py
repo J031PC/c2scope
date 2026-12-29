@@ -3641,6 +3641,114 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertTrue((ROOT / "tests" / "data" / "ncol_why" / "giveback.cpp").is_file())
         self.assertTrue((ROOT / "tests" / "data" / "ncol_why" / "rbp_fp.cpp").is_file())
 
+    def test_r11_c2ltcg_slots_link_inputs_nongl_and_snap(self):
+        import c2ltcg
+        self.assertIn("slots", c2ltcg.SUBS)
+        self.assertEqual(c2ltcg.MODS["slots"], "c2slots")
+        self.assertTrue(c2ltcg._is_link_input("stub.obj"))
+        self.assertTrue(c2ltcg._is_link_input("EXT.LIB"))
+        self.assertFalse(c2ltcg._is_link_input("a.cpp"))
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            main_c = td / "main.cpp"
+            main_c.write_text("int f() { return 0; }\n", encoding="utf-8")
+            stub_c = td / "stub.cpp"
+            stub_c.write_text("int g() { return 1; }\n", encoding="utf-8")
+            pre_obj = td / "pre.obj"
+            pre_obj.write_bytes(b"PRE_OBJ")
+            pre_lib = td / "pre.lib"
+            pre_lib.write_bytes(b"PRE_LIB")
+            extra_obj = td / "extra.obj"
+            extra_obj.write_bytes(b"EXTRA_OBJ")
+            calls = []
+
+            def fake_plain(args, trace=True, extra_env=None):
+                calls.append(list(args))
+                for a in args:
+                    if a.startswith("/Fo"):
+                        Path(a[3:]).write_bytes(b"COMPILED")
+                return 0, ""
+
+            rc, out, dll = c2ltcg.build(
+                [str(main_c), str(pre_obj)], ["/nologo", "/c", "/O2", "/GL", "-GL"], str(td), [], fake_plain,
+                trace=False, extra_objs=[str(extra_obj), str(pre_lib)], nongl_srcs=[str(stub_c)],
+            )
+            # dll is None because fake link does not emit ltcg.dll, so build() returns rc or 1 (1)
+            self.assertIsNone(dll)
+            self.assertEqual(rc, 1)
+            self.assertEqual(out, "")
+            # main.cpp compiled with /GL; stub.cpp compiled WITHOUT /GL or -GL; prebuilt .obj/.lib never compiled
+            self.assertEqual(len(calls), 3)
+            self.assertIn("/GL", calls[0])
+            self.assertEqual(calls[0][-1], str(main_c))
+            self.assertNotIn("/GL", calls[1])
+            self.assertNotIn("-GL", calls[1])
+            self.assertEqual(calls[1][-1], str(stub_c))
+            self.assertEqual(calls[2][:2], ["--tool", "link"])
+            for p in (pre_obj, extra_obj, pre_lib):
+                self.assertIn(str(p), calls[2])
+                self.assertTrue(p.is_file())
+            # Missing pre-built object/library fails cleanly without invoking cl or link
+            calls.clear()
+            rc_miss, out_miss, dll_miss = c2ltcg.build(
+                [str(main_c)], ["/nologo", "/c", "/O2"], str(td), [], fake_plain,
+                trace=False, extra_objs=[str(td / "missing.obj")],
+            )
+            self.assertEqual(rc_miss, 1)
+            self.assertIsNone(dll_miss)
+            self.assertIn("missing object/library", out_miss)
+
+            # --snap forwards --export to c2slots without colliding with DLL --export
+            captured = {}
+            fake_slots = mock.MagicMock()
+            fake_slots.build_info.return_value = {}
+            fake_slots.main.side_effect = lambda argv: (captured.setdefault("argv", argv) and 0) or 0
+            snap_path = td / "snap.json"
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+                with mock.patch("importlib.import_module", return_value=fake_slots):
+                    rc_snap = c2ltcg.main([
+                        "slots", str(main_c), "--export", "dll_sym", "--snap", str(snap_path),
+                        "--func", "f", "--", "/O2",
+                    ])
+            self.assertEqual(rc_snap, 0)
+            self.assertIn("--export", captured["argv"])
+            self.assertIn(str(snap_path.resolve()), captured["argv"])
+            self.assertNotIn("dll_sym", captured["argv"])
+
+            # --snap=... and --obj=... equals-form parsing, plus missing-value refusal
+            captured.clear()
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+                with mock.patch("importlib.import_module", return_value=fake_slots):
+                    rc_eq = c2ltcg.main([
+                        "slots", str(main_c), "--obj=" + str(extra_obj), "--snap=" + str(snap_path),
+                        "--func", "f", "--", "/O2",
+                    ])
+            self.assertEqual(rc_eq, 0)
+            self.assertIn("--export", captured["argv"])
+            self.assertIn(str(snap_path.resolve()), captured["argv"])
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+                with self.assertRaises(SystemExit) as cm_val:
+                    c2ltcg.main(["slots", str(main_c), "--obj"])
+            self.assertIn("requires a value", str(cm_val.exception))
+
+            # --snap rejected on unsupported subcommand (e.g. asm)
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+                with self.assertRaises(SystemExit) as cm:
+                    c2ltcg.main(["asm", str(main_c), "--snap", str(snap_path)])
+            self.assertIn("--snap is supported only", str(cm.exception))
+
+            # 19.16 c2ltcg slots refuses cleanly before any compile/link call
+            p16 = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "tools" / "c2ltcg.py"), "--c2", "19.16", "slots",
+                 str(main_c), "--func", "f", "--", "/O2"],
+                capture_output=True, text=True,
+                env={**os.environ, "C2TRACE_REMOTE": "0", "MSVC_REMOTE": "0", "C2SCOPE_NO_UPDATE_CHECK": "1"},
+            )
+            self.assertNotEqual(p16.returncode, 0)
+            self.assertNotIn("Traceback", p16.stderr)
+            self.assertIn("not ported", (p16.stdout + p16.stderr).lower())
+
 
 if __name__ == "__main__":
     unittest.main()

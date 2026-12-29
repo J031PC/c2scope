@@ -2,20 +2,25 @@
 """Trace c2.dll while link.exe drives it: /GL objects, code generation at link /LTCG.  Docs: docs/c2/ltcg.md,
 docs/c2/port-1500.md section 8
 
-usage: c2ltcg.py [--c2 BUILD] regs|scratch|il|raw|regmap|tsweep|rwsweep|helpersweep <main.c> --with other.c[,more.c]
-                 [--export sym[,sym]] [the subcommand's own options, e.g. --func S --why a,b] [-- <cl args>]
-       (x64, --c2 17.00: regs and scratch are c2ncol.py's NColor report: --func F [--why])
-       c2ltcg.py [--c2 BUILD] asm <main.c> --with other.c [--export sym] [--out DIR] [--func S] [-- <cl args>]
+usage: c2ltcg.py [--c2 BUILD] regs|scratch|slots|il|raw|regmap|tsweep|rwsweep|helpersweep <main.c>
+                 [--with other.c[,more.c]] [--obj stub.obj[,more.lib]] [--nongl stub.c[,more.c]]
+                 [--export sym[,sym]] [--snap SNAP.json] [the subcommand's own options, e.g. --func S --why a,b] [-- <cl args>]
+       (x64, --c2 17.00 / 19.29: regs and scratch are c2ncol.py's NColor report: --func F [--why])
+       c2ltcg.py [--c2 BUILD] asm <main.c> [--with other.c] [--obj stub.obj] [--nongl stub.c] [--export sym] [--out DIR] [--func S] [-- <cl args>]
 
 Under /GL the compiler proper writes IL objects and c2.dll generates no code; `link /LTCG` loads c2.dll and runs
 the whole back end over all objects at once (cross-module inlining, custom register conventions for functions
 nothing outside can reach). The patched c2.dll's entry point loads c2trace.dll in whichever process loads it, so
 the same hooks work inside link.exe. This wrapper compiles <main.c> and every --with source with /GL (plus the
 usual /O2 and the cl args after --), links them into a throw-away DLL with /LTCG under the trace, and hands the
-log to the ordinary report (`c2trace.py regs|scratch|il`, or the decoded raw log with `raw`, which takes -H).
+log to the ordinary report (`c2trace.py regs|scratch|il`, `c2slots.py`, or the decoded raw log with `raw`, which
+takes -H). Pre-built `.obj` and `.lib` inputs passed via `--obj` (or `--with`) go straight to `link.exe` untouched
+and are never compiled or deleted. Sources passed via `--nongl` are compiled without `/GL` so callers see a real
+external/non-LTCG boundary (no cross-module inlining, full volatile kill set on x64).
 
 --export names the roots (C names; `_name@N`/C++ names as the linker wants them). Without it nothing is exported and
 the link runs with /OPT:NOREF, so every function is internal: all may get custom conventions or be inlined away.
+--snap PATH forwards `--export PATH` to `slots` (or `regs`/`scratch` on x64 `c2ncol`), keeping DLL `--export` separate.
 
 Listing. cl writes no listing under /GL, so the link also writes a map file (ltcg.map) and a listing made from the
 output image (ltcg.asm, and the <main>.asm path a traced compile would have written): every function of the map
@@ -30,9 +35,14 @@ import os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, msvc
 
-SUBS = ("regs", "scratch", "il", "raw", "regmap", "tsweep", "rwsweep", "helpersweep", "asm")
-MODS = {"regs": "c2regs", "scratch": "c2scratch", "il": "c2il", "regmap": "regmap", "tsweep": "tsweep",
-        "rwsweep": "rwsweep", "helpersweep": "helpersweep"}
+SUBS = ("regs", "scratch", "slots", "il", "raw", "regmap", "tsweep", "rwsweep", "helpersweep", "asm")
+MODS = {"regs": "c2regs", "scratch": "c2scratch", "slots": "c2slots", "il": "c2il", "regmap": "regmap",
+        "tsweep": "tsweep", "rwsweep": "rwsweep", "helpersweep": "helpersweep"}
+
+
+def _is_link_input(path):
+    """True for pre-built COFF objects and static libraries passed straight to link.exe."""
+    return os.path.splitext(path)[1].lower() in (".obj", ".lib")
 
 
 def _mode():
@@ -114,11 +124,18 @@ def write_listing(dll, mp, asm, s_dir=None):
     return funcs
 
 
-def build(srcs, cl, d, exports, plain, trace=True, extra_env=None, asm=None, gl=True):
+def build(srcs, cl, d, exports, plain, trace=True, extra_env=None, asm=None, gl=True, extra_objs=(), nongl_srcs=()):
     """/GL-compile every source into d, link /LTCG (traced if `trace`) with a map, write the image listing.
-    gl=False: the same without /GL and /LTCG (ordinary objects, for a baseline). Returns (rc, output, dll path)."""
+    gl=False: the same without /GL and /LTCG (ordinary objects, for a baseline). Pre-built `.obj`/`.lib` inputs in
+    `srcs`, `nongl_srcs`, or `extra_objs` are passed straight to link.exe untouched. Sources in `nongl_srcs` are
+    compiled without `/GL`. Returns (rc, output, dll path)."""
     objs, text = [], ""
     for s in srcs:
+        if _is_link_input(s):
+            if not os.path.exists(s):
+                return 1, "c2ltcg: missing object/library: %s\n" % s, None
+            objs.append(s)
+            continue
         o = os.path.join(d, "%d_%s.obj" % (len(objs), os.path.splitext(os.path.basename(s))[0]))
         if os.path.exists(o):
             os.remove(o)
@@ -126,6 +143,25 @@ def build(srcs, cl, d, exports, plain, trace=True, extra_env=None, asm=None, gl=
         text += out
         if rc or not os.path.exists(o):
             return rc or 1, text, None
+        objs.append(o)
+    cl_nongl = [a for a in cl if a.upper() not in ("/GL", "-GL")]
+    for i, s in enumerate(nongl_srcs):
+        if _is_link_input(s):
+            if not os.path.exists(s):
+                return 1, "c2ltcg: missing object/library: %s\n" % s, None
+            objs.append(s)
+            continue
+        o = os.path.join(d, "nongl_%d_%s.obj" % (i, os.path.splitext(os.path.basename(s))[0]))
+        if os.path.exists(o):
+            os.remove(o)
+        rc, out = plain(cl_nongl + ["/Fo" + o, s], trace=False)
+        text += out
+        if rc or not os.path.exists(o):
+            return rc or 1, text, None
+        objs.append(o)
+    for o in extra_objs:
+        if not os.path.exists(o):
+            return 1, "c2ltcg: missing object/library: %s\n" % o, None
         objs.append(o)
     dll = os.path.join(d, "ltcg.dll")
     for p in (dll, dll[:-4] + ".map"):
@@ -151,21 +187,45 @@ def main(argv):
     sub, argv = argv[0], argv[1:]
     cut = argv.index("--") if "--" in argv else len(argv)
     head, tail = argv[:cut], argv[cut:]
-    more, exports, rest, k = [], [], [], 0
-    outdir = func = None
+    more, extra_objs, nongl_srcs, exports, rest, k = [], [], [], [], [], 0
+    outdir = func = snap = None
     while k < len(head):
-        if head[k] in ("--with", "--export") and k + 1 < len(head):
-            (more if head[k] == "--with" else exports).extend(x for x in head[k + 1].split(",") if x)
-            k += 2
-        elif sub == "asm" and head[k] in ("--out", "--func") and k + 1 < len(head):
-            if head[k] == "--out":
-                outdir = head[k + 1]
-            else:
-                func = head[k + 1]
+        tok = head[k]
+        if "=" in tok and tok.split("=", 1)[0] in ("--with", "--obj", "--nongl", "--export", "--snap", "--out", "--func"):
+            flag, val = tok.split("=", 1)
+            if flag in ("--out", "--func") and sub != "asm":
+                rest.append(tok)
+                k += 1
+                continue
+            k += 1
+        elif tok in ("--with", "--obj", "--nongl", "--export", "--snap") or (
+                sub == "asm" and tok in ("--out", "--func")):
+            if k + 1 >= len(head):
+                sys.exit("c2ltcg: %s requires a value" % tok)
+            flag, val = tok, head[k + 1]
             k += 2
         else:
-            rest.append(head[k])
+            rest.append(tok)
             k += 1
+            continue
+        if flag in ("--with", "--obj", "--nongl", "--export"):
+            vals = [x for x in val.split(",") if x]
+            if flag == "--with":
+                more.extend(vals)
+            elif flag == "--obj":
+                extra_objs.extend(vals)
+            elif flag == "--nongl":
+                nongl_srcs.extend(vals)
+            else:
+                exports.extend(vals)
+        elif flag == "--snap":
+            if not val:
+                sys.exit("c2ltcg: --snap requires a value")
+            snap = val
+        elif flag == "--out":
+            outdir = val
+        elif flag == "--func":
+            func = val
     os.environ["CCACHE"] = "0"
     # The /GL compiles and the traced link run here: a remote compile server (c2trace.run_remote, on by default for
     # some builds) would compile the source as one ordinary object, bypassing ltcg_tool. "0" is the off switch;
@@ -175,6 +235,17 @@ def main(argv):
         c2trace.run_remote = lambda *a, **k: None
     plain = c2trace.run_tool
     more = [os.path.abspath(m) for m in more]
+    extra_objs = [os.path.abspath(o) for o in extra_objs]
+    nongl_srcs = [os.path.abspath(s) for s in nongl_srcs]
+    for p in extra_objs + [m for m in more if _is_link_input(m)] + [s for s in nongl_srcs if _is_link_input(s)]:
+        if not os.path.exists(p):
+            sys.exit("c2ltcg: missing object/library: %s" % p)
+
+    import importlib, c2build
+    if snap is not None and not (sub == "slots" or (sub in ("regs", "scratch") and c2build.get("arch") == "x64")):
+        sys.exit("c2ltcg %s: --snap is supported only with slots, or with regs/scratch on x64" % sub)
+    if sub == "slots":
+        importlib.import_module("c2slots").build_info()
 
     if sub == "asm":
         import tempfile
@@ -183,7 +254,8 @@ def main(argv):
         d = os.path.abspath(outdir) if outdir else tempfile.mkdtemp(prefix="c2ltcg_")
         os.makedirs(d, exist_ok=True)
         cl = ["/nologo", "/c", "/O2"] + tail[1:]
-        rc, text, dll = build([os.path.abspath(rest[0])] + more, cl, d, exports, plain, trace=False)
+        rc, text, dll = build([os.path.abspath(rest[0])] + more, cl, d, exports, plain, trace=False,
+                              extra_objs=extra_objs, nongl_srcs=nongl_srcs)
         if dll is None:
             sys.stdout.write(text)
             return rc
@@ -204,18 +276,20 @@ def main(argv):
         obj = next(a[3:] for a in args if a.startswith("/Fo"))
         asm = next((a[3:] for a in args if a.startswith("/Fa")), None)
         cl = [a for a in args[:-1] if not a.startswith(("/FA", "/Fa", "/Fo"))]
-        rc, text, dll = build([src] + more, cl, os.path.dirname(obj), exports, plain, trace, extra_env, asm)
+        rc, text, dll = build([src] + more, cl, os.path.dirname(obj), exports, plain, trace, extra_env, asm,
+                              extra_objs=extra_objs, nongl_srcs=nongl_srcs)
         return rc, text
 
     c2trace.run_tool = ltcg_tool
     if sub == "raw":
         sys.argv = [sys.argv[0]] + rest + tail[1:]
         return c2trace.main()
-    import importlib, c2build
+    if snap is not None:
+        rest = list(rest) + ["--export", os.path.abspath(snap)]
     if sub in ("regs", "scratch") and c2build.get("arch") == "x64":
-        # x64 (cl 17.00): one allocator, NColor, assigns every register (no Color / RegSimpleAssign pair): both go
-        # to its report, c2ncol.py (docs/c2/ncolor.md); it needs --func F (c2ncol's own --export is not reachable
-        # here: --export names this wrapper's DLL exports)
+        # x64 (cl 17.00 / 19.29): one allocator, NColor, assigns every register (no Color / RegSimpleAssign pair):
+        # both go to its report, c2ncol.py (docs/c2/ncolor.md); it needs --func F (c2ncol's own --export is reached
+        # via --snap because --export names this wrapper's DLL exports)
         if not any(a == "--func" or a.startswith("--func=") for a in rest):
             sys.exit("c2ltcg %s: on x64 this is c2ncol.py's NColor report, which needs --func F" % sub)
         return importlib.import_module("c2ncol").main(rest + tail)
