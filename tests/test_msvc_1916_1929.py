@@ -3282,6 +3282,91 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertIn(">> (unsigned char)24", src_shrd)
         self.assertIn("<< (unsigned char)8", src_shrd)
 
+    def test_lift2il64_r10a_flags_movaps_double_and_scalar_upper_lanes(self):
+        try:
+            import capstone as real_cs
+            if not hasattr(real_cs, "CS_OP_MEM"):
+                raise ModuleNotFoundError
+        except ModuleNotFoundError:
+            self.skipTest("capstone unavailable")
+        import lift2il64 as L
+
+        md = real_cs.Cs(real_cs.CS_ARCH_X86, real_cs.CS_MODE_64)
+        md.detail = True
+
+        class _TinyImg:
+            base = 0x180000000
+            dir64 = set()
+
+            def __init__(self, code):
+                self._c = code
+                self.md = md
+
+            def is_code(self, va):
+                return 0x180001000 <= va < 0x180001000 + len(self._c)
+
+            def is_ro(self, va, n):
+                return False
+
+            def read(self, va, n):
+                off = va - 0x180001000
+                return self._c[off:off + n]
+
+            def insns(self, va, sz):
+                return list(self.md.disasm(self.read(va, sz), va))
+
+            def tls_start(self):
+                return None
+
+        # Unknown flags after shrd must be refused in jcc, setcc, and cmov (never 0 == 0)
+        for hx in (
+            "0facd018 7406 b801000000 c3 b802000000 c3",  # shrd; je
+            "0facd018 0f94c0 c3",                         # shrd; sete al
+            "0facd018 0f44c2 c3",                         # shrd; cmove eax, edx
+        ):
+            code = bytes.fromhex(hx)
+            with self.assertRaises(L.Unsupported):
+                L.unit(_TinyImg(code), 0x180001000, len(code))
+
+        # blsr sets ZF/SF (CF is not from dst): je/jne and jns/js allowed, jb refused
+        code_blsr_je = bytes.fromhex("c4e278f3c9 7506 b801000000 c3 b802000000 c3")
+        src_blsr, _ = L.unit(_TinyImg(code_blsr_je), 0x180001000, len(code_blsr_je))
+        self.assertNotIn("(int)0 == (int)0", src_blsr)
+        code_blsr_jb = bytes.fromhex("c4e278f3c9 7206 b801000000 c3 b802000000 c3")
+        with self.assertRaises(L.Unsupported):
+            L.unit(_TinyImg(code_blsr_jb), 0x180001000, len(code_blsr_jb))
+
+        # blsmsk + jns uses signed comparison on the computed result
+        code_blsmsk = bytes.fromhex("c4e278f3d1 7906 b801000000 c3 b802000000 c3")
+        src_blsmsk, _ = L.unit(_TinyImg(code_blsmsk), 0x180001000, len(code_blsmsk))
+        self.assertNotIn("(int)0 < (int)0", src_blsmsk)
+
+        # bextr defines ZF only: je allowed, js refused
+        code_bextr_je = bytes.fromhex("c4e268f7c1 7406 b801000000 c3 b802000000 c3")
+        src_bextr, _ = L.unit(_TinyImg(code_bextr_je), 0x180001000, len(code_bextr_je))
+        self.assertIn("_bextr_u32", src_bextr)
+        self.assertNotIn("(int)0 == (int)0", src_bextr)
+        code_bextr_js = bytes.fromhex("c4e268f7c1 7806 b801000000 c3 b802000000 c3")
+        with self.assertRaises(L.Unsupported):
+            L.unit(_TinyImg(code_bextr_js), 0x180001000, len(code_bextr_js))
+
+        # movaps xmm1, xmm0 carrying a double must not truncate through (float)
+        code_dcopy = bytes.fromhex("f20f1001 0f28c8 f20f58c8 660f28c1 c3")
+        src_dcopy, _ = L.unit(_TinyImg(code_dcopy), 0x180001000, len(code_dcopy))
+        self.assertNotIn("(float)", src_dcopy)
+
+        # sqrtss/rsqrtss/rcpss into a distinct register must preserve dst's upper lanes (no v_u_xmm0)
+        for op_hx, intr in (
+            ("0f1009 0f28c1 f30f51c1 0f1102 c3", "_mm_sqrt_ss"),
+            ("0f1009 0f28c1 f30f52c1 0f1102 c3", "_mm_rsqrt_ss"),
+            ("0f1009 0f28c1 f30f53c1 0f1102 c3", "_mm_rcp_ss"),
+        ):
+            code_ss = bytes.fromhex(op_hx)
+            src_ss, _ = L.unit(_TinyImg(code_ss), 0x180001000, len(code_ss))
+            self.assertIn(intr, src_ss)
+            self.assertIn("_mm_move_ss", src_ss)
+            self.assertNotIn("v_u_xmm", src_ss)
+
 
 if __name__ == "__main__":
     unittest.main()

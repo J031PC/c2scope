@@ -441,8 +441,8 @@ class Lifter:
             rn.discard(canon(self.md.reg_name(i.operands[1].reg)))
         if m.startswith("cmov") and i.operands and i.operands[0].type == X.X86_OP_REG:
             rn.add(canon(self.md.reg_name(i.operands[0].reg)))     # the value kept when the condition fails
-        if m in ("bsf", "bsr") and i.operands and i.operands[0].type == X.X86_OP_REG:
-            rn.add(canon(self.md.reg_name(i.operands[0].reg)))     # dst preserved when src == 0
+        if m in ("bsf", "bsr", "sqrtss", "rsqrtss", "rcpss") and i.operands and i.operands[0].type == X.X86_OP_REG:
+            rn.add(canon(self.md.reg_name(i.operands[0].reg)))     # dst preserved (zero src / upper lanes)
         if m in ("cmp", "test", "bt", "comiss", "ucomiss", "comisd", "ucomisd", "push") or m in VEX_CMP or m.startswith("j"):
             wn = set()                       # (capstone lists the first operand of test / cmp as written)
         if m in ("cmp", "test"):             # and leaves out a register operand of `test word ptr [m], dx`
@@ -1684,7 +1684,11 @@ class Lifter:
             return "2002"
         return "1008"
 
-    def xmm_ty_at(self, k, x):
+    def xmm_ty_at(self, k, x, _seen=None):
+        seen = set() if _seen is None else _seen
+        if (k, x) in seen:
+            return "e004"
+        seen.add((k, x))
         ts = set()
         for d in self.reach_defs.get((k, x), set()):
             if d[0] in ("entry", "undef"):
@@ -1693,10 +1697,16 @@ class Lifter:
                 continue
             i = self.ins[d[0]]
             m = i.mnemonic
-            if m in ("cvtss2sd", "cvtsi2sd"):
+            if m in ("cvtss2sd", "cvtsi2sd", "vcvtss2sd", "vcvtsi2sd"):
                 ts.add("e008")
-            elif m in ("cvtsd2ss", "cvtsi2ss"):
+            elif m in ("cvtsd2ss", "cvtsi2ss", "vcvtsd2ss", "vcvtsi2ss"):
                 ts.add("e004")
+            elif m in ("movaps", "movups", "movapd", "movdqa", "movdqu",
+                       "vmovaps", "vmovups", "vmovapd", "vmovdqa", "vmovdqu") and \
+                    len(i.operands) == 2 and i.operands[0].type == X.X86_OP_REG and \
+                    i.operands[1].type == X.X86_OP_REG:
+                sr = canon(self.md.reg_name(i.operands[1].reg))
+                ts.add(self.xmm_ty_at(d[0], sr, seen))
             else:
                 ts.add(self.sse_ty(i))
         return "e008" if ts == {"e008"} else "e004"
@@ -1856,8 +1866,11 @@ class Lifter:
             return {"jb": "ne", "jae": "e"}.get(jm)
         if fl == "neg":                        # after neg x: CF = (x != 0), ZF = (x == 0)
             return {"jb": "ne", "jae": "e", "je": "e", "jne": "ne"}.get(jm)
-        if fl == "zonly":                      # after bsf/bsr: only ZF = (src == 0) is defined
+        if fl == "zonly":                      # after bsf/bsr/bextr: only ZF = (val == 0) is defined
             return {"je": "e", "jne": "ne"}.get(jm)
+        if fl == "zsf":                        # after blsr/blsi/blsmsk: ZF, SF and OF=0 defined; CF is not from dst
+            return {"je": "e", "jne": "ne", "js": "l", "jns": "ge", "jl": "l", "jge": "ge",
+                    "jg": "g", "jle": "le"}.get(jm)
         return CCOF.get(jm)
 
     # ---- division by a constant: cl's multiply-high sequences
@@ -3858,7 +3871,9 @@ class Lifter:
                     if m in ("jp", "jnp"):
                         raise Unsupported("parity branch (a float compare)")
                     t = self.temp("9000")
-                    a, b2, fl = flags or ("0:1004", "0:1004", "i")
+                    if not flags:
+                        raise Unsupported("%s with unknown flags" % m)
+                    a, b2, fl = flags
                     cc = self.cc_of(m, fl)
                     if cc is None:
                         raise Unsupported("%s after %s" % (m, {"f": "a float compare", "bt": "bt"}.get(fl, fl)))
@@ -4122,7 +4137,9 @@ class Lifter:
                     continue
                 if m.startswith("set") and ("j" + m[3:]) in CCOF or m.startswith("cmov") and ("j" + m[4:]) in CCOF:
                     jm = "j" + (m[3:] if m.startswith("set") else m[4:])
-                    a, b2, fl = flags or ("0:1004", "0:1004", "i")
+                    if not flags:
+                        raise Unsupported("%s with unknown flags" % m)
+                    a, b2, fl = flags
                     cc = self.cc_of(jm, fl)
                     if cc is None:
                         raise Unsupported("%s after %s" % (m, {"f": "a float compare", "bt": "bt"}.get(fl, fl)))
@@ -4281,16 +4298,18 @@ class Lifter:
                     sty = "2008" if w == 8 else "2004"
                     s = self.opnd(k, ops[1], sty)
                     t = self.temp(sty)
+                    d = self.dst(k, ops[0], sty)
                     if m == "blsr":
                         self.emit(k, "sub", [t], [s, "1:%s" % sty])
-                        self.emit(k, "and", [self.dst(k, ops[0], sty)], [s, t])
+                        self.emit(k, "and", [d], [s, t])
                     elif m == "blsi":
                         self.emit(k, "neg", [t], [s])
-                        self.emit(k, "and", [self.dst(k, ops[0], sty)], [s, t])
+                        self.emit(k, "and", [d], [s, t])
                     else:
                         self.emit(k, "sub", [t], [s, "1:%s" % sty])
-                        self.emit(k, "xor", [self.dst(k, ops[0], sty)], [s, t])
-                    flags = None
+                        self.emit(k, "xor", [d], [s, t])
+                    s_ty = "1008" if w == 8 else "1004"
+                    flags = (d.rsplit(":", 1)[0] + ":" + s_ty, "0:%s" % s_ty, "zsf")
                     continue
                 if m == "bextr" and len(ops) == 3 and ops[0].type == X.X86_OP_REG:
                     w = ops[0].size
@@ -4302,9 +4321,10 @@ class Lifter:
                     self.emit(k, "and", [t_st], [ctl, "255:2004"])
                     self.emit(k, "shr", [t_sh], [ctl, "8:2001"])
                     self.emit(k, "and", [t_ln], [t_sh, "255:2004"])
-                    self.intrin(k, "_bextr_u64" if w == 8 else "_bextr_u32", self.dst(k, ops[0], sty),
+                    d = self.dst(k, ops[0], sty)
+                    self.intrin(k, "_bextr_u64" if w == 8 else "_bextr_u32", d,
                                 [(self.opnd(k, ops[1], sty), ""), (t_st, ""), (t_ln, "")])
-                    flags = None
+                    flags = (d, "0:%s" % sty, "zonly")
                     continue
                 if m in ("shrd", "shld") and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
                     w = ops[0].size
@@ -4727,7 +4747,12 @@ class Lifter:
     def sse(self, k, i, flags):
         m, ops = i.mnemonic, i.operands
         if m in SSE_MOVES:
-            ty = SSE_MOVES[m] if m in ("movss", "movsd") else None
+            if m in ("movss", "movsd"):
+                ty = SSE_MOVES[m]
+            elif ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG:
+                ty = self.xmm_ty_at(k, canon(self.md.reg_name(ops[1].reg)))
+            else:
+                ty = None
             if ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG and m in ("movss", "movsd"):
                 pass                                  # on a scalar web: a plain copy (only the low lane is read)
             self.emit(k, "OPASSIGN", [self.dst(k, ops[0], ty)], [self.opnd(k, ops[1], ty)])
