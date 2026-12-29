@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential test: the scheduler replays of tools/c2sched17.py and tools/schedwant.py (pure Python, C2SCOPE_PY=1)
+"""Differential test: the scheduler replays of tools/c2sched_x64.py and tools/schedwant.py (pure Python, C2SCOPE_PY=1)
 against the Rust engine (`c2scope sched17 check`, `c2scope sched want`; tools/c2rs/crates/sched); outputs must be equal.
 
 usage: uv run python tests/sched_rs_diff.py [--quick | --smoke] [-v]
@@ -7,11 +7,11 @@ usage: uv run python tests/sched_rs_diff.py [--quick | --smoke] [-v]
             DIR (`c2sched.py SRC --verify --keep DIR` makes them) of the build C2_BUILD names
 
 Inputs (no compile):
-  exports    tests/data/sched17/**/*.json (`c2sched17.py --export`, K8 and Atom, with and without the IL)
+  exports    tests/data/sched17/**/*.json (`c2sched_x64.py --export`, K8 and Atom, with and without the IL)
   x86 logs   the kept scheduler traces work/effectmine/runs/*/*/{base,ctl_*,v*}/sched/c2trace.log (cl 13.10.3077 /
              13.10.3052: the build from the run's name) and work/port1300/k4, k5 (13.00.9044, the Pentium model)
 Cases:
-  check      `c2sched17.py EXPORT.json` with and without C2SCOPE_PY=1 (whole command)
+  check      `c2sched_x64.py EXPORT.json` with and without C2SCOPE_PY=1 (whole command)
   c2sched    `c2sched.py --log LOG --func ''` (--verify, --verify -v, the report, --all) with and without
              C2SCOPE_PY=1 (whole command; --verify reads the OpSchedInfo rows from the build's c2 image)
   x86 want   schedwant.analyse on regions of every x86 log (Region, the build's P6 / P5 / shortcut replay) for wanted
@@ -111,7 +111,7 @@ def worker(kind, paths):
             for nm, reg in pick:
                 cases.append((nm, reg))
         else:
-            import c2sched17 as S
+            import c2sched_x64 as S
             fns = S.load_export(p)
             for f in fns:
                 model = f.get("model", "k8")
@@ -158,13 +158,13 @@ def main():
         t[2] += tp
         t[3] += tr
 
-    # ---- c2sched17.py EXPORT.json (whole command)
+    # ---- c2sched_x64.py EXPORT.json (whole command)
     exports = sorted(glob.glob(os.path.join(HERE, "tests", "data", "sched17", "**", "*.json"), recursive=True))
     for p in ([] if LOGS else exports[::4] if SMOKE else exports):
         got = []
         for py in ("1", "0"):
             t = time.time()
-            r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched17.py"), p], capture_output=True,
+            r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2sched_x64.py"), p], capture_output=True,
                                text=True, cwd=HERE, env=dict(os.environ, C2SCOPE_PY=py))
             got.append(((r.stdout, r.stderr, r.returncode), time.time() - t))
         same = got[0][0] == got[1][0]

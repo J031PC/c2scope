@@ -3,7 +3,7 @@
 # Homes: a = 8, b = 16, the two dummy parameters 24 and 32 (offsets in the packer's coordinates).
 import re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
 _sys.path.insert(0, os.path.join(HERE, "tools"))
-import c2sched17 as _s17
+import c2sched_x64 as _s17
 
 
 def _slots17home_run(src, *flags):

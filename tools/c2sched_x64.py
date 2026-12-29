@@ -2,10 +2,10 @@
 """The x64 scheduler of cl 17.00 (x86_amd64 c2.dll), traced: in which order and why each region's instructions
 were issued.  Doc: docs/c2/sched17.md (the map: work/port1700/sched_map.md).
 
-usage: c2sched17.py SRC --func F [--ready] [--check] [--predict] [--il] [--raw] [-- <cl args>]     (--c2 17.00/19.38)
-       c2sched17.py diff SRC [--func F] [--verbose] [--json OUT] [--keep DIR] [-- <cl args>]       (--c2 17.00/19.16/19.29/19.38)
-       c2sched17.py EXPORT.json [--predict]          (an --export file: no compile)
-  --check: replay every region with the model (tools/c2sched17.py simulate) against the traced issue order
+usage: c2sched_x64.py SRC --func F [--ready] [--check] [--predict] [--il] [--raw] [-- <cl args>]     (--c2 17.00/19.38)
+       c2sched_x64.py diff SRC [--func F] [--verbose] [--json OUT] [--keep DIR] [-- <cl args>]       (--c2 17.00/19.16/19.29/19.38)
+       c2sched_x64.py EXPORT.json [--predict]          (an --export file: no compile)
+  --check: replay every region with the model (tools/c2sched_x64.py simulate) against the traced issue order
   --predict: build each region's DAG, latencies, units and static priorities from its IL (predict_dag; the IL is
             logged at DAG construction, --il) and measure them and the schedule against the trace
             (docs/c2/sched17.md 6.x); --il with --export keeps the IL for offline --predict
@@ -242,8 +242,8 @@ def hooks(ready, il=False):
             h.append("102b33d3=ebp>-8>0x34,esi>0x20>0*16:4:8:0,esi>0x20>0*16:4:0xc:0")
         return [x for x in h if x]
     if c2build.name() != "17.00.61030-x64":   # the probe VAs below are 17.00's; on another build they land in data
-        sys.exit("c2sched17: build %s is not ported (hardcoded 17.00 SchSelectInstrs/DagBuildGraph probes; "
-                 "use `c2sched17.py diff --c2 %s` for pass-level scheduling diff, docs/c2/sched17.md)"
+        sys.exit("c2sched_x64: build %s is not ported (hardcoded 17.00 SchSelectInstrs/DagBuildGraph probes; "
+                 "use `c2sched_x64.py diff --c2 %s` for pass-level scheduling diff, docs/c2/sched17.md)"
                  % (c2build.name(), c2build.cli_name()))
     h = [
         "@Schedule@8=tdccc>0>0>4$,t850>0>0x398",                     # 0 a function; MOD+0x398 (bit 6: Atom)
@@ -540,7 +540,7 @@ def _k8_row_info(op_name, mem_src=False, mem_dst=False):
 def diff_main(argv):
     """Black-box IL-boundary scheduler diff (`@Schedule@8` -> `@Encode@4`) across x64 builds (17.00 / 19.16 / 19.29 / 19.38)."""
     import argparse, bisect, json, re, c2il
-    ap = argparse.ArgumentParser(prog="c2sched17.py diff")
+    ap = argparse.ArgumentParser(prog="c2sched_x64.py diff")
     ap.add_argument("src")
     ap.add_argument("--func", default="")
     ap.add_argument("--verbose", "-v", action="store_true")
@@ -549,7 +549,7 @@ def diff_main(argv):
     argv, cl = c2trace.split_cl(argv)
     a = ap.parse_args(argv)
     if c2build.get("arch") != "x64":
-        sys.exit("c2sched17 diff: requires an x64 build (--c2 17.00 / 19.16 / 19.29 / 19.38)")
+        sys.exit("c2sched_x64 diff: requires an x64 build (--c2 17.00 / 19.16 / 19.29 / 19.38)")
     va, _opname_va, opcount = _opsched_k8_meta()
     _k8_table()
     spec = c2il.SPEC
@@ -560,7 +560,7 @@ def diff_main(argv):
         return rc
     passes = c2il.parse(log, hk, a.func or "")
     if not passes:
-        sys.exit("c2sched17 diff: no functions matched %r at @Schedule@8 / @Encode@4" % a.func)
+        sys.exit("c2sched_x64 diff: no functions matched %r at @Schedule@8 / @Encode@4" % a.func)
 
     tup_re = re.compile(r"^I ([0-9a-fA-F]+) (\S+) \S+ \S+ \|(.*?) <-(.*)$")
     term_ops = {"jmp", "_jcc", "ret", "_ret", "OPBRANCH", "OPGOTO", "OPRET", "OPSWITCH", "ud2"}
@@ -640,7 +640,7 @@ def diff_main(argv):
 
     rep = dict(build=c2build.name(), src=os.path.basename(a.src), opsched_k8="0x%x" % va, opcount=opcount,
                functions=fns)
-    print("# c2sched17 diff (%s): %s  (_OpSchedInfoK8=0x%x, opcount=0x%x/%d)" % (
+    print("# c2sched_x64 diff (%s): %s  (_OpSchedInfoK8=0x%x, opcount=0x%x/%d)" % (
         rep["build"], rep["src"], va, opcount, opcount))
     print("# summary: %d functions, %d/%d blocks reordered, %d common tuples, %d inversions, %d moved tuples" % (
         len(fns), sum(f["reordered_blocks"] for f in fns), sum(f["blocks"] for f in fns),
@@ -673,7 +673,7 @@ def main(argv):
     if argv and argv[0] == "diff":
         return diff_main(argv[1:])
     import argparse
-    ap = argparse.ArgumentParser(prog="c2sched17.py", usage=__doc__)
+    ap = argparse.ArgumentParser(prog="c2sched_x64.py", usage=__doc__)
     ap.add_argument("src")
     ap.add_argument("--func", default="")
     ap.add_argument("--ready", action="store_true")
@@ -701,10 +701,10 @@ def main(argv):
             check(fns)
         return 0
     if c2build.get("arch") != "x64":
-        sys.exit("c2sched17: the x64 scheduler of cl 17.00: run with --c2 17.00 (x86 builds: c2trace.py sched)")
+        sys.exit("c2sched_x64: the x64 scheduler of cl 17.00: run with --c2 17.00 (x86 builds: c2trace.py sched)")
     if c2build.name() not in ("17.00.61030-x64", "19.38.33145-x64"):
-        sys.exit("c2sched17: build %s is not ported (uses hardcoded 17.00.61030-x64 SchSelectInstrs/DagBuildGraph "
-                 "probes; use `c2sched17.py diff --c2 %s` or `c2trace.py il --c2 %s --at @Schedule@8,@Encode@4` for "
+        sys.exit("c2sched_x64: build %s is not ported (uses hardcoded 17.00.61030-x64 SchSelectInstrs/DagBuildGraph "
+                 "probes; use `c2sched_x64.py diff --c2 %s` or `c2trace.py il --c2 %s --at @Schedule@8,@Encode@4` for "
                  "pass-level scheduling diff)" % (c2build.name(), c2build.cli_name(), c2build.cli_name()))
     if a.il or a.predict:   # memory leaves print their points-at-set index (leaf +0x28; ItfPasInterf's input)
         os.environ.setdefault("C2TRACE_ILPAS", "1")
@@ -744,7 +744,7 @@ def main(argv):
     return 0
 
 
-# the Rust engine (tools/c2rs, `c2scope sched17 check`): `c2sched17.py EXPORT.json` (no --predict) runs there when
+# the Rust engine (tools/c2rs, `c2scope sched17 check`): `c2sched_x64.py EXPORT.json` (no --predict) runs there when
 # tools/c2rs/target/release/c2scope is built, with the same output (tests/sched_rs_diff.py); C2SCOPE_PY=1 keeps the
 # Python code. A change to simulate() or check() must be made in tools/c2rs/crates/sched/src/sim17.rs too.
 RUST_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope") + (
@@ -1411,7 +1411,7 @@ def _c2_1700():
                  os.path.join(here, "work", "toolchain", "c2-17.00.61030-x64", "VC", "Bin", "c2.dll")]
         path = next((c for c in cands if os.path.exists(c)), None)
         if path is None:
-            raise FileNotFoundError("c2sched17: the 17.00 x64 c2.dll is not set up (c2stage_vs2012.py, then "
+            raise FileNotFoundError("c2sched_x64: the 17.00 x64 c2.dll is not set up (c2stage_vs2012.py, then "
                                     "c2build.py setup --c2 17.00)")
         pe = pefile.PE(path, fast_load=True)
         img, base = pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase

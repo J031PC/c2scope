@@ -1058,7 +1058,7 @@ def regs_effects(b, v):
 
 X64_FEATURES = ("regs", "slots", "keys", "loads", "frontend")
 X64_NO = {"scratch": "the scratch picks are the x86 allocator's RegAssign (x64: NColor gives every register)",
-          "sched": "the scheduler model is c2sched (x86); x64 has tools/c2sched17.py, not wired in here"}
+          "sched": "the scheduler model is c2sched (x86); x64 has tools/c2sched_x64.py, not wired in here"}
 
 
 def is_x64():

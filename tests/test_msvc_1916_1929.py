@@ -231,7 +231,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
         env = dict(os.environ, C2SCOPE_NO_UPDATE_CHECK="1", C2TRACE_REMOTE="0", MSVC_REMOTE="0")
         cases = [
             ("c2ncol.py", ["--func", "f", dummy_src], "ncolor.obj"),
-            ("c2sched17.py", ["--func", "f", dummy_src], "not ported"),
+            ("c2sched_x64.py", ["--func", "f", dummy_src], "not ported"),
             ("c2merges.py", ["--func", "f", dummy_src], "not ported"),
             ("c2slots.py", ["--func", "f", dummy_src], "not ported"),
             ("c2force.py", ["--func", "f", "--force", "reg:a=rbx", dummy_src], "no ported force"),
@@ -242,8 +242,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
         ]
         for ver in ("19.16", "19.29", "19.38"):
             for script, args, needle in cases:
-                if ver == "19.38" and script in ("c2ncol.py", "c2sched17.py"):
-                    continue  # c2ncol and c2sched17 are ported on 19.38
+                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py"):
+                    continue  # c2ncol and c2sched_x64 are ported on 19.38
                 with self.subTest(ver=ver, script=script, arg=args[0]):
                     p = subprocess.run(
                         [sys.executable, "-B", str(ROOT / "tools" / script), "--c2", ver] + args,
@@ -517,8 +517,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual(sp_tups[3]["dstr"][0], sp_tups[4]["srcr"][0])
         self.assertNotEqual(sp_tups[3]["dstr"][0], 0xA001)
 
-    def test_c2sched17_dynamic_k8_meta_for_1700_1916_1929(self):
-        import c2sched17
+    def test_c2sched_x64_dynamic_k8_meta_for_1700_1916_1929(self):
+        import c2sched_x64
         expected = {
             "17.00": (0x10012788, 0x100226E8, 0x4F6),
             "19.16": (0x1006B330, 0x10069078, 0x6A5),
@@ -527,7 +527,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
         }
         for ver, exp in expected.items():
             with mock.patch.dict(os.environ, {"C2_BUILD": ver}):
-                self.assertEqual(c2sched17._opsched_k8_meta(), exp)
+                self.assertEqual(c2sched_x64._opsched_k8_meta(), exp)
 
     def test_c2ncol_1938_normalization_and_parse(self):
         import c2ncol

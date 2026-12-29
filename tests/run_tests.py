@@ -2142,11 +2142,11 @@ def ncolsim_splitwhatif_tests():
 
 
 def sched17_tests():
-    """tools/c2sched17.py's replay of the x64 scheduler (cl 17.00, K8 model) on traced regions
-    (tests/data/sched17/*.json: `c2sched17.py --export` of tests/data/ncol's sources)."""
+    """tools/c2sched_x64.py's replay of the x64 scheduler (cl 17.00, K8 model) on traced regions
+    (tests/data/sched17/*.json: `c2sched_x64.py --export` of tests/data/ncol's sources)."""
     import glob, json
     os.environ.setdefault("C2_BUILD", "14.00")
-    import c2sched17 as S
+    import c2sched_x64 as S
     fns = []
     for p in sorted(glob.glob(os.path.join(HERE, "tests", "data", "sched17", "*.json"))):
         for f in json.load(open(p))["functions"]:
@@ -2602,12 +2602,12 @@ def ncolsim_split_tests():
 
 
 def sched17_predict_tests():
-    """tools/c2sched17.py --predict offline: each region's DAG, latencies, units and static priorities built from
-    its IL (tests/data/sched17/il/*.json: `c2sched17.py --il --export` of tests/data/ncol's c1 / c2 / sum and zlib's
+    """tools/c2sched_x64.py --predict offline: each region's DAG, latencies, units and static priorities built from
+    its IL (tests/data/sched17/il/*.json: `c2sched_x64.py --il --export` of tests/data/ncol's c1 / c2 / sum and zlib's
     adler32 compress uncompr zutil inftrees; docs/c2/sched17.md 6.x) against the traced DAG, and the schedule."""
     import glob
     os.environ.setdefault("C2_BUILD", "14.00")
-    import c2sched17 as S
+    import c2sched_x64 as S
     if not S.have_c2_1700():
         print("  sched17 predict: skipped (reads OpSchedInfoK8 from the 17.00 c2.dll, which is not set up here)")
         return
@@ -2634,13 +2634,13 @@ def sched17_predict_tests():
 
 
 def sched17_atom_tests():
-    """tools/c2sched17.py's Atom model (/favor:ATOM, docs/c2/sched17.md 7) offline: tests/data/sched17/atom/*.json are
-    `c2sched17.py --il --export` of tests/data/ncol's c1 / c2 / sum and zlib's adler32 compress uncompr zutil
+    """tools/c2sched_x64.py's Atom model (/favor:ATOM, docs/c2/sched17.md 7) offline: tests/data/sched17/atom/*.json are
+    `c2sched_x64.py --il --export` of tests/data/ncol's c1 / c2 / sum and zlib's adler32 compress uncompr zutil
     inftrees inffast under /O2 /favor:ATOM. The replay from the traced DAG needs no DLL (ports and throughputs are in
     the export); the prediction from the IL reads OpSchedInfoAtom from the 17.00 c2.dll."""
     import glob, io, contextlib
     os.environ.setdefault("C2_BUILD", "14.00")
-    import c2sched17 as S
+    import c2sched_x64 as S
     fns = []
     for p in sorted(glob.glob(os.path.join(HERE, "tests", "data", "sched17", "atom", "*.json"))):
         fns += S.load_export(p)
@@ -2673,11 +2673,11 @@ def sched17_atom_tests():
 
 def sched17_atom_break_tests():
     """SchmdDepIsBreakable's address-form tests (docs/c2/sched17.md 1.6) on tests/data/sched17/atom/breaks/trees.json:
-    zlib's gen_codes and gen_bitlen (`c2sched17.py --il --export`, /O2 /favor:ATOM; the IL probe logs each memory
+    zlib's gen_codes and gen_bitlen (`c2sched_x64.py --il --export`, /O2 /favor:ATOM; the IL probe logs each memory
     leaf's +0x2c / +8). gen_codes region 1: `lea rax, [r8 + r10*2]` feeds `add r9w, [rax*1 + 0]`, an address with a
     symbol part (form 0x500, +0x2c = the local array next_code, not in the IL dump): not breakable; taken as
     [rax*1 + 0] without it, it would be a kind-5 fold. gen_bitlen region 18: the lea -> movzx edge split (kind 6)."""
-    import c2sched17 as S
+    import c2sched_x64 as S
     fns = S.load_export(os.path.join(HERE, "tests", "data", "sched17", "atom", "breaks", "trees.json"))
     c, _ = S.compare_dag(fns)
     check("sched17 atom breaks: gen_codes + gen_bitlen: regions, DAG exact, order with the predicted / traced DAG",
@@ -2700,12 +2700,12 @@ def sched17_atom_break_tests():
 
 
 def sched17_alias_il_tests():
-    """c2sched17's alias facts from the IL (ILAlias, docs/c2/sched17.md 6.2) offline on tests/data/sched17/il and
+    """c2sched_x64's alias facts from the IL (ILAlias, docs/c2/sched17.md 6.2) offline on tests/data/sched17/il and
     atom: the compiler's logged answers (ItfPasInterf / ItfIsMemberOfPas) reproduced, and --predict with them in
     place of the logged ones (the logged-facts and PAS-guess numbers of sched17_predict_tests stay as they are)."""
     import glob
     os.environ.setdefault("C2_BUILD", "14.00")
-    import c2sched17 as S
+    import c2sched_x64 as S
     if not S.have_c2_1700():
         print("  sched17 alias il: skipped (reads OpSchedInfoK8 from the 17.00 c2.dll, which is not set up here)")
         return
@@ -2745,15 +2745,15 @@ def sched17_alias_il_tests():
 
 
 def sched17_1938_tests():
-    """tools/c2sched17.py on cl 19.38 x64 (docs/c2/port-1938.md): tests/data/sched17/1938/*.json.gz are
-    `c2sched17.py --il --export` of tests/data/ncol's c1, sum and xmm/xmm.c under --c2 19.38 /O2 (Atom default).
+    """tools/c2sched_x64.py on cl 19.38 x64 (docs/c2/port-1938.md): tests/data/sched17/1938/*.json.gz are
+    `c2sched_x64.py --il --export` of tests/data/ncol's c1, sum and xmm/xmm.c under --c2 19.38 /O2 (Atom default).
     Offline: the 19.38 facts are in the export (fusion on every region, raw_opc/widen per node, kill sets
     translated to the 17.00 model's register families, opcode remap); the replay holds macro-fusion on Atom and
     the prediction from the IL reproduces the traced DAG (opcode remap fallback, kill translation, partial-vector
     anti-edge root widening)."""
     import gzip, io, contextlib, tempfile
     os.environ.setdefault("C2_BUILD", "14.00")
-    import c2sched17 as S
+    import c2sched_x64 as S
     check("sched17 19.38: register-set kill ids -> the 17.00 model families",
           [S._kill_reg_1938(r) for r in (1, 120, 126, 135, 136, 151, 152, 183, 184, 199, 200, 231,
                                          104, 111, 424, 427, 439)],
@@ -6359,7 +6359,7 @@ symkeys17_rs_tests()
 def slots_sched_rs_tests():
     """The slots and scheduler engines (tools/c2rs/crates/slots, crates/sched) against the Python code they replace,
     no compile: tests/slots_rs_diff.py --smoke (c2slots what / search, slotwant.search on snapshots and kept slots
-    traces) and tests/sched_rs_diff.py --smoke (c2sched17.py EXPORT.json, c2sched.py --log, schedwant.analyse on an
+    traces) and tests/sched_rs_diff.py --smoke (c2sched_x64.py EXPORT.json, c2sched.py --log, schedwant.analyse on an
     x86 log and on x64 exports): every output equal."""
     rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
     if not os.path.exists(rs):

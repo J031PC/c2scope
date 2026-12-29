@@ -9,7 +9,7 @@ schedwant.py perturbs the DAG (edges, successor counts, single statement moves) 
 keeps the DAG rule and changes only the IL ORDER the scheduler sees: for each region whose issue order differs from
 the original's (same instructions, other order; regions and the wanted order are schedwant's), it searches the
 orders of the region's tuples (every true register dependence kept; the jcc / label positions fixed) for one that
-the model (c2sched17.predict_dag on the reordered IL: memory edges follow the new order, register anti / output
+the model (c2sched_x64.predict_dag on the reordered IL: memory edges follow the new order, register anti / output
 edges between two tuples whose order flipped are dropped, as another allocation would not have them; then
 SchComputeStaticPriority and the replay, schedwant.replay17) issues in the wanted order:
 
@@ -71,7 +71,7 @@ _INV = {}
 
 
 def _regs():
-    import c2sched17 as S
+    import c2sched_x64 as S
     rn = S._regnames17()
     if not _INV:
         for n, r in rn.items():

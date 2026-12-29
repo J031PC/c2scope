@@ -1,16 +1,16 @@
-//! sched: the list-scheduler replays of tools/c2sched17.py and tools/schedwant.py in Rust (docs/c2/sched.md,
+//! sched: the list-scheduler replays of tools/c2sched_x64.py and tools/schedwant.py in Rust (docs/c2/sched.md,
 //! sched17.md; tools/c2rs/README.md).
 //!
-//!   c2scope sched17 check EXPORT.json     = c2sched17.py EXPORT.json (the replay model against the traced order);
+//!   c2scope sched17 check EXPORT.json     = c2sched_x64.py EXPORT.json (the replay model against the traced order);
 //!                                           exit 3 when the export lacks the decoder / Atom classes (they come
-//!                                           from the 17.00 c2.dll: c2sched17.py then runs its own code)
+//!                                           from the 17.00 c2.dll: c2sched_x64.py then runs its own code)
 //!   c2scope sched want REQ.json|-         schedwant.analyse on one region (x86 Region or x64 Region17), the
 //!                                           request written by schedwant.analyse_rust
 //!   c2scope sched log LOG --params P.json [--func F] [--verify [-v]] [--all]
 //!                                         c2sched.py on a traced compile's log: the report or --verify (P.json:
 //!                                           the build's OpSchedInfo rows, _SchmdHWT, sched_* keys; c2sched.py writes it)
 //!
-//! c2sched17.py and schedwant.py run these when tools/c2rs/target/release/c2scope exists (C2SCOPE_PY=1 keeps their
+//! c2sched_x64.py and schedwant.py run these when tools/c2rs/target/release/c2scope exists (C2SCOPE_PY=1 keeps their
 //! Python code); tests/sched_rs_diff.py diffs the two.
 
 pub mod c2sched;
@@ -26,7 +26,7 @@ fn pylist(v: &[i64]) -> String {
     format!("[{}]", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", "))
 }
 
-/// c2sched17.check(load_export(path)) -> its text, or None when a region needs the c2.dll tables
+/// c2sched_x64.check(load_export(path)) -> its text, or None when a region needs the c2.dll tables
 pub fn check17(fns: &Value, show: usize) -> Option<String> {
     let (mut n, mut ok) = (0, 0);
     let mut bad = vec![];
@@ -34,7 +34,7 @@ pub fn check17(fns: &Value, show: usize) -> Option<String> {
         let model = f.get("model").and_then(|v| v.as_str()).unwrap_or("k8").to_string();
         for (k, r) in f["regions"].as_array().cloned().unwrap_or_default().iter().enumerate() {
             let mut sel: Vec<Sel> = r["sel"].as_array().map(|a| a.iter().map(Sel::from_value).collect()).unwrap_or_default();
-            // c2sched17._sel_cc: a branch's condition code from the IL probe's node, when the sel entry lacks it
+            // c2sched_x64._sel_cc: a branch's condition code from the IL probe's node, when the sel entry lacks it
             let ccs: std::collections::HashMap<i64, i64> = r["nodes"].as_array().map(|a| a.iter()
                 .filter_map(|n| Some((n.get("lex")?.as_i64()?, n.get("cc")?.as_i64()?))).collect()).unwrap_or_default();
             for s in sel.iter_mut() {
@@ -95,7 +95,7 @@ pub fn run17(args: Vec<String>) -> i32 {
             print!("{}", t);
             0
         }
-        None => 3, // silent: c2sched17.py runs its own code
+        None => 3, // silent: c2sched_x64.py runs its own code
 
     }
 }

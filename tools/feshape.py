@@ -95,7 +95,7 @@ def shapes(lines):
 
 def x64plus(spec):
     """'+' when the build is x64 and its il_spec is the plain dump: the shapes read the extended dump's notes (cl 17.00
-    keeps il_spec plain for c2ncol / c2sched17 --il, whose parsers take the plain lines)."""
+    keeps il_spec plain for c2ncol / c2sched_x64 --il, whose parsers take the plain lines)."""
     import c2build
     return "+" if c2build.get("arch") == "x64" and spec.endswith("%") else ""
 

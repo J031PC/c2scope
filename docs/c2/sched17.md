@@ -592,9 +592,9 @@ script reads globals by address; here every one of them is `TLS + offset`.
 
 ---------------------------------------------------------------------------------------------------
 
-## 6. Checked against traces (tools/c2sched17.py, 2026-11-21)
+## 6. Checked against traces (tools/c2sched_x64.py, 2026-11-21)
 
-`c2sched17.py SRC --func F [--ready] --c2 17.00` hooks the issue point 0x100e56fb (node, cycle, unit), the
+`c2sched_x64.py SRC --func F [--ready] --c2 17.00` hooks the issue point 0x100e56fb (node, cycle, unit), the
 region entry (SchSchedGraph) and, with --ready, the per-cycle sorted ready list 0x100e5649.
 
 - **Static priority** (1.5) as read: every issued node's +0x2c decomposes as B<<23 + L<<15 + nsucc<<10 +
@@ -607,7 +607,7 @@ region entry (SchSchedGraph) and, with --ready, the per-cycle sorted ready list 
   node that became ready during the cycle, and 551 fell in cycles where the list was not re-sorted (one node),
   neither checkable from this probe.
 
-**Replay model** (`c2sched17.py SRC --check`: `simulate` in the tool). From the traced DAG (each issued node's
+**Replay model** (`c2sched_x64.py SRC --check`: `simulate` in the tool). From the traced DAG (each issued node's
 successor edges with latencies, its static priority, latency and unit, its opcode and operand kinds), the rules
 of 1.6 to 1.8: at each cycle's start the dynamic priority of 1.7 (decoder classes from OpSchedInfoK8 +4 by the
 operand forms: +8 to a pair of issuable nodes both VectorPath or both not), up to 3 issues per cycle, the ready
@@ -623,14 +623,14 @@ Not done: breakable dependences and lea
 folding (SchmdBreakDep), DAG construction itself (memory disambiguation: the edges are read from the trace). The
 Atom path: section 7.
 
-### 6.1 Predicted DAG: the region's DAG and static priorities from its IL (`c2sched17.py --predict`, 2026-11-21)
+### 6.1 Predicted DAG: the region's DAG and static priorities from its IL (`c2sched_x64.py --predict`, 2026-11-21)
 
-`c2sched17.py SRC --predict -- FLAGS` (or `--il --export F.json`, then `c2sched17.py F.json --predict` offline)
+`c2sched_x64.py SRC --predict -- FLAGS` (or `--il --export F.json`, then `c2sched_x64.py F.json --predict` offline)
 logs each region's IL as DagBuildGraph creates its nodes and builds the DAG, the latencies, units, heights and
 static priorities from that IL and OpSchedInfoK8 (`predict_dag`), then schedules it (`simulate`) and compares
 everything with the trace.
 
-**Probes** (hooks 4..8 of `c2sched17.hooks(il=True)`, no table change): DagBuildGraph entry (first / tail tuple;
+**Probes** (hooks 4..8 of `c2sched_x64.hooks(il=True)`, no table change): DagBuildGraph entry (first / tail tuple;
 head / tail merging also run it, so a region keeps the graph built last before SchSchedGraph on its thread); a
 probe at 0x100e2bfa, once per tuple node as created: opcode, the +0xc dword (kind, flags, condition code), type
 word, lexical index, (kind, +0x1c) and (+0x24, +0x28) of every source / destination leaf, the first 11 words of
@@ -765,7 +765,7 @@ are intersected; an intersection is refined by `ItfIndirPasIsPtr` when [TLS+0xec
 `StkGetOverlayedSyms` walk when [TLS+0xebdc] is set (never seen). The bit vectors come from the optimiser's
 points-at analysis (`ComputePointsAtSets`, `MapPointsAtSets`), not from anything the IL dump shows.
 
-**What ILAlias rebuilds** (`c2sched17.ILAlias(tuples, fn_alias_info(fn))`, the `.pas` / `.memb` objects take the
+**What ILAlias rebuilds** (`c2sched_x64.ILAlias(tuples, fn_alias_info(fn))`, the `.pas` / `.memb` objects take the
 place of the logged fact dicts): a derived set's key is the base its leaves go through: a variable, after the
 region's copies (`mov x, y`, 64-bit) and `lea x, [y + d]` are folded into one pointer with an offset, and after two
 variables seen in one set at one displacement are joined; a local array's SYM (the memory leaf's +0x2c, an address
@@ -812,7 +812,7 @@ whose address is taken). One ItfIsMemberOfPas: compress2's `stream` against set 
 ### 6.3 schedwant on x64 (2026-11-22)
 
 `schedwant.py SRC --func F --asm-vs ORIG.s` (or `--want-src`, `--region K --want-lex ..`) under `--c2 17.00` runs on
-this model (docs/c2/sched.md, "How to move an instruction from source"): the trace is c2sched17's (`hooks(il=True)`)
+this model (docs/c2/sched.md, "How to move an instruction from source"): the trace is c2sched_x64's (`hooks(il=True)`)
 plus the final IL at `@Encode@4` (the build's IL spec) to place each tuple in our listing; per region the DAG is the
 one predicted from the IL (with the logged alias answers) when its replay gives the traced order, else the traced
 DAG. A perturbation edits the edge list; heights, successor counts and the critical-path bit are recomputed as
@@ -840,7 +840,7 @@ build each: about 2 s for an 81-node region (moves limited to 13 nodes there, 40
 
 **Selection** **[C, traced]**: with `/favor:ATOM` on the cl command line, `MOD+0x398` reads 0xa040 at `Schedule`'s
 entry (0xa000 without it), so bit 6 is set and `SchmdInitialize` picks model 1; every traced dynamic priority is
-static + 2^25 or static, never + 8, and no cycle issues more than two nodes. `c2sched17.py`'s function probe logs
+static + 2^25 or static, never + 8, and no cycle issues more than two nodes. `c2sched_x64.py`'s function probe logs
 `[[TLS+0x850]+0x398]` (`t850>0>0x398`) and the replay picks the model from it per function; K8 stays the default
 when the field is missing (older exports). The flag also changes earlier phases (`PpSsaALUToLea`,
 `PpSsaMovIndir`, `PpSsaIsAGUOperationCandidate`, `AddrModes`, `LgoEvaluateZero`, `MscAvoidStoreForwardStalls`,
@@ -999,7 +999,7 @@ every unbroken breakable edge of the 12 files has the predicted kind on both mod
 followed by `movzx eax, WORD PTR [rsi+rax*4+2]` (r10 is used later). The order does not change, and the replay
 does not apply the operand rewrite.
 
-### 7.4 Replay and prediction (`c2sched17.py`, model "atom")
+### 7.4 Replay and prediction (`c2sched_x64.py`, model "atom")
 
 `simulate(region, model="atom")`: issue rate 2, `SchAtomPairing` at the start of each cycle (dyn never reset), the
 unit test of `SchAtomGetFuncUnit` including the pairing test for slot 1, no macro-fusion hold (17.00; cl 19.38 keeps
@@ -1043,15 +1043,15 @@ address forms), and the earlier-phase Atom tests listed at the top.
 ## 8. The Rust engine (tools/c2rs, `c2scope sched17`, 2026-11-28)
 
 `simulate` (K8 and Atom, breakable edges, `traced_bonus`) and `check` have a second implementation in
-tools/c2rs/crates/sched/src/sim17.rs; `c2sched17.py EXPORT.json` (without `--predict`) runs `c2scope sched17 check
+tools/c2rs/crates/sched/src/sim17.rs; `c2sched_x64.py EXPORT.json` (without `--predict`) runs `c2scope sched17 check
 EXPORT.json` when tools/c2rs/target/release/c2scope is built (`C2SCOPE_PY=1` keeps the Python code). An export without
 the decoder / Atom classes (`dec`, `port`, `thr`: they come from the 17.00 c2.dll) makes the binary exit 3 silently
-and c2sched17.py runs its own code. schedwant on x64 (6.3) hands its perturbation loop to `c2scope sched want` with
+and c2sched_x64.py runs its own code. schedwant on x64 (6.3) hands its perturbation loop to `c2scope sched want` with
 replay17 + simulate in Rust; the statement moves (`move:X<Y`, one predict_dag each) are still computed in Python and
 passed in, so on x64 the gain is the replays only. `--predict` (predict_dag, ILAlias, the latency / unit callbacks)
 is Python only.
 
-Checked (tests/sched_rs_diff.py, 2026-11-28): `c2sched17.py EXPORT.json` 21 of 21 exports equal (tests/data/sched17,
+Checked (tests/sched_rs_diff.py, 2026-11-28): `c2sched_x64.py EXPORT.json` 21 of 21 exports equal (tests/data/sched17,
 K8 and Atom, 2.6 s against 0.26 s: interpreter start-up); schedwant.analyse on every export region with 3+ nodes,
 3-4 wanted orders, depth 1 and 2: 2196 of 2196 equal (one transient difference in the full run, fp.json callmix
 region 3, did not reproduce: 400 of 400 on that export when rerun; the binary was being rebuilt by another session
@@ -1066,7 +1066,7 @@ rule was also read off the binary (`work/port1700/t/sched/*.s`, `work/port1700/c
 turned out not to match the binary's logic (below), so an `open` file is a lead, not a reference. **[S]** below = the
 rule is now from source (an `exact` / `forced` / `layout` function), **[C]** = from the binary.
 
-### 9.1 What differed, now fixed in `c2sched17.py`
+### 9.1 What differed, now fixed in `c2sched_x64.py`
 
 | rule | model before | source / binary | effect |
 |---|---|---|---|

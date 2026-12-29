@@ -5,7 +5,7 @@
 # lifetime index decides, and one prio line stands for both registers. Skipped when the traced 17.00 is not set up.
 import glob as _glob, gzip as _gzip, json as _json, re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
 _sys.path.insert(0, os.path.join(HERE, "tools"))
-import c2sched17 as _s17
+import c2sched_x64 as _s17
 import derive_prio as _dp
 
 

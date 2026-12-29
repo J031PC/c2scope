@@ -406,7 +406,7 @@ and the variant:
 The code numbers (`code` registers masked with the x64 register set, `bag`, `ident`, `bytes`, `bdo` / `rdo` against
 `--asm-vs`) and `ilsig` (the IL at NColor's entry, addresses removed) are computed as on x86. Features: `regs`,
 `slots`, `keys`, `loads`, `frontend` (the default); `scratch` and `sched` refuse with the reason (the scratch picks
-are the x86 RegAssign's; c2sched17 is not wired in). Wanted effects: `+app:V:B[:N]`, `-app:V:B[:N]`, `ref:V:B` /
+are the x86 RegAssign's; c2sched_x64 is not wired in). Wanted effects: `+app:V:B[:N]`, `-app:V:B[:N]`, `ref:V:B` /
 `unref:V:B` (one appearance), `live:B:+K`, `before:A:B` / `A>B`, `reg:V=REG`, `bdiff`, and the K / L / M / F forms;
 `ins:` / `drop:` / `sched:` / `pref:` refuse. `table` and `stats` mix the builds as before (the x64 types are new
 names, so no x86 rate changes).

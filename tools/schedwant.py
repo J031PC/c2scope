@@ -59,9 +59,9 @@ parameters (a0, a1: not address-taken) rather than from the address-taken local 
 `ItemID k2; k2.instanceID = a0; k2.groupID = a1; vec->mpBegin[a4] = k2;` is a byte match.
 
 x64 (a build table whose `arch` is x64, cl 17.00; docs/c2/sched17.md 6.3): the regions, DAG and replay are
-tools/c2sched17.py's (K8 or Atom per function): the DAG predicted from the region's IL (predict_dag, with the
+tools/c2sched_x64.py's (K8 or Atom per function): the DAG predicted from the region's IL (predict_dag, with the
 logged alias answers) where it gives the traced order, else the traced one; a perturbation's static priorities are
-recomputed as SchComputeStaticPriority does, the replay is c2sched17.simulate with breakable edges. The same edits,
+recomputed as SchComputeStaticPriority does, the replay is c2sched_x64.simulate with breakable edges. The same edits,
 plus
        move:X<Y, move:X>Y   the statement of X moved to just before / after Y: the DAG rebuilt from the moved IL
                         (moves that cross no true register dependence of X; the allocation's anti / output edges
@@ -734,7 +734,7 @@ MEANING = {
 # analyse()'s perturbation loop (every replay) runs in Rust when tools/c2rs/target/release/c2scope is built: the same
 # output (tests/sched_rs_diff.py diffs the two). C2SCOPE_PY=1 keeps the Python code. Python still finds the regions,
 # the wanted order and, on x64, the statement moves (each a DAG predicted from moved IL). A change to analyse,
-# Region.replay (and its simulations), replay17 or c2sched17.simulate must be made in tools/c2rs/crates/sched too.
+# Region.replay (and its simulations), replay17 or c2sched_x64.simulate must be made in tools/c2rs/crates/sched too.
 RUST_BIN = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
 
 
@@ -1014,14 +1014,14 @@ def dagdiff(reg, want, name=None, region=None, say=print):
 
 
 # ------------------------------------------------------------------------------------------ x64 (cl 17.00)
-# The table's `arch` is x64: the regions, DAG and replay are tools/c2sched17.py's (docs/c2/sched17.md): its probes
+# The table's `arch` is x64: the regions, DAG and replay are tools/c2sched_x64.py's (docs/c2/sched17.md): its probes
 # (with the IL, `--il`), the DAG predicted from the IL (predict_dag, 6.1; exact on zlib with the logged alias
 # answers) or, where that one does not give the traced order, the traced DAG, and its replay (simulate, K8 or Atom
 # per function, breakable edges). A perturbation edits the DAG's edge list; heights, successor counts and the
 # critical-path bit are recomputed as SchComputeStaticPriority does (1.5), B / L / S are kept.
 
 LATE, FWD = 1 << 30, 1 << 29     # edge type bits of our own: made in the forward pass (no height), after the
-#                                  producer's priority (no nsucc, no critical path either); c2sched17.predict_dag
+#                                  producer's priority (no nsucc, no critical path either); c2sched_x64.predict_dag
 
 
 def _eflags(e):
@@ -1158,7 +1158,7 @@ class Region17:
 
     def replay(self, edges, nsd=None):
         """SchComputeStaticPriority over this edge list (heights backward from the exit, the critical path from the
-        entry, nsucc = out-edges + nsd), then c2sched17.simulate with breakable edges. -> (order, static)"""
+        entry, nsucc = out-edges + nsd), then c2sched_x64.simulate with breakable edges. -> (order, static)"""
         return replay17(self.S, self.model, self.sel, edges, self.nn, nsd, hold=self.hold)
 
 
@@ -1234,9 +1234,9 @@ MEANING17 = {
 
 
 def main17(a, cl):
-    """schedwant on the x64 scheduler (c2sched17)."""
+    """schedwant on the x64 scheduler (c2sched_x64)."""
     import tempfile, shutil
-    import c2sched17 as S, c2il
+    import c2sched_x64 as S, c2il
     os.environ.setdefault("C2TRACE_ILPAS", "1")
     hooks = S.hooks(False, il=True)
     hk = len(hooks)

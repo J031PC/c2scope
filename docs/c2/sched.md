@@ -246,7 +246,7 @@ region 7, `BLOCKS cut:15>16 mem-true` (the store of the temporary into `hi.y`, s
 region 9, one blocking edge `cut:25>26 mem-true` (the `o.w` store s616 before the load of `f`'s vtable through
 `[_f]`), and cutting it gives the original's order.
 
-On x64 (cl 17.00, `--c2 17.00`) the same command runs on tools/c2sched17.py's model (sched17.md 6.3): the DAG
+On x64 (cl 17.00, `--c2 17.00`) the same command runs on tools/c2sched_x64.py's model (sched17.md 6.3): the DAG
 predicted from the IL (or the traced one), static priorities recomputed per perturbation, the K8 or Atom replay
 with breakable edges. It adds **`move:X<Y` / `move:X>Y`**: X's statement moved in the IL and the DAG rebuilt, the
 direct answer when the original has a store or load in another place (zlib inflateReset with `strm->msg = Z_NULL`

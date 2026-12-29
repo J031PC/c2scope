@@ -510,7 +510,7 @@ x86 builds are unchanged) and has `extin` (INTRINSIC number, default `ext`), `la
 `ssrn` is the name pointer's offset in a front-end symbol (4; the VC6 back ends: 0x18) and `fcp 1` says an FCONST leaf holds
 a pointer to its value (VC6; port-1200-8966.md section 2).
 cl 17.00 x64 sets them all (port-1700.md 3.1: its notes agree with 14.00's on 16 of 20 ilx functions, the rest is
-other IL); its `il_spec` stays `%` because the x64 parsers of c2ncol / c2sched17 read the plain lines. Still not
+other IL); its `il_spec` stays `%` because the x64 parsers of c2ncol / c2sched_x64 read the plain lines. Still not
 parameterised: the name pointer at symbol +4, the EH record {+0, +4, +8, +0xc} and ehinfo {+0x10, +0x14, +0x18,
 +0x34}, and the opcode offsets inside the EH run (`ehop` + 0..9) and `OPUSERLABEL` (13.10's IL opcodes are numbered
 differently).
@@ -2080,7 +2080,7 @@ With tools/c2rs built (tools/c2rs/README.md), two pieces of the log reading run 
 `C2SCOPE_PY=1`, or a checkout without the build, keeps the Python code. The output is the same.
 
 - `c2trace._split`, the tokenizer of an event line's values that every parser calls once per event (c2regs, c2ncol,
-  c2sched, c2sched17, c2slots, c2x87, c2merges, c2scratch, symkeys, schedwant), is `c2scope_py.split` from the
+  c2sched, c2sched_x64, c2slots, c2x87, c2merges, c2scratch, symkeys, schedwant), is `c2scope_py.split` from the
   extension module; c2regs.parse takes its values from `split_sval` (= `[sval(x) for x in _split(rest)]`). On the
   188 MB 13.10 helpersweep regs log (589,262 event lines): `_split` 1.19 s -> 0.34 s, split + sval 1.94 s -> 0.48 s,
   c2regs.parse as a whole 9.0 s -> 5.2 s (its own loop is the rest).

@@ -4,7 +4,7 @@
 # (after the loop) does with it depends on whether the xadd's own result is a named variable.
 import re as _re, subprocess as _sp, sys as _sys, tempfile as _tf
 _sys.path.insert(0, os.path.join(HERE, "tools"))
-import c2sched17 as _s17
+import c2sched_x64 as _s17
 
 
 def _xadd17_regs(src):

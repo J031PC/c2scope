@@ -1191,7 +1191,7 @@ def _next_step(res, ctx):
             x64 = {
                 "registers": "%sc2ncol.py %s --func %s --why -- %s   (then ncolsim.py whatif)" % (u, S, F, FL),
                 "operand-order": "%saddrwhy.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL),
-                "issue-order": "%sc2sched17.py %s --func %s --ready -- %s" % (u, S, F, FL),
+                "issue-order": "%sc2sched_x64.py %s --func %s --ready -- %s" % (u, S, F, FL),
                 "slots": "%sc2force.py %s --func %s --image EXE --va VA --size N -- %s   (slot lines: which element "
                          "goes where)" % (u, S, F, FL),
             }
@@ -1201,7 +1201,7 @@ def _next_step(res, ctx):
             partial_x64 = {
                 "registers": "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2ncol is not ported to "
                              "this build)" % (u, S, F, FL),
-                "issue-order": "%sc2trace.py il %s --func %s --at @Schedule@8,@Encode@4 -- %s   (c2sched17 is not "
+                "issue-order": "%sc2trace.py il %s --func %s --at @Schedule@8,@Encode@4 -- %s   (c2sched_x64 is not "
                                "ported to this build)" % (u, S, F, FL),
                 "slots": "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2slots is not ported to "
                          "this build)" % (u, S, F, FL),

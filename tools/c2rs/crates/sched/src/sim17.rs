@@ -1,4 +1,4 @@
-//! c2sched17.simulate: the x64 scheduler of cl 17.00 (K8 and Atom models, breakable edges), docs/c2/sched17.md
+//! c2sched_x64.simulate: the x64 scheduler of cl 17.00 (K8 and Atom models, breakable edges), docs/c2/sched17.md
 //! 1.6-1.8, 6.x, 7. A line-by-line port: the ready list's order, its stable sorts and every rule are the Python's.
 
 use serde_json::Value;
@@ -58,7 +58,7 @@ impl Sel {
 
 const FUSIBLE: [&str; 7] = ["cmp", "test", "add", "sub", "and", "inc", "dec"];
 
-/// c2sched17.fusible: the operand and condition tests of SchmdShouldDelayForMacroFusion 0x100e5a30
+/// c2sched_x64.fusible: the operand and condition tests of SchmdShouldDelayForMacroFusion 0x100e5a30
 pub fn fusible(s: &Sel, cc: Option<i64>) -> bool {
     let op = s.op.as_str();
     if let Some(k) = s.srck.as_ref().filter(|k| !k.is_empty()) {
@@ -105,7 +105,7 @@ fn atom_caps(u: i64) -> i64 {
     }
 }
 
-/// c2sched17.atom_can_pair
+/// c2sched_x64.atom_can_pair
 pub fn atom_can_pair(pa: i64, pb: i64) -> bool {
     match pa {
         0x10 => pb == 0x40 || pb == 0x20,
@@ -126,7 +126,7 @@ struct Pe {
     live: bool,
 }
 
-/// c2sched17.simulate(region, issue_rate, traced_bonus, breaks, model, fusion) -> lexical indices (None: a node
+/// c2sched_x64.simulate(region, issue_rate, traced_bonus, breaks, model, fusion) -> lexical indices (None: a node
 /// is None). fusion: the macro-fusion hold stays on under the Atom model (19.38; 17.00 disables it for Atom).
 pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str, fusion: bool) -> Option<Vec<i64>> {
     let atom = model == "atom";

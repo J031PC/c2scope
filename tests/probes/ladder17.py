@@ -3,7 +3,7 @@
 # exact on the register rung. Skipped when the x64 traced toolchain is not set up.
 import subprocess as _sp, sys as _sys, tempfile as _tf
 _sys.path.insert(0, os.path.join(HERE, "tools"))
-import c2sched17 as _s17
+import c2sched_x64 as _s17
 
 
 def ladder17_tests():

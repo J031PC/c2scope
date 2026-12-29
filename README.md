@@ -172,7 +172,7 @@ the commutative operand sorts: `keys`, `whatif`, `levers`, `compare`), `slots` (
 cargo build --release --manifest-path tools/c2rs/Cargo.toml
 ```
 
-You rarely call it directly: `symkeys.py`, `c2slots.py`, `slotwant.py`, `c2sched.py`, `c2sched17.py`, `schedwant.py`,
+You rarely call it directly: `symkeys.py`, `c2slots.py`, `slotwant.py`, `c2sched.py`, `c2sched_x64.py`, `schedwant.py`,
 `ncolsim.py`, `c2trace.py` and `x64metrics.py` use it when it is built and fall back to their own Python code when it
 is not (or with `C2SCOPE_PY=1`); the output is the same either way, which the tests check case by case
 (`tests/*_rs_diff.py`). What it changes is speed, mostly in searches: `symkeys whatif --batch` 25-34x faster,
