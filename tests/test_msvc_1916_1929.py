@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -574,6 +575,2411 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertEqual(fns2[0]["regsets"][0]["regs"], [1, 320])
             self.assertEqual(fns2[0]["cands"][0]["covbest"][0]["reg"], 320)
             self.assertEqual(fns2[0]["cands"][0]["dpa"][0], ["cover", 320])
+
+    def test_ncolil_interprocedural_regset_propagation_and_linkage_gate(self):
+        import ncolil
+        import ncolsim
+
+        # 1. _il_spec_with_func_sym inserts FUNC->sym right after FUNC->sym->name$
+        for ver, sym_expr in (
+            ("17.00.61030-x64", "tdccc>0>0"),
+            ("19.16.27054-x64", "te408>0>0"),
+            ("19.29.30159-x64", "te1e4>0>0"),
+        ):
+            with open(ROOT / "tools" / "c2builds" / f"{ver}.json", encoding="utf-8") as f:
+                spec = json.load(f)["hooks"]["il_spec"]
+            aug = ncolil._il_spec_with_func_sym(spec)
+            parts = aug[1:].split(",")
+            self.assertEqual(parts[1], sym_expr)
+
+        # 2. _raw_call_targets distinguishes internal vs external linkage on 19.16 (w[9] & 0x2000) and 19.29 (w[14] & 0x20000000)
+        def _call_il(addr, sym_ptr, sym_words):
+            sw = " ".join("%x" % w for w in sym_words)
+            return [
+                f"I {addr} call 1 0 | rax=t0:1008 <- fn:1008",
+                f"R {addr} 0 0 100 1010c 1008 0 0 0 1 0 0 0 0 0 0",
+                "R 1 0 0 6aa 10001 1008 0 0 10 0 a001 0 0 0 0 0",
+                "S a001 1008 1 0 20804 0 a001 0 0 0 8 0",
+                "R 2 0 0 6ae 10004 1008 0 0 10 0 %x 0 0 0 0 0" % sym_ptr,
+                f"S {sw}",
+            ]
+
+        w1916_int = [0xBEEF, 0, 0, 0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0, 0, 0]
+        w1916_ext = [0xCAFE, 0, 0, 0, 0, 0, 0, 0, 0, 0x2020, 0, 0, 0, 0, 0, 0]
+        t1916 = ncolil._raw_call_targets(_call_il("100", 0xBEEF, w1916_int) + _call_il("200", 0xCAFE, w1916_ext), "19.16.27054-x64")
+        self.assertEqual(t1916["100"], (0xBEEF, "fn", True, True))
+        self.assertEqual(t1916["200"], (0xCAFE, "fn", True, False))
+
+        w1929_int = [0xBEEF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00200000, 0]
+        w1929_ext = [0xCAFE, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x20200000, 0]
+        t1929 = ncolil._raw_call_targets(_call_il("100", 0xBEEF, w1929_int) + _call_il("200", 0xCAFE, w1929_ext), "19.29.30159-x64")
+        self.assertEqual(t1929["100"], (0xBEEF, "fn", True, True))
+        self.assertEqual(t1929["200"], (0xCAFE, "fn", True, False))
+
+        # 3. Transitive internal IPRA propagates only written Win64 volatiles; external & cyclic calls fall back cleanly
+        leaf_post = [
+            "B 10",
+            "I 20 add 1 0 | rax=v:1008 <- rcx=a:1008 1:1008",
+            "R 20 0 0 10 1010c 1008 0 10 0 1 0 0 10",
+            "R 21 0 0 70a 10001 1008 0 0 10 0 a001 0 0",
+            "S a001 1008 1 0 20804 0 a001 0 0 0 8 0",
+            "R 22 0 0 70a 10001 1008 0 0 10 0 a002 0 0",
+            "S a002 1008 2 0 20804 0 a002 0 0 0 8 0",
+            "R 23 0 0 70c 10002 1008 0 0 0 0 0 1 0",
+            "S 0",
+        ]
+        mid_post = ["B 10"] + _call_il("30", 0xBEEF, w1929_int) + [
+            "I 40 mov 2 0 | rcx=w:1008 <- rax=v:1008",
+            "R 40 0 0 13a 1010c 1008 0 30 0 2 0 0 10",
+            "R 41 0 0 70a 10001 1008 0 0 10 0 a003 0 0",
+            "S a003 1008 3 0 20804 0 a003 0 0 0 8 0",
+            "R 42 0 0 70a 10001 1008 0 0 10 0 a001 0 0",
+            "S a001 1008 1 0 20804 0 a001 0 0 0 8 0",
+        ]
+        w1929_mid = [0xD00D, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00200000, 0]
+        w1929_cyc = [0xC1C1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x00200000, 0]
+        cyc_post = ["B 10"] + _call_il("50", 0xC1C1, w1929_cyc)
+        caller_pre = (
+            ["B 10"]
+            + _call_il("100", 0xD00D, w1929_mid)
+            + _call_il("200", 0xCAFE, w1929_ext)
+            + _call_il("300", 0xC1C1, w1929_cyc)
+        )
+        pairs = [
+            ("static_leaf", leaf_post, leaf_post, 0xBEEF),
+            ("static_mid", mid_post, mid_post, 0xD00D),
+            ("ext_callee", leaf_post, leaf_post, 0xCAFE),
+            ("static_cyc", cyc_post, cyc_post, 0xC1C1),
+            ("caller", caller_pre, caller_pre, 0xF00D),
+        ]
+        regsets = ncolil.infer_callee_clobbers(pairs, "19.29.30159-x64")
+        self.assertIn("caller", regsets)
+        self.assertEqual(regsets["caller"]["100"], {"rax", "rcx"})
+        full_win64 = set(ncolsim.CALL_CLOBBER) | ncolil._WIN64_XMM_ALL
+        self.assertEqual(regsets["caller"]["200"], full_win64)
+        self.assertEqual(regsets["caller"]["300"], full_win64)
+
+        # 4. parse_trace_pairs(..., with_sym=True) preserves sym_ptr
+        sample_trace = (
+            "# thread 1\n"
+            "E 0 1 0 | \"fn_a\" 0x123456\n"
+            "T B 10\n"
+            "E 1 1 1 | \"fn_a\" 0x123456\n"
+            "T B 10\n"
+        )
+        parsed = ncolil.parse_trace_pairs(sample_trace, with_sym=True)
+        self.assertEqual(len(parsed), 1)
+        self.assertEqual(parsed[0][0], "fn_a")
+        self.assertEqual(parsed[0][3], 0x123456)
+
+    def test_lift2il64_ymm_tables_and_fh4_eh_integration(self):
+        import types
+        try:
+            import lift2il64 as L
+        except ModuleNotFoundError:
+            fake_cs = types.ModuleType("capstone")
+            fake_cs.CS_ARCH_X86 = 0
+            fake_cs.CS_MODE_64 = 0
+            fake_cs.CS_AC_READ = 1
+            fake_cs.CS_AC_WRITE = 2
+            fake_cs.Cs = lambda *a, **kw: None
+            fake_x86 = types.ModuleType("capstone.x86")
+            fake_x86.X86_OP_REG = 1
+            fake_x86.X86_OP_IMM = 2
+            fake_x86.X86_OP_MEM = 3
+            fake_pe = types.ModuleType("pefile")
+            with mock.patch.dict(sys.modules, {"capstone": fake_cs, "capstone.x86": fake_x86, "pefile": fake_pe}):
+                import lift2il64 as L
+
+        # 1. Architectural ymm->xmm aliasing and 256-bit vector metadata tables
+        for k in range(16):
+            self.assertEqual(L.CANON[f"ymm{k}"], f"xmm{k}")
+        self.assertEqual((L.VT["yf"], L.VT["yi"], L.VT["yd"]), ("a032", "b032", "c032"))
+        self.assertEqual(L.VEX_PACKED_256["vaddps"][0], "_mm256_add_ps")
+        self.assertEqual(L.VEX_FMA_256["vfmadd231ps"][0], "_mm256_fmadd_ps")
+        self.assertEqual(L.VEX_BCAST_256["vbroadcastss"][0], "_mm256_broadcast_ss")
+        # Non-existent MSVC _mm256_* intrinsics must be excluded from VEX_PACKED_256 (fail closed)
+        for bad_mn in ("vcmpeqps", "vcmpeqpd", "vcmpunordps", "vcmpunordpd", "vmovhlps", "vmovlhps"):
+            self.assertNotIn(bad_mn, L.VEX_PACKED_256)
+        for _mn, (intr, *_rest) in L.VEX_PACKED_256.items():
+            self.assertIsNone(re.match(r"^_mm256_cmp(eq|lt|le|neq|nlt|nle|ord|unord)_p[sd]$", intr))
+            self.assertNotIn(intr, ("_mm256_movehl_ps", "_mm256_movelh_ps"))
+
+        # 2. FH4 is_eh() cache is isolated per-Image (_is_eh_cache), preventing cross-image collisions at identical base VAs
+        img_a, img_b = object(), object()
+        lf_a = object.__new__(L.Lifter)
+        lf_a.img, lf_a.va = img_a, 0x180001000
+        lf_b = object.__new__(L.Lifter)
+        lf_b.img, lf_b.va = img_b, 0x180001000
+        with mock.patch("ehinfo64.funcinfo_of", side_effect=lambda im, va: (va, (), va) if im is img_a else None):
+            self.assertTrue(lf_a.is_eh())
+            self.assertFalse(lf_b.is_eh())
+
+        # 3. variants() generates EH candidates on FH4 functions even when eh_help is None
+        class _FakeLf:
+            eh_help = None
+            ret_reg = None
+            frame_region = None
+            ins = []
+            def byte_webs(self, w=1):
+                return False
+            def is_eh(self):
+                return True
+
+        fake_lf = _FakeLf()
+        def _fake_unit(img, va, size, opts=None):
+            return ("// opts=%r\nvoid f(){}\n" % (sorted((opts or {}).items()),), fake_lf)
+
+        with mock.patch.object(L, "unit", side_effect=_fake_unit):
+            alts = L.variants(img_a, 0x180001000, 16)
+        self.assertTrue(any(o.get("eh") == "try" for o, _ in alts))
+        self.assertTrue(any(o.get("eh") == "swallow" for o, _ in alts))
+
+        # 4. If real capstone is present, verify 256-bit VEX lifting and fail-closed 512-bit zmm rejection
+        try:
+            import capstone as real_cs
+            if not hasattr(real_cs, "CS_OP_MEM"):
+                raise ModuleNotFoundError
+        except ModuleNotFoundError:
+            return
+
+        # vmovaps ymm0, [rcx]; vbroadcastss ymm1, [rdx]; vfmadd231ps ymm0, ymm1, [r8]; vmovaps [r9], ymm0; vzeroupper; ret
+        code_256 = bytes.fromhex("c5fc2801 c4e27d180a c4c275b800 c4c17c2901 c5f877 c3")
+        class _TinyImg:
+            def __init__(self, raw):
+                self._raw = raw
+                self.base = 0x180000000
+                self.md = real_cs.Cs(real_cs.CS_ARCH_X86, real_cs.CS_MODE_64)
+                self.md.detail = True
+            def insns(self, va, size):
+                return list(self.md.disasm(self._raw[:size], va))
+            def read(self, va, n):
+                return b"\x00" * n
+
+        img256 = _TinyImg(code_256)
+        src, _ = L.unit(img256, 0x180001000, len(code_256))
+        self.assertIn("#include <immintrin.h>", src)
+        self.assertIn("_mm256_load_ps", src)
+        self.assertIn("_mm256_broadcast_ss", src)
+        self.assertIn("_mm256_fmadd_ps", src)
+        self.assertIn("_mm256_store_ps", src)
+
+        # EVEX 512-bit: vaddps zmm0, zmm1, zmm2; ret -> must fail closed
+        code_512 = bytes.fromhex("62f1744858c2 c3")
+        lf512 = L.Lifter(_TinyImg(code_512), 0x180001000, len(code_512))
+        with self.assertRaisesRegex(L.Unsupported, "512-bit VEX"):
+            lf512.run()
+
+        # F1: 256-bit vcmpeqpd (no _mm256_cmpeq_pd in MSVC immintrin.h) must fail closed
+        code_cmp256 = bytes.fromhex("c5f5c2c200 c3")
+        with self.assertRaisesRegex(L.Unsupported, "256-bit VEX"):
+            L.unit(_TinyImg(code_cmp256), 0x180001000, len(code_cmp256))
+
+        # F2: vwrite cross-width + cross-type vector cast join (yf -> f -> i) must not raise KeyError
+        # test ecx,ecx; je +6; vmovaps ymm0,[rdx]; jmp +5; vmovdqa xmm0,[r8]; vpxor xmm0,xmm0,xmm2; vmovdqa [r9],xmm0; vzeroupper; ret
+        code_join = bytes.fromhex("85c9 7406 c5fc2802 eb05 c4c1796f00 c5f9efc2 c4c1797f01 c5f877 c3")
+        src_join, _ = L.unit(_TinyImg(code_join), 0x180001000, len(code_join))
+        self.assertIn("_mm256_castps256_ps128", src_join)
+        self.assertIn("_mm_castps_si128", src_join)
+
+        # F4: vzeroall must fail closed (never silently dropped as a no-op)
+        code_vza = bytes.fromhex("c5fc77 c3")
+        with self.assertRaisesRegex(L.Unsupported, "vzeroall"):
+            L.unit(_TinyImg(code_vza), 0x180001000, len(code_vza))
+
+        # F5: aligned 32-byte global vmovaps emits align(32), and __m256 return without vzeroupper is preserved
+        # vmovaps ymm0, [rip + 0x1ff8] (8 B -> 0x180003000, 32-byte aligned); ret
+        code_ret_g32 = bytes.fromhex("c5fc2805f81f0000 c3")
+        src_g32, _ = L.unit(_TinyImg(code_ret_g32), 0x180001000, len(code_ret_g32))
+        self.assertIn("__declspec(align(32)) unsigned char g_180003000[];", src_g32)
+        self.assertIn("__m256 FUN_180001000(", src_g32)
+        self.assertIn("void FUN_180001000(", src)  # vzeroupper-terminated void fn stays void
+
+    def test_ehinfo64_ijmp_iscatch_isseparated_and_xdata_fixes(self):
+        import io
+        import struct
+        import types
+        import ehinfo64
+        try:
+            import xdata
+        except ModuleNotFoundError:
+            with mock.patch.dict(sys.modules, {"pefile": types.ModuleType("pefile")}):
+                import xdata
+
+        # 1. ehinfo64.cleanup() decodes indirect RIP-relative tail-jump thunks (jmp qword ptr [rip + disp])
+        class _FakeMem:
+            def __init__(self, disp):
+                self.disp = disp
+        class _FakeOp:
+            def __init__(self, typ, disp=0):
+                self.type = typ
+                self.mem = _FakeMem(disp)
+        class _FakeInsn:
+            def __init__(self, addr, size, mn, op_str, ops=()):
+                self.address = addr
+                self.size = size
+                self.mnemonic = mn
+                self.op_str = op_str
+                self.operands = list(ops)
+        class _FakeThunkImg:
+            def insns(self, va, n):
+                return [
+                    _FakeInsn(va, 4, "lea", "rcx, [rdx + 0x20]"),
+                    _FakeInsn(va + 4, 6, "jmp", "qword ptr [rip + 0x100]", [_FakeOp(3, 0x100)]),
+                ]
+
+        frame = {"pushes": [], "alloc": 0x40, "saves": {}, "xsaves": {}, "fpreg": None, "total": 0x40}
+        cl = ehinfo64.cleanup(_FakeThunkImg(), 0x180002000, frame, names={0x18000210A: "__imp_dtor"})
+        self.assertEqual(len(cl["calls"]), 1)
+        self.assertEqual(cl["calls"][0]["via"], "ijmp")
+        self.assertEqual(cl["calls"][0]["target"], 0x18000210A)
+        self.assertEqual(cl["calls"][0]["rcx"], ("frame", 0x20))
+        self.assertEqual(cl["calls"][0]["name"], "__imp_dtor")
+
+        # F6: cleanup() guards missing/non-mem operands and rejects out-of-image RIP-relative ijmp/icall targets
+        class _FakeBoundedThunkImg:
+            base = 0x180000000
+            class _Opt:
+                SizeOfImage = 0x10000
+            class _Pe:
+                OPTIONAL_HEADER = None
+            def __init__(self, ins_list):
+                self._ins = ins_list
+                self.pe = self._Pe()
+                self.pe.OPTIONAL_HEADER = self._Opt()
+            def insns(self, va, n):
+                return self._ins
+
+        oob_img = _FakeBoundedThunkImg([
+            _FakeInsn(0x180001000, 6, "jmp", "qword ptr [rip + 0x70000000]", [_FakeOp(3, 0x70000000)]),
+        ])
+        self.assertEqual(ehinfo64.cleanup(oob_img, 0x180001000, frame)["calls"], [])
+        malformed_img = _FakeBoundedThunkImg([
+            _FakeInsn(0x180001000, 6, "call", "qword ptr [rip + 0x10]", []),
+            _FakeInsn(0x180001006, 6, "jmp", "qword ptr [rip + 0x10]", [_FakeOp(1, 0x10)]),
+        ])
+        self.assertEqual(ehinfo64.cleanup(malformed_img, 0x180001000, frame)["calls"], [])
+
+        # 2. ehinfo64._eh_info_fh4() parses isCatch (hdr & 0x01) dispFrame and isSeparated (hdr & 0x02) SepIPtoStateMap4
+        buf = bytearray(0x500)
+        buf[0x100:0x108] = bytes([0x19, 0x10, 0x01, 0x00, 0x04, 0x92, 0x00, 0x00])
+        struct.pack_into("<II", buf, 0x108, 0x180, 0x200)
+        # FuncInfo4 at 0x200: hdr=0x2B (isCatch=1 | isSeparated=2 | UnwindMap=8 | EHs=0x20),
+        # dispUnwindMap=0x220, dispIPtoStateMap=0x260, dispFrame=0x50 (2-byte enc: (0x50<<2)|1 = 0x141 -> 0x41, 0x01)
+        buf[0x200] = 0x2B
+        struct.pack_into("<II", buf, 0x201, 0x220, 0x260)
+        buf[0x209:0x20B] = bytes([0x41, 0x01])
+        # UnwindMap4 at 0x220: 1 entry (type 0, no action)
+        buf[0x220:0x222] = bytes([0x02, 0x00])
+        # SepIPtoStateMap4 at 0x260: count=2 (0x04), chunk0=(0x40, 0x280), chunk1=(0x300, 0x290)
+        buf[0x260] = 0x04
+        struct.pack_into("<IIII", buf, 0x261, 0x40, 0x280, 0x300, 0x290)
+        # Chunk 0 IP2State at 0x280: 1 entry (+0x08 -> state 0)
+        buf[0x280:0x283] = bytes([0x02, 0x10, 0x02])
+        # Chunk 1 IP2State at 0x290: 1 entry (+0x10 -> state -1)
+        buf[0x290:0x293] = bytes([0x02, 0x20, 0x00])
+
+        class _FakeFh4Img:
+            base = 0x180000000
+            class _Opt:
+                SizeOfImage = 0x500
+            class _Pe:
+                OPTIONAL_HEADER = None
+            def __init__(self, data):
+                self._d = bytes(data)
+                self.pe = self._Pe()
+                self.pe.OPTIONAL_HEADER = self._Opt()
+                self._ehinfo_pdata = {self.base + 0x40: (self.base + 0x90, self.base + 0x100)}
+            def read(self, va, n):
+                off = va - self.base
+                return self._d[off:off + n]
+
+        fimg = _FakeFh4Img(buf)
+        finfo = ehinfo64.eh_info(fimg, fimg.base + 0x40)
+        self.assertIsNotNone(finfo)
+        self.assertTrue(finfo["is_catch"])
+        self.assertTrue(finfo["is_separated"])
+        self.assertEqual(finfo["disp_frame"], 0x50)
+        self.assertEqual(finfo["ip2state"], [(fimg.base + 0x48, 0), (fimg.base + 0x310, -1)])
+        self.assertIn("dispFrame=0x50", ehinfo64.describe(finfo))
+
+        # F3: Truncated/empty FH4 buffers never crash _fh4_u, _is_fh4, or _eh_info_fh4
+        with self.assertRaises(ValueError):
+            ehinfo64._fh4_u(b"\x0f\x01", 0)
+        # 3a. Truncated BBTFlags varint at EOF
+        tbuf_bbt = bytearray(0x120)
+        tbuf_bbt[0x11A:] = bytes([0x2C, 0x0F, 0x01, 0x02, 0x03, 0x04])  # hdr=BBT|Unwind|EHs, 5-byte BBT truncated
+        class _ShortImg(_FakeFh4Img):
+            def __init__(self, data, sz=None):
+                super().__init__(data)
+                self.pe.OPTIONAL_HEADER = type("_O", (), {"SizeOfImage": sz or len(data)})()
+        self.assertFalse(ehinfo64._is_fh4(_ShortImg(tbuf_bbt), 0x18000011E))
+        # 3b. Truncated isCatch dispFrame varint at EOF
+        tbuf_catch = bytearray(0x10A)
+        tbuf_catch[0x100] = 0x29  # isCatch|UnwindMap|EHs
+        struct.pack_into("<II", tbuf_catch, 0x101, 0x40, 0x50)
+        tbuf_catch[0x109] = 0x0F  # needs 5 bytes, only 1 byte left
+        self.assertFalse(ehinfo64._is_fh4(_ShortImg(tbuf_catch), 0x180000100))
+        # 3c/3d/3e. Empty/truncated UnwindMap4, TryBlockMap4, IPtoStateMap4, and SepIPtoStateMap4
+        trunc_buf = bytearray(0x300)
+        trunc_buf[0x100:0x108] = bytes([0x19, 0x10, 0x01, 0x00, 0x04, 0x92, 0x00, 0x00])
+        struct.pack_into("<II", trunc_buf, 0x108, 0x180, 0x200)
+        # FuncInfo4: UnwindMap(0x220) + TryBlockMap(0x240) + SepIPtoState(0x260)
+        trunc_buf[0x200] = 0x3A
+        struct.pack_into("<III", trunc_buf, 0x201, 0x220, 0x240, 0x260)
+        # Map each table to truncated/empty bytes via custom reader
+        class _TruncTableImg(_ShortImg):
+            def __init__(self, data, overrides):
+                super().__init__(data)
+                self._ov = overrides
+            def read(self, va, n):
+                rva = va - self.base
+                if rva in self._ov:
+                    return self._ov[rva]
+                return super().read(va, n)
+
+        timg = _TruncTableImg(trunc_buf, {
+            0x220: bytes([0x04, 0x0A, 0x10]),  # truncated UnwindMap4 typ=2 entry
+            0x240: bytes([0x02, 0x0F]),        # truncated TryBlockMap4 varint
+            0x260: b"",                         # empty SepIPtoStateMap4
+        })
+        tinfo = ehinfo64.eh_info(timg, timg.base + 0x40)
+        self.assertIsNotNone(tinfo)
+        self.assertEqual((tinfo["states"], tinfo["tries"], tinfo["ip2state"]), ([], [], []))
+        # Flat IPtoStateMap4 truncated mid-entry
+        trunc_buf[0x200] = 0x28  # UnwindMap + flat IPtoStateMap4
+        struct.pack_into("<II", trunc_buf, 0x201, 0x220, 0x260)
+        timg2 = _TruncTableImg(trunc_buf, {0x220: b"", 0x260: bytes([0x04, 0x0F])})
+        tinfo2 = ehinfo64.eh_info(timg2, timg2.base + 0x40)
+        self.assertIsNotNone(tinfo2)
+        self.assertEqual((tinfo2["states"], tinfo2["ip2state"]), ([], []))
+
+        # 3. xdata.eh_handler_info() rejects __GSHandlerCheck GSData pointing into PE header or .text
+        pe_mm = bytearray(0x3000)
+        pe_mm[0:2] = b"MZ"
+        struct.pack_into("<I", pe_mm, 0x3C, 0x80)
+        pe_mm[0x80:0x84] = b"PE\0\0"
+        struct.pack_into("<H", pe_mm, 0x80 + 6, 2)     # NumberOfSections = 2
+        struct.pack_into("<H", pe_mm, 0x80 + 20, 0xF0) # SizeOfOptionalHeader
+        sh0 = 0x80 + 24 + 0xF0
+        # Section 0: .text at 0x1000..0x2000 (executable: 0x60000020)
+        pe_mm[sh0:sh0 + 5] = b".text"
+        struct.pack_into("<III", pe_mm, sh0 + 8, 0x1000, 0x1000, 0x1000)
+        struct.pack_into("<I", pe_mm, sh0 + 36, 0x60000020)
+        # Section 1: .rdata at 0x2000..0x3000 (non-executable: 0x40000040)
+        sh1 = sh0 + 40
+        pe_mm[sh1:sh1 + 6] = b".rdata"
+        struct.pack_into("<III", pe_mm, sh1 + 8, 0x1000, 0x2000, 0x1000)
+        struct.pack_into("<I", pe_mm, sh1 + 36, 0x40000040)
+        # Put FH4-looking bytes inside .text at 0x1200 (simulating __GSHandlerCheck GSData=0x1200)
+        pe_mm[0x1200] = 0x28
+        struct.pack_into("<II", pe_mm, 0x1201, 0x2200, 0x2240)
+        # Put valid FH4 bytes inside .rdata at 0x2100
+        pe_mm[0x2100] = 0x28
+        struct.pack_into("<II", pe_mm, 0x2101, 0x2200, 0x2240)
+        # UNWIND_INFO at 0x2020 pointing to .text 0x1200 -> must classify as "other", NOT "FH4"
+        pe_mm[0x2020:0x2024] = bytes([0x19, 0x08, 0x00, 0x00])
+        struct.pack_into("<II", pe_mm, 0x2024, 0x1010, 0x1200)
+        self.assertEqual(xdata.eh_handler_info(pe_mm, 0x2020), (3, 0x1010, 0x1200, "other"))
+        # UNWIND_INFO at 0x2040 pointing to .rdata 0x2100 -> must classify as "FH4"
+        pe_mm[0x2040:0x2044] = bytes([0x19, 0x08, 0x00, 0x00])
+        struct.pack_into("<II", pe_mm, 0x2044, 0x1010, 0x2100)
+        self.assertEqual(xdata.eh_handler_info(pe_mm, 0x2040), (3, 0x1010, 0x2100, "FH4"))
+
+        # 4. xdata.entries() skips trailing zero-padding entries
+        pd_bytes = xdata.RT.pack(0x1000, 0x1040, 0x2000) + xdata.RT.pack(0, 0, 0) + xdata.RT.pack(0x1040, 0x1040, 0x2010)
+        self.assertEqual(xdata.entries(pd_bytes), [(0x1000, 0x1040, 0x2000)])
+
+        # 5. xdata.main(argv) honors argv and escapes '%' in __doc__ under Python 3.14 argparse
+        buf_out = io.StringIO()
+        with mock.patch("sys.stdout", buf_out):
+            with self.assertRaises(SystemExit) as cm:
+                xdata.main(["--help"])
+        self.assertEqual(cm.exception.code, 0)
+        self.assertIn("9.2%", buf_out.getvalue())
+
+    @staticmethod
+    def _mem_img(code_bytes, base=0x180000000, va=0x180001000):
+        import capstone
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        md.detail = True
+
+        class _MemImg:
+            def __init__(self):
+                self.base = base
+                self.md = md
+                self.dir64 = set()
+
+            def read(self, addr, n):
+                off = addr - va
+                return code_bytes[off:off + n] if 0 <= off < len(code_bytes) else b""
+
+            def is_ro(self, _addr, _n):
+                return False
+
+            def insns(self, addr, size):
+                return list(self.md.disasm(self.read(addr, size), addr))
+
+            def tls_start(self):
+                return None
+
+            def is_code(self, addr):
+                return va <= addr < va + len(code_bytes)
+
+        return _MemImg(), va, len(code_bytes)
+
+    def test_lift2il64_vex_void_ret_scalar_minmax_and_ordered_cmp(self):
+        import lift2il64
+
+        # 1. Void 128-bit packed VEX function where xmm0 is scratch consumed by store:
+        #    vmovups xmm0, [rcx]; vaddps xmm0, xmm0, [rdx]; vmovups [r8], xmm0; ret
+        void_packed = bytes.fromhex("c5f81001 c5f85802 c4c1781100 c3")
+        img, va, sz = self._mem_img(void_packed)
+        text, lf = lift2il64.unit(img, va, sz)
+        self.assertIsNone(lf.ret_reg)
+        self.assertTrue(lf.ret_ambiguous)
+        self.assertTrue(lf.ret_xmm_alt)
+        self.assertIn("void FUN_180001000(", text)
+        self.assertNotIn("_mm_cvtss_f32", text)
+        # variants() still retains the xmm0 fallback probe
+        var_opts = [o for o, _ in lift2il64.variants(img, va, sz)]
+        self.assertIn({"ret": "xmm0"}, var_opts)
+
+        # 2. Void 128-bit VEX function where vxorps xmm0,xmm0,xmm0 is consumed by vmaxps:
+        #    vmovups xmm1, [rcx]; vxorps xmm0, xmm0, xmm0; vmaxps xmm1, xmm1, xmm0; vmovups [rdx], xmm1; ret
+        void_zero = bytes.fromhex("c5f81009 c5f857c0 c5f05fc8 c5f8110a c3")
+        img, va, sz = self._mem_img(void_zero)
+        text, lf = lift2il64.unit(img, va, sz)
+        self.assertIsNone(lf.ret_reg)
+        self.assertIn("void FUN_180001000(", text)
+
+        # 3. Genuine scalar VEX float return stays float (not suppressed):
+        #    vaddss xmm0, xmm0, xmm1; ret
+        scalar_ret = bytes.fromhex("c5fa58c1 c3")
+        img, va, sz = self._mem_img(scalar_ret)
+        text, lf = lift2il64.unit(img, va, sz)
+        self.assertEqual(lf.ret_reg, "xmm0")
+        self.assertIn("float FUN_180001000(", text)
+
+        # 4. Scalar VEX min/max (vmaxss/vminss) lifts directly via IEEE/NaN-preserving ternary without _mm_set_ss:
+        #    vmaxss xmm2, xmm0, xmm1; vminss xmm0, xmm3, xmm2; ret
+        scalar_minmax = bytes.fromhex("c5fa5fd1 c5e25dc2 c3")
+        img, va, sz = self._mem_img(scalar_minmax)
+        text, _ = lift2il64.unit(img, va, sz)
+        self.assertNotIn("_mm_set_ss", text)
+        self.assertNotIn("_mm_cvtss_f32", text)
+        self.assertRegex(text, r"\(\(float\)\(a0\) > \(float\)\(a1\)\) \? \(float\)\(a0\) : \(float\)\(a1\)")
+        self.assertRegex(text, r"\(\(float\)\(a3\) < v\d+\) \? \(float\)\(a3\) : v\d+")
+
+        # 5. Scalar VEX vcomiss + jbe lifts as ordered `>` (exact NaN semantics) rather than `!(<=)`:
+        #    vcomiss xmm0, xmm1; jbe +4; vaddss xmm0, xmm0, xmm2; ret
+        vex_cmp_jbe = bytes.fromhex("c5f82fc1 7604 c5fa58c2 c3")
+        img, va, sz = self._mem_img(vex_cmp_jbe)
+        text, _ = lift2il64.unit(img, va, sz)
+        self.assertIn("if ((float)(a0) > (float)(a1)) {", text)
+        self.assertNotIn("!(", text)
+
+    def test_lift2il64_branch_clamp_inplace_sub_and_byte_and_cmov(self):
+        import lift2il64
+
+        # Synthetic x64 function exercising:
+        # - multi-branch in-place 32-bit updates on parameter a1 (edx): `add edx, 7`, `sub edx, 5`, `xor edx, 3`
+        # - destructive byte-mask `and cl, 0x40; cmove eax, edx`
+        #   00: f6 c1 03          test cl, 3
+        #   03: 75 05             jne +5 (0x0a)
+        #   05: 83 c2 07          add edx, 7
+        #   08: eb 0d             jmp +13 (0x17)
+        #   0a: f6 c1 10          test cl, 0x10
+        #   0d: 74 05             je +5 (0x14)
+        #   0f: 83 ea 05          sub edx, 5
+        #   12: eb 03             jmp +3 (0x17)
+        #   14: 83 f2 03          xor edx, 3
+        #   17: 8b c2             mov eax, edx
+        #   19: f7 d8             neg eax
+        #   1b: 80 e1 40          and cl, 0x40
+        #   1e: 0f 44 c2          cmove eax, edx
+        #   21: c3                ret
+        code = bytes.fromhex(
+            "f6c103 7505 83c207 eb0d f6c110 7405 83ea05 eb03 83f203 8bc2 f7d8 80e140 0f44c2 c3"
+        )
+        img, va, sz = self._mem_img(code)
+        text, _ = lift2il64.unit(img, va, sz)
+        # Parameter a1 coalesced across in-place branches and `sub edx, 5` kept signed int
+        self.assertIn("a1 = (int)((int)(a1) - (int)5);", text)
+        # Destructive `and cl, 0x40; cmove eax, edx` lifted as if-statement form, not ternary
+        self.assertRegex(text, r"v\d+ = \(unsigned int\)\(\(unsigned int\)\(a1\)\); if \(v\d+ != \(unsigned char\)0\) v\d+ = \(unsigned int\)\(v\d+\);")
+        self.assertNotIn("? (unsigned int)(a1) :", text)
+
+        # Control: non-destructive `test cl, 0x40; cmove eax, edx` keeps ternary form
+        test_cmov = bytes.fromhex("8bc2 f7d8 f6c140 0f44c2 c3")
+        img2, va2, sz2 = self._mem_img(test_cmov)
+        text2, _ = lift2il64.unit(img2, va2, sz2)
+        self.assertIn("?", text2)
+        self.assertNotIn("if (", text2)
+
+    def test_lift2il64_andb_cmov_aliasing_and_sub_flag_coalescing_guards(self):
+        import lift2il64
+
+        # Reproducer 1A: `and cl, 0x40; cmove edx, r8d; dec r9d; jne loop; mov eax, edx; ret`
+        # dst (a1/edx) aliases cur (a1/edx) -> must fall back to ternary, never clobber a1 before testing!
+        rep1a = bytes.fromhex("80e140 410f44d0 41ffc9 75f4 8bc2 c3")
+        img, va, sz = self._mem_img(rep1a)
+        text, _ = lift2il64.unit(img, va, sz)
+        self.assertIn("?", text)
+        self.assertNotRegex(text, r"a1 = [^\n]*; if \(")
+
+        # Reproducer 1B: `and cl, 0x40; jne +3; cmove ecx, edx; dec r9d; jne loop; mov eax, ecx; ret`
+        # dst (a0/ecx) aliases both flag operand a0 and cur -> must fall back to ternary!
+        rep1b = bytes.fromhex("80e140 7503 0f44ca 41ffc9 75f3 8bc1 c3")
+        img, va, sz = self._mem_img(rep1b)
+        text, _ = lift2il64.unit(img, va, sz)
+        self.assertIn("?", text)
+        self.assertNotRegex(text, r"a0 = [^\n]*; if \(")
+
+        # cmovne aliasing variant 1: dst (a0/ecx) aliases flag operand a0 -> must fall back to ternary
+        rep_ne_flag = bytes.fromhex("80e140 7503 0f45ca 41ffc9 75f3 8bc1 c3")
+        img, va, sz = self._mem_img(rep_ne_flag)
+        text, _ = lift2il64.unit(img, va, sz)
+        self.assertIn("?", text)
+        self.assertNotRegex(text, r"a0 = [^\n]*; if \(")
+
+        # cmovne aliasing variant 2: dst (edx/a1) aliases memory-base of alt ([rdx]) -> must fall back to ternary
+        # (2-statement `a1 = (unsigned int)a1; if (...) a1 = *(unsigned int*)a1;` would truncate pointer a1!)
+        rep_ne_alt = bytes.fromhex("80e140 0f4512 41ffc9 75f5 8bc2 c3")
+        img, va, sz = self._mem_img(rep_ne_alt)
+        text, _ = lift2il64.unit(img, va, sz)
+        self.assertIn("?", text)
+        self.assertNotRegex(text, r"a1 = [^\n]*; if \(")
+
+        # Reproducer 2: `sub edx, 5; jb` inside multi-branch update -> must NOT coalesce a1, preserving
+        # borrow comparison against 5 instead of collapsing to unsigned >= 0 tautology!
+        #   00: f6 c1 03    test cl, 3
+        #   03: 75 05       jne +5 (0x0a)
+        #   05: 83 c2 07    add edx, 7
+        #   08: eb 08       jmp +8 (0x12)
+        #   0a: 83 ea 05    sub edx, 5
+        #   0d: 72 03       jb +3 (0x12)
+        #   0f: 83 f2 03    xor edx, 3
+        #   12: 8b c2       mov eax, edx
+        #   14: c3          ret
+        rep2 = bytes.fromhex("f6c103 7505 83c207 eb08 83ea05 7203 83f203 8bc2 c3")
+        img, va, sz = self._mem_img(rep2)
+        text, _ = lift2il64.unit(img, va, sz)
+        self.assertIn("(unsigned int)(a1) >= (unsigned int)5", text)
+        self.assertNotIn(">= (unsigned int)0", text)
+
+    def test_ncolil_modern_copy_ops_include_vmovups_vmovupd(self):
+        import ncolil
+        import ncolsim
+
+        for op in ("vmovss", "vmovsd", "vmovaps", "vmovapd", "vmovups", "vmovupd", "vmovdqa", "vmovdqu"):
+            self.assertIn(op, ncolil.MODERN_COPY_OPS)
+        # Verify reg-to-reg vmovups/vmovupd copies are recognized for 19.16/19.29 without altering 17.00
+        for ver in ("19.16.27054-x64", "19.29.30159-x64"):
+            with ncolil._ncolsim_build_ctx(ver):
+                self.assertTrue(ncolsim._copy_op({"kind": "I", "op": "vmovups", "words": []}))
+                self.assertTrue(ncolsim._copy_op({"kind": "I", "op": "vmovupd", "words": []}))
+        with ncolil._ncolsim_build_ctx("17.00.61030-x64"):
+            self.assertNotIn("vmovups", ncolsim.COPY_OPS)
+            self.assertNotIn("vmovupd", ncolsim.COPY_OPS)
+
+    def test_lift2il64_factor_common_float_tail(self):
+        import lift2il64
+
+        # 1. End-to-end synthetic AVX2 scalar double diamond with duplicated `(a0 - a3) + q` tail
+        #    (mirrors MSVC /O2 /arch:AVX2 late tail-duplication shape without external binaries):
+        #    00: c5 fb 59 ea    vmulsd xmm5, xmm0, xmm2
+        #    04: c5 f3 59 e3    vmulsd xmm4, xmm1, xmm3
+        #    08: c5 f8 28 f0    vmovaps xmm6, xmm0
+        #    0c: c5 d3 5c c4    vsubsd xmm0, xmm5, xmm4
+        #    10: c5 f9 2f c8    vcomisd xmm1, xmm0
+        #    14: 76 14          jbe +0x14 (0x2a)
+        #    16: c5 cb 5e d3    vdivsd xmm2, xmm6, xmm3
+        #    1a: c5 eb 58 e0    vaddsd xmm4, xmm2, xmm0
+        #    1e: c5 cb 5c c3    vsubsd xmm0, xmm6, xmm3
+        #    22: c5 fb 58 c4    vaddsd xmm0, xmm0, xmm4
+        #    26: c3             ret
+        #    27: 90 90 90       nop; nop; nop
+        #    2a: c5 fb 5c e2    vsubsd xmm4, xmm0, xmm2
+        #    2e: c5 cb 5c c3    vsubsd xmm0, xmm6, xmm3
+        #    32: c5 fb 58 c4    vaddsd xmm0, xmm0, xmm4
+        #    36: c3             ret
+        vex_f64_tail = bytes.fromhex(
+            "c5fb59ea c5f359e3 c5f828f0 c5d35cc4 c5f92fc8 7614"
+            " c5cb5ed3 c5eb58e0 c5cb5cc3 c5fb58c4 c3 909090"
+            " c5fb5ce2 c5cb5cc3 c5fb58c4 c3"
+        )
+        img, va, sz = self._mem_img(vex_f64_tail)
+        joined, _ = lift2il64.unit(img, va, sz)
+        self.assertIn("    } else {", joined)
+        self.assertEqual(joined.count("return (double)("), 1)
+        self.assertEqual(joined.count("- (double)(a3));"), 1)
+        # Opt-out `notailjoin` skips factoring cleanly
+        unjoined, _ = lift2il64.unit(img, va, sz, {"notailjoin": 1})
+        self.assertNotIn("    } else {", unjoined)
+        self.assertEqual(unjoined.count("return (double)("), 2)
+
+        # 2. Direct unit tests for strict guards & IEEE/NaN operand-order preservation
+        base_tpl = """double FUN_180001000(double a0, double a1, double a2, double a3)
+{{
+    double v1001;
+    double v1002;
+    double v1003;
+    double v1004;
+    double v1005;
+    double v1006;
+    double v1007;
+    double v1008;
+    v1001 = (double)((double)(a0));
+    v1002 = (double)((double)(a1) * (double)(a2));
+    if ((double)(a1) > v1002) {{
+        {arm1_pre}v1003 = (double)(v1002 + (double)(a3));
+        v1004 = (double)({expr1});
+        v1005 = (double)({comb1});
+        return (double)(v1005);
+    }}
+    {arm2_pre}v1006 = (double)(v1002 - (double)(a2));
+    v1007 = (double)({expr2});
+    v1008 = (double)({comb2});
+    return (double)(v1008);
+}}
+"""
+        # Immutable param-copy alias normalization + right-operand order preserved (`join - t1`)
+        alias_src = base_tpl.format(
+            arm1_pre="", arm2_pre="",
+            expr1="v1001 + (double)(a3)", expr2="(double)(a0) + (double)(a3)",
+            comb1="v1003 - v1004", comb2="v1006 - v1007",
+        )
+        alias_out = lift2il64.factor_common_float_tail(alias_src)
+        self.assertIn("    } else {", alias_out)
+        self.assertIn("    v1004 = (double)((double)(a0) + (double)(a3));", alias_out)
+        self.assertIn("    v1005 = (double)(v1003 - v1004);", alias_out)
+        self.assertNotIn("double v1007;", alias_out)
+        self.assertNotIn("double v1008;", alias_out)
+
+        # Must NEVER commute operands across arms (`t1 + q1` vs `q2 + t2`)
+        commuted = base_tpl.format(
+            arm1_pre="", arm2_pre="",
+            expr1="v1001 - (double)(a3)", expr2="v1001 - (double)(a3)",
+            comb1="v1004 + v1003", comb2="v1006 + v1007",
+        )
+        self.assertEqual(lift2il64.factor_common_float_tail(commuted), commuted)
+
+        # Non-matching tails must NOT fire
+        diff_tails = base_tpl.format(
+            arm1_pre="", arm2_pre="",
+            expr1="v1001 - (double)(a3)", expr2="v1001 + (double)(a3)",
+            comb1="v1004 + v1003", comb2="v1007 + v1006",
+        )
+        self.assertEqual(lift2il64.factor_common_float_tail(diff_tails), diff_tails)
+
+        # Mutable pre-branch variable guard: v1002 modified in arm1 -> must NOT fire
+        mut_var = base_tpl.format(
+            arm1_pre="v1002 = (double)(v1002 + 1.0);\n        ", arm2_pre="",
+            expr1="v1002 - (double)(a3)", expr2="v1002 - (double)(a3)",
+            comb1="v1004 + v1003", comb2="v1007 + v1006",
+        )
+        self.assertEqual(lift2il64.factor_common_float_tail(mut_var), mut_var)
+
+        # Reassigned param-copy alias guard: v1001 modified in arm1 -> must NOT normalize/fire
+        mut_alias = base_tpl.format(
+            arm1_pre="v1001 = (double)(v1001 + 1.0);\n        ", arm2_pre="",
+            expr1="v1001 - (double)(a3)", expr2="(double)(a0) - (double)(a3)",
+            comb1="v1004 + v1003", comb2="v1007 + v1006",
+        )
+        self.assertEqual(lift2il64.factor_common_float_tail(mut_alias), mut_alias)
+
+        # Impure expressions (memory dereference or function call) -> must NOT fire
+        for impure in ("*(double*)((char*)(a0) + 8)", "FUN_180002000(a0)"):
+            impure_src = base_tpl.format(
+                arm1_pre="", arm2_pre="",
+                expr1=impure, expr2=impure,
+                comb1="v1004 + v1003", comb2="v1007 + v1006",
+            )
+            self.assertEqual(lift2il64.factor_common_float_tail(impure_src), impure_src)
+
+        # Float/double strict type preservation: mixed float decls must NOT fire
+        mixed_ty = alias_src.replace("double v1007;", "float v1007;")
+        self.assertEqual(lift2il64.factor_common_float_tail(mixed_ty), mixed_ty)
+
+    def test_lift2il64_gs_cookie_verification_stripping_and_nearmiss_guards(self):
+        import struct
+        import capstone
+        import lift2il64
+
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        md.detail = True
+
+        def rel32(from_va, ins_len, target_va):
+            return struct.pack("<i", target_va - (from_va + ins_len))
+
+        def make_helper(helper_va, cookie_va, fail_va, style):
+            # Assemble exact 8-instruction MSVC __security_check_cookie for 17.00 / 19.16 / 19.29
+            buf = bytearray()
+            buf += b"\x48\x3b\x0d" + rel32(helper_va, 7, cookie_va)  # cmp rcx, [rip + cookie_va]
+            if style == "19.16":
+                buf += b"\xf2\x75\x12"                                # bnd jne +0x1c (i7)
+                buf += b"\x48\xc1\xc1\x10"                            # rol rcx, 0x10
+                buf += b"\x66\xf7\xc1\xff\xff"                        # test cx, 0xffff
+                buf += b"\xf2\x75\x02"                                # bnd jne +0x18 (i6)
+                buf += b"\xf2\xc3"                                    # bnd ret
+            elif style == "17.00":
+                buf += b"\x75\x11"                                    # jne +0x1a (i7)
+                buf += b"\x48\xc1\xc1\x10"                            # rol rcx, 0x10
+                buf += b"\x66\xf7\xc1\xff\xff"                        # test cx, 0xffff
+                buf += b"\x75\x02"                                    # jne +0x16 (i6)
+                buf += b"\xf3\xc3"                                    # repz ret
+            else:  # 19.29
+                buf += b"\x75\x10"                                    # jne +0x19 (i7)
+                buf += b"\x48\xc1\xc1\x10"                            # rol rcx, 0x10
+                buf += b"\x66\xf7\xc1\xff\xff"                        # test cx, 0xffff
+                buf += b"\x75\x01"                                    # jne +0x15 (i6)
+                buf += b"\xc3"                                        # ret
+            buf += b"\x48\xc1\xc9\x10"                                # ror rcx, 0x10
+            buf += b"\xe9" + rel32(helper_va + len(buf), 5, fail_va)  # jmp fail_va
+            return bytes(buf)
+
+        class _CodeMapImg:
+            def __init__(self, chunks, base=0x180000000):
+                self.base = base
+                self.md = md
+                self.dir64 = set()
+                self._chunks = dict(chunks)
+
+            def read(self, addr, n):
+                for cva, data in self._chunks.items():
+                    if cva <= addr < cva + len(data):
+                        off = addr - cva
+                        return data[off:off + n]
+                return b""
+
+            def is_ro(self, _addr, _n):
+                return False
+
+            def insns(self, addr, size):
+                return list(self.md.disasm(self.read(addr, size), addr))
+
+            def tls_start(self):
+                return None
+
+            def is_code(self, addr):
+                return any(cva <= addr < cva + len(data) for cva, data in self._chunks.items())
+
+        func_va = 0x180001000
+        helper_va = 0x180001800
+        ilt_va = 0x180001700
+        fail_va = 0x180001900
+        non_crt_va = 0x180001a00
+        cookie_va = 0x180010008
+
+        # 1. Helper verification across 17.00 (repz ret), 19.16 (bnd jne / bnd ret), 19.29 (plain), + ILT thunk
+        for style in ("17.00", "19.16", "19.29"):
+            hbytes = make_helper(helper_va, cookie_va, fail_va, style)
+            ilt_bytes = b"\xe9" + rel32(ilt_va, 5, helper_va)
+            img = _CodeMapImg({
+                helper_va: hbytes,
+                ilt_va: ilt_bytes,
+                non_crt_va: b"\x53\x48\x83\xec\x20\x8b\xc1\x48\x83\xc4\x20\x5b\xc3",
+            })
+            self.assertEqual(lift2il64._verify_gs_check_cookie(img, helper_va), (True, cookie_va))
+            self.assertEqual(lift2il64._verify_gs_check_cookie(img, ilt_va), (True, cookie_va))
+            self.assertEqual(lift2il64._verify_gs_check_cookie(img, non_crt_va), (False, None))
+            self.assertIn(helper_va, img._gs_check_cache)
+
+        def build_one_exit(check_target, mode="clean", frame_lea=False):
+            code = bytearray()
+            cur = lambda: func_va + len(code)
+            code += b"\x48\x83\xec\x38"                               # sub rsp, 0x38
+            code += b"\x48\x8b\x05" + rel32(cur(), 7, cookie_va)      # mov rax, [rip + cookie_va]
+            code += b"\x48\x33\xc4"                                   # xor rax, rsp
+            code += b"\x48\x89\x44\x24\x28"                           # mov [rsp + 0x28], rax  (fo = -0x10)
+            if frame_lea:
+                # lea r8, [rsp + 0x10] (fo = -0x28) + dword store at [rsp + 0x10] (only 4B accessed,
+                # leaving 20B trailing buffer up to cookie_fo = -0x10)
+                code += b"\x4c\x8d\x44\x24\x10"                       # lea r8, [rsp + 0x10]
+                code += b"\x89\x4c\x24\x10"                           # mov dword ptr [rsp + 0x10], ecx
+            if mode == "extra_reg_use":
+                code += b"\x4c\x8b\xc0\x41\x03\xc8"                   # mov r8, rax; add ecx, r8d
+            elif mode == "extra_slot_read":
+                code += b"\x4c\x8b\x44\x24\x28\x41\x03\xc8"           # mov r8, [rsp+0x28]; add ecx, r8d
+            elif mode == "overlap_slot_write":
+                code += b"\x31\x4c\x24\x2c"                           # xor dword ptr [rsp+0x2c], ecx
+            elif mode == "lea_cookie_slot":
+                code += b"\x4c\x8d\x44\x24\x28\x41\x03\xc8"           # lea r8, [rsp+0x28]; add ecx, r8d
+            code += b"\x8b\xc1\x03\xc2"                               # mov eax, ecx; add eax, edx
+            if mode == "reload_slot_mismatch":
+                code += b"\x48\x8b\x4c\x24\x20"                       # mov rcx, [rsp + 0x20]
+            else:
+                code += b"\x48\x8b\x4c\x24\x28"                       # mov rcx, [rsp + 0x28]
+            if mode == "xor_base_mismatch":
+                code += b"\x48\x33\xcd"                               # xor rcx, rbp
+            else:
+                code += b"\x48\x33\xcc"                               # xor rcx, rsp
+            code += b"\xe8" + rel32(cur(), 5, check_target)           # call check_target
+            code += b"\x48\x83\xc4\x38\xc3"                           # add rsp, 0x38; ret
+            return bytes(code)
+
+        def build_two_exit(check_second):
+            code = bytearray()
+            cur = lambda: func_va + len(code)
+            code += b"\x48\x83\xec\x38"                               # sub rsp, 0x38
+            code += b"\x48\x8b\x05" + rel32(cur(), 7, cookie_va)      # mov rax, [rip + cookie_va]
+            code += b"\x48\x33\xc4"                                   # xor rax, rsp
+            code += b"\x48\x89\x44\x24\x28"                           # mov [rsp + 0x28], rax
+            code += b"\x85\xc9"                                       # test ecx, ecx
+            jle_pos = len(code)
+            code += b"\x7e\x00"                                       # jle L_alt
+            code += b"\x8b\xc1\x83\xc0\x01"                           # mov eax, ecx; add eax, 1
+            code += b"\x48\x8b\x4c\x24\x28\x48\x33\xcc"               # mov rcx, [rsp+0x28]; xor rcx, rsp
+            code += b"\xe8" + rel32(cur(), 5, helper_va)              # call helper_va
+            code += b"\x48\x83\xc4\x38\xc3"                           # add rsp, 0x38; ret
+            code[jle_pos + 1] = len(code) - (jle_pos + 2)
+            code += b"\x8b\xc2\x83\xe8\x01"                           # mov eax, edx; sub eax, 1
+            if check_second:
+                code += b"\x48\x8b\x4c\x24\x28\x48\x33\xcc"           # mov rcx, [rsp+0x28]; xor rcx, rsp
+                code += b"\xe8" + rel32(cur(), 5, helper_va)          # call helper_va
+            code += b"\x48\x83\xc4\x38\xc3"                           # add rsp, 0x38; ret
+            return bytes(code)
+
+        h1916 = make_helper(helper_va, cookie_va, fail_va, "19.16")
+        h_diff_va = make_helper(helper_va, cookie_va + 8, fail_va, "19.29")
+        non_crt_bytes = b"\x53\x48\x83\xec\x20\x8b\xc1\x48\x83\xc4\x20\x5b\xc3"
+
+        # 2. Complete 1-exit & 2-exit positive controls (using 19.16 bnd helper) + nogs opt-out + frame upper bound
+        fn1 = build_one_exit(helper_va, "clean", frame_lea=True)
+        img1 = _CodeMapImg({func_va: fn1, helper_va: h1916})
+        cpp1, lf1 = lift2il64.unit(img1, func_va, len(fn1))
+        self.assertEqual(len(lf1.gs_insns), 6)
+        self.assertEqual(lf1.gs_cookie_fo, -0x10)
+        self.assertEqual(lf1.frame_region, (-0x28, -0x10))
+        self.assertIn("int FUN_180001000(", cpp1)
+        self.assertNotIn("v_u_rsp", cpp1)
+        self.assertNotIn("FUN_180001800", cpp1)
+        self.assertIn("struct { __int64 q[3]; } lframe;", cpp1)
+        # nogs opt-out preserves unstripped behavior
+        cpp1_nogs, lf1_nogs = lift2il64.unit(img1, func_va, len(fn1), {"nogs": 1})
+        self.assertEqual(lf1_nogs.gs_insns, set())
+        self.assertIsNone(lf1_nogs.gs_cookie_fo)
+        self.assertIn("void FUN_180001000(", cpp1_nogs)
+        self.assertIn("v_u_rsp", cpp1_nogs)
+
+        fn2 = build_two_exit(check_second=True)
+        img2 = _CodeMapImg({func_va: fn2, helper_va: h1916})
+        cpp2, lf2 = lift2il64.unit(img2, func_va, len(fn2))
+        self.assertEqual(len(lf2.gs_insns), 9)
+        self.assertIn("int FUN_180001000(", cpp2)
+        self.assertNotIn("v_u_rsp", cpp2)
+
+        # 3. Every near-miss must fail closed (gs_insns empty, gs_cookie_fo None)
+        nearmisses = [
+            ("reload_slot_mismatch", build_one_exit(helper_va, "reload_slot_mismatch"), {helper_va: h1916}),
+            ("non_crt_target", build_one_exit(non_crt_va, "clean"), {non_crt_va: non_crt_bytes}),
+            ("helper_diff_global_va", build_one_exit(helper_va, "clean"), {helper_va: h_diff_va}),
+            ("partial_exit_coverage", build_two_exit(check_second=False), {helper_va: h1916}),
+            ("extra_reg_use", build_one_exit(helper_va, "extra_reg_use"), {helper_va: h1916}),
+            ("extra_slot_read", build_one_exit(helper_va, "extra_slot_read"), {helper_va: h1916}),
+            ("overlap_slot_write", build_one_exit(helper_va, "overlap_slot_write"), {helper_va: h1916}),
+            ("lea_cookie_slot", build_one_exit(helper_va, "lea_cookie_slot"), {helper_va: h1916}),
+            ("xor_base_mismatch", build_one_exit(helper_va, "xor_base_mismatch"), {helper_va: h1916}),
+        ]
+        for label, fbytes, extra in nearmisses:
+            with self.subTest(nearmiss=label):
+                chunks = {func_va: fbytes}
+                chunks.update(extra)
+                nm_img = _CodeMapImg(chunks)
+                _, nm_lf = lift2il64.unit(nm_img, func_va, len(fbytes))
+                self.assertEqual(nm_lf.gs_insns, set(), label)
+                self.assertIsNone(nm_lf.gs_cookie_fo, label)
+
+    def test_lift2il64_per_image_eh_cache_isolation(self):
+        import struct
+        import ehinfo64
+        import lift2il64
+
+        shared_va = 0x180001040
+        base = 0x180000000
+        # Build a minimal FH4 image buffer for shared_va -> 1 unwind state, 0 tries
+        buf = bytearray(0x2000)
+        # UNWIND_INFO at 0x100: ver=1, flags=3 (EHANDLER|UHANDLER), prolog=4, ncodes=1 (ALLOC_SMALL 0x28), fr=0
+        buf[0x100:0x108] = bytes([0x19, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00])
+        struct.pack_into("<II", buf, 0x108, 0x180, 0x200)
+        # FuncInfo4 at 0x200: hdr=0x28 (UnwindMap|EHs), um=0x220, ip=0x240
+        buf[0x200] = 0x28
+        struct.pack_into("<II", buf, 0x201, 0x220, 0x240)
+        # UnwindMap4 at 0x220: count=1 (0x02), entry 0: nxt=(0<<2)|1=1 (0x02), act=0x1020, obj=0x38 (0x70)
+        buf[0x220:0x227] = bytes([0x02, 0x02]) + struct.pack("<i", 0x1020) + bytes([0x70])
+        # IP2State4 at 0x240: count=1 (0x02), delta=0x10 (0x20), st=0 (0x02)
+        buf[0x240:0x243] = bytes([0x02, 0x20, 0x02])
+        # Function code at 0x1040: `ret` (0xc3)
+        buf[0x1040] = 0xC3
+
+        class _Img:
+            class _Opt:
+                SizeOfImage = len(buf)
+            class _Pe:
+                OPTIONAL_HEADER = None
+            def __init__(self, has_eh):
+                self.base = base
+                self._d = bytes(buf)
+                self.pe = self._Pe()
+                self.pe.OPTIONAL_HEADER = self._Opt()
+                self._ehinfo_pdata = {shared_va: (shared_va + 1, base + 0x100)} if has_eh else {}
+            def read(self, va, n):
+                off = va - self.base
+                return self._d[off:off + n] if 0 <= off < len(self._d) else b""
+
+        class _SlottedImg:
+            __slots__ = ("base", "_d", "pe", "_ehinfo_pdata")
+            def __init__(self, has_eh):
+                self.base = base
+                self._d = bytes(buf)
+                self.pe = _Img._Pe()
+                self.pe.OPTIONAL_HEADER = _Img._Opt()
+                self._ehinfo_pdata = {shared_va: (shared_va + 1, base + 0x100)} if has_eh else {}
+            def read(self, va, n):
+                off = va - self.base
+                return self._d[off:off + n] if 0 <= off < len(self._d) else b""
+
+        def _check_lifter(img):
+            lf = object.__new__(lift2il64.Lifter)
+            lf.img = img
+            lf.va = shared_va
+            return lf.is_eh()
+
+        self.assertFalse(hasattr(lift2il64, "_EH"))
+
+        # Order A: EH image first, then non-EH image at the exact same VA 0x180001040
+        img_eh_a, img_plain_a = _Img(True), _Img(False)
+        self.assertTrue(_check_lifter(img_eh_a))
+        self.assertFalse(_check_lifter(img_plain_a))
+        self.assertIsNotNone(lift2il64._cached_eh_info(img_eh_a, shared_va))
+        self.assertIsNone(lift2il64._cached_eh_info(img_plain_a, shared_va))
+
+        # Order B: non-EH image first, then EH image at the exact same VA 0x180001040
+        img_plain_b, img_eh_b = _Img(False), _Img(True)
+        self.assertFalse(_check_lifter(img_plain_b))
+        self.assertTrue(_check_lifter(img_eh_b))
+        self.assertIsNone(lift2il64._cached_eh_info(img_plain_b, shared_va))
+        self.assertIsNotNone(lift2il64._cached_eh_info(img_eh_b, shared_va))
+        self.assertIn(shared_va, img_eh_b._is_eh_cache)
+        self.assertIn(shared_va, img_eh_b._eh_info_cache)
+
+        # __slots__-restricted read-only Image stays safe without AttributeError
+        slotted_eh, slotted_plain = _SlottedImg(True), _SlottedImg(False)
+        self.assertTrue(_check_lifter(slotted_eh))
+        self.assertFalse(_check_lifter(slotted_plain))
+        self.assertIsNotNone(lift2il64._cached_eh_info(slotted_eh, shared_va))
+        self.assertIsNone(lift2il64._cached_eh_info(slotted_plain, shared_va))
+
+    def test_lift2il64_rebuild_eh_raii_scopes_and_fail_closed_guards(self):
+        import types
+        import lift2il64
+
+        class _FakeInsn:
+            def __init__(self, address):
+                self.address = address
+
+        def make_lf(va, eh_info, frame_region=None, gs_cookie_fo=None, eh_help=None, saves=None, spilled=None,
+                    size=0x120, ins_offs=None, call_vas=None, opts=None, leaf_cache=None, pe_img=None):
+            if pe_img is not None:
+                img = pe_img
+            else:
+                class _FakeImg:
+                    pass
+                img = _FakeImg()
+            img._eh_info_cache = {va: eh_info}
+            img._is_eh_cache = {va: eh_info is not None}
+            if leaf_cache is not None:
+                img._eh_leaf_cache = dict(leaf_cache)
+            lf = object.__new__(lift2il64.Lifter)
+            lf.img = img
+            lf.va = va
+            lf.size = size
+            offs = sorted(set(ins_offs or [0]))
+            lf.ins = [_FakeInsn(va + o) for o in offs]
+            lf.eh_call_vas = list(call_vas) if call_vas is not None else []
+            lf.frame_region = frame_region
+            lf.gs_cookie_fo = gs_cookie_fo
+            lf.eh_help = eh_help
+            lf.saves = dict(saves or {})
+            lf.spilled = set(spilled or ())
+            lf.opts = dict(opts or {})
+            return lf
+
+        def make_exec_img(code_map, base=0x180000000, sec_rva=0x1000, sec_size=0x1000, pdata_map=None, unwind_map=None):
+            buf = bytearray(b"\x90" * sec_size)
+            for cva, raw in code_map.items():
+                off = (cva - base) - sec_rva
+                buf[off:off + len(raw)] = raw
+            sec = types.SimpleNamespace(
+                VirtualAddress=sec_rva,
+                Misc_VirtualSize=sec_size,
+                SizeOfRawData=sec_size,
+                Characteristics=0x60000020,
+            )
+            pe = types.SimpleNamespace(sections=[sec])
+
+            class _ExecImg:
+                def __init__(self):
+                    self.base = base
+                    self.pe = pe
+                    self._buf = bytes(buf)
+                    self._pdata = dict(pdata_map or {})
+                    self._unwind = dict(unwind_map or {})
+
+                def read(self, addr, n):
+                    rel = (addr - self.base) - sec_rva
+                    if rel < 0 or rel + n > len(self._buf):
+                        raise ValueError("oob")
+                    return self._buf[rel:rel + n]
+
+            return _ExecImg()
+
+        # 1. Single argval RAII object (FH3 schema, unwind_help != 0, states=1, tries=[])
+        va1 = 0x180001180
+        calls1 = [(0x180001000, va1 + 0x20), (0x1800011d0, va1 + 0x38), (0x180001020, va1 + 0x50)]
+        ins1 = [0x00, 0x20, 0x25, 0x38, 0x40, 0x50, 0x55]
+        info_single_fh3 = {
+            "va": va1, "fh": 3, "magic": 0x19930522, "max_state": 1, "unwind_help": -40,
+            "frame": {"pushes": ["rdi"], "alloc": 0x30, "total": 0x38, "fpreg": None},
+            "states": [{"state": 0, "to": -1, "action": 0x180001900,
+                        "cleanup": {"calls": [{"target": 0x180001020, "via": "jmp", "rcx": ("argval", 1)}], "raw": []}}],
+            "tries": [], "ip2state": [(va1 + 0x00, -1), (va1 + 0x25, 0), (va1 + 0x50, -1)],
+        }
+        src_single = "\n".join([
+            "void FUN_180001000(__int64, int);",
+            "void FUN_180001020(__int64);",
+            "int FUN_1800011d0(int, int);",
+            "",
+            "int FUN_180001180(int a0)",
+            "{",
+            "    unsigned int v1002;",
+            "    __int64 v1004;",
+            "    int v_lh1_4;",
+            "    unsigned int v1024;",
+            "    int v_lh1;",
+            "    unsigned int v1034;",
+            "    __int64 v1035;",
+            "    v1002 = (unsigned int)((unsigned int)(a0));",
+            "    v1004 = (__int64)((__int64)&v_lh1);",
+            "    FUN_180001000((__int64)(v1004), (int)((int)(v1002)));",
+            "    v1024 = (int)FUN_1800011d0((int)((int)(v1002)), (int)(v_lh1_4));",
+            "    v_lh1_4 = (int)(v_lh1_4 + (int)(v1024));",
+            "    v1034 = (unsigned int)(v_lh1 + v1024);",
+            "    v1035 = (__int64)((__int64)&v_lh1);",
+            "    FUN_180001020((__int64)(v1035));",
+            "    return (int)((int)(v1034));",
+            "}",
+            "",
+        ])
+        lf1 = make_lf(va1, info_single_fh3, eh_help=-40, size=0x70, ins_offs=ins1, call_vas=calls1,
+                      leaf_cache={0x180001020: (True, "provably_nothrow_leaf")})
+        out1, ok1 = lift2il64.rebuild_eh_raii_scopes(src_single, lf1)
+        out1 = lift2il64.drop_unused_decls(out1, va1)
+        self.assertTrue(ok1)
+        self.assertEqual(lf1.eh_raii_reason, "applied")
+        self.assertIn("struct EhObj0_FUN_180001020 { __int64 _f0; EhObj0_FUN_180001020(int p0) { FUN_180001000((__int64)this, p0); } ~EhObj0_FUN_180001020(); };", out1)
+        self.assertIn("    EhObj0_FUN_180001020 eh0((int)((int)(v1002)));", out1)
+        self.assertNotIn("catch (...)", out1)
+        self.assertNotIn("void FUN_180001020", out1)
+        self.assertNotIn("v_lh1", out1)
+        self.assertNotIn("v1004", out1)
+        self.assertNotIn("v1035", out1)
+        self.assertNotIn("[1]", out1)  # non-array scalar field
+
+        # 2. Two nested frame RAII objects + rebased non-EH lframe (FH4 schema, unwind_help=0, /GS cookie)
+        va2 = 0x180001040
+        calls2 = [
+            (0x180001000, va2 + 0x20),  # ctor0
+            (0x1800011d0, va2 + 0x30),  # leaf call compressed under state -1
+            (0x1800011c0, va2 + 0x44),  # work1 under state 0
+            (0x180001010, va2 + 0x58),  # ctor1 under state 0
+            (0x1800011c0, va2 + 0x6c),  # work2 under state 1
+            (0x180001030, va2 + 0x80),  # dtor1
+            (0x180001020, va2 + 0x94),  # dtor0
+        ]
+        ins2 = [0x00, 0x20, 0x25, 0x30, 0x44, 0x58, 0x5d, 0x6c, 0x74, 0x80, 0x88, 0x94, 0x9c]
+        info_two_fh4 = {
+            "va": va2, "fh": 4, "magic": 0x28, "max_state": 2, "unwind_help": 0,
+            "frame": {"pushes": ["rdi"], "alloc": 0x50, "total": 0x58, "fpreg": None},
+            "states": [
+                {"state": 0, "to": -1, "action": 0x180001020,
+                 "cleanup": {"calls": [{"target": 0x180001020, "via": "fh4-dtor", "rcx": ("frame", 32)}], "raw": []}},
+                {"state": 1, "to": 0, "action": 0x180001030,
+                 "cleanup": {"calls": [{"target": 0x180001030, "via": "fh4-dtor", "rcx": ("frame", 40)}], "raw": []}},
+            ],
+            "tries": [], "ip2state": [(va2 + 0x44, 0), (va2 + 0x6c, 1)],
+        }
+        src_two_frame = "\n".join([
+            "void FUN_180001000(__int64, int);",
+            "void FUN_180001010(__int64, int, int);",
+            "void FUN_180001020(__int64);",
+            "void FUN_180001030(__int64);",
+            "int FUN_1800011c0(int, int);",
+            "void FUN_1800011d0(__int64, int);",
+            "",
+            "int FUN_180001040(int a0, int a1)",
+            "{",
+            "    struct { __int64 q[4]; } lframe;",
+            "    __int64 v1010;",
+            "    __int64 v1025;",
+            "    unsigned int v1046;",
+            "    __int64 v1058;",
+            "    unsigned int v1079;",
+            "    unsigned int v1089;",
+            "    __int64 v1090;",
+            "    __int64 v1104;",
+            "    *(unsigned char*)((char*)((__int64)&lframe) + 16) = (unsigned char)(a0);",
+            "    v1010 = (__int64)((__int64)&lframe);",
+            "    FUN_180001000((__int64)(v1010), (int)(a0));",
+            "    v1025 = (__int64)((__int64)&lframe + (__int64)16);",
+            "    FUN_1800011d0((__int64)(v1025), (int)(a0));",
+            "    v1046 = (int)FUN_1800011c0((int)(*(signed char*)((char*)((__int64)&lframe) + 16)), (int)10);",
+            "    if ((int)(v1046) > (int)0) {",
+            "        v1058 = (__int64)((__int64)&lframe + (__int64)8);",
+            "        FUN_180001010((__int64)(v1058), (int)(a1), (int)(v1046));",
+            "        v1079 = (int)FUN_1800011c0((int)(a1), (int)(*(int*)((char*)((__int64)&lframe) + 12)));",
+            "        *(int*)((char*)((__int64)&lframe) + 4) ^= (int)(v1079);",
+            "        v1089 = (unsigned int)(*(int*)((char*)((__int64)&lframe) + 8) + v1079);",
+            "        v1090 = (__int64)((__int64)&lframe + (__int64)8);",
+            "        FUN_180001030((__int64)(v1090));",
+            "    } else {",
+            "        v1089 = (unsigned int)(v1046 - (unsigned int)*(int*)((char*)((__int64)&lframe) + 4));",
+            "    }",
+            "    v1104 = (__int64)((__int64)&lframe);",
+            "    FUN_180001020((__int64)(v1104));",
+            "    return (int)((int)(v1089));",
+            "}",
+            "",
+        ])
+        lf2 = make_lf(va2, info_two_fh4, frame_region=(-56, -24), gs_cookie_fo=-24, saves={24: "rbx"},
+                      size=0xb0, ins_offs=ins2, call_vas=calls2,
+                      leaf_cache={
+                          0x1800011d0: (True, "provably_nothrow_leaf"),
+                          0x180001020: (True, "provably_nothrow_leaf"),
+                          0x180001030: (True, "provably_nothrow_cfg_one_tail"),
+                      })
+        out2, ok2 = lift2il64.rebuild_eh_raii_scopes(src_two_frame, lf2)
+        out2 = lift2il64.drop_unused_decls(out2, va2)
+        self.assertTrue(ok2)
+        self.assertEqual(lf2.eh_raii_reason, "applied")
+        self.assertIn("struct { __int64 q[2]; } lframe;", out2)
+        self.assertIn("struct EhObj0_FUN_180001020 { __int64 _f0;", out2)
+        self.assertIn("struct EhObj1_FUN_180001030 { __int64 _f0;", out2)
+        self.assertIn("~EhObj0_FUN_180001020();", out2)
+        self.assertIn("~EhObj1_FUN_180001030();", out2)
+        self.assertIn("    EhObj0_FUN_180001020 eh0((int)(a0));", out2)
+        self.assertIn("        EhObj1_FUN_180001030 eh1((int)(a1), (int)(v1046));", out2)
+        self.assertIn("*(unsigned char*)((char*)((__int64)&lframe)) = (unsigned char)(a0);", out2)
+        self.assertIn("v1025 = (__int64)((__int64)&lframe);", out2)
+        self.assertIn("*(int*)((char*)((__int64)&eh0) + 4) ^= (int)(v1079);", out2)
+        self.assertIn("*(int*)((char*)((__int64)&eh1) + 4)", out2)
+        self.assertNotIn("catch (...)", out2)
+        self.assertNotIn("void FUN_180001020", out2)
+        self.assertNotIn("void FUN_180001030", out2)
+
+        # 3. Sequential sibling scopes (reusing the SAME stack slot!) -> wrapped in `{ ... }`
+        va3 = 0x180001200
+        calls3 = [
+            (0x180001000, va3 + 0x10), (0x1800011c0, va3 + 0x20), (0x180001020, va3 + 0x30),
+            (0x180001010, va3 + 0x40), (0x1800011c0, va3 + 0x50), (0x180001030, va3 + 0x60),
+        ]
+        ins3 = [0x00, 0x10, 0x20, 0x30, 0x38, 0x40, 0x50, 0x60, 0x68]
+        info_sib = {
+            "va": va3, "fh": 4, "magic": 0x28, "max_state": 2, "unwind_help": 0,
+            "frame": {"pushes": [], "alloc": 0x30, "total": 0x30, "fpreg": None},
+            "states": [
+                {"state": 0, "to": -1, "action": 0x180001020,
+                 "cleanup": {"calls": [{"target": 0x180001020, "via": "fh4-dtor", "rcx": ("frame", 32)}], "raw": []}},
+                {"state": 1, "to": -1, "action": 0x180001030,
+                 "cleanup": {"calls": [{"target": 0x180001030, "via": "fh4-dtor", "rcx": ("frame", 32)}], "raw": []}},
+            ],
+            "tries": [], "ip2state": [(va3 + 0x20, 0), (va3 + 0x38, -1), (va3 + 0x50, 1)],
+        }
+        src_sib = "\n".join([
+            "void FUN_180001000(__int64, int);",
+            "void FUN_180001010(__int64, int);",
+            "void FUN_180001020(__int64);",
+            "void FUN_180001030(__int64);",
+            "int FUN_1800011c0(int);",
+            "",
+            "int FUN_180001200(int a0)",
+            "{",
+            "    struct { __int64 q[1]; } lframe;",
+            "    __int64 v1001;",
+            "    int v1002;",
+            "    __int64 v1003;",
+            "    __int64 v1004;",
+            "    int v1005;",
+            "    __int64 v1006;",
+            "    v1001 = (__int64)((__int64)&lframe);",
+            "    FUN_180001000((__int64)(v1001), (int)(a0));",
+            "    v1002 = (int)FUN_1800011c0((int)(*(int*)((char*)((__int64)&lframe))));",
+            "    v1003 = (__int64)((__int64)&lframe);",
+            "    FUN_180001020((__int64)(v1003));",
+            "    v1004 = (__int64)((__int64)&lframe);",
+            "    FUN_180001010((__int64)(v1004), (int)(v1002));",
+            "    v1005 = (int)FUN_1800011c0((int)(*(int*)((char*)((__int64)&lframe) + 4)));",
+            "    v1006 = (__int64)((__int64)&lframe);",
+            "    FUN_180001030((__int64)(v1006));",
+            "    return (int)(v1005);",
+            "}",
+            "",
+        ])
+        lf3 = make_lf(va3, info_sib, frame_region=(-16, -8), size=0x80, ins_offs=ins3, call_vas=calls3,
+                      leaf_cache={
+                          0x180001020: (True, "provably_nothrow_leaf"),
+                          0x180001030: (True, "provably_nothrow_leaf"),
+                      })
+        out3, ok3 = lift2il64.rebuild_eh_raii_scopes(src_sib, lf3)
+        out3 = lift2il64.drop_unused_decls(out3, va3)
+        self.assertTrue(ok3)
+        self.assertEqual(lf3.eh_raii_reason, "applied")
+        self.assertNotIn("lframe", out3)  # completely dropped when unused
+        self.assertIn("    {\n        EhObj0_FUN_180001020 eh0((int)(a0));", out3)
+        self.assertIn("    }\n    EhObj1_FUN_180001030 eh1((int)(v1002));", out3)
+        self.assertIn("*(int*)((char*)((__int64)&eh0))", out3)
+        self.assertIn("*(int*)((char*)((__int64)&eh1) + 4)", out3)
+
+        # 4. Zero-arg ctor (no Most Vexing Parse!) + unused fields preserved by drop_unused_decls
+        va4 = 0x180001240
+        calls4 = [(0x180001000, va4 + 0x10), (0x1800011c0, va4 + 0x20), (0x180001020, va4 + 0x30)]
+        ins4 = [0x00, 0x10, 0x20, 0x30, 0x38]
+        info_0arg = {
+            "va": va4, "fh": 4, "magic": 0x28, "max_state": 1, "unwind_help": 0,
+            "frame": {"pushes": [], "alloc": 0x28, "total": 0x28, "fpreg": None},
+            "states": [{"state": 0, "to": -1, "action": 0x180001020,
+                        "cleanup": {"calls": [{"target": 0x180001020, "via": "fh4-dtor", "rcx": ("argval", 1)}], "raw": []}}],
+            "tries": [], "ip2state": [(va4 + 0x20, 0)],
+        }
+        src_0arg = "\n".join([
+            "void FUN_180001000(__int64);",
+            "void FUN_180001020(__int64);",
+            "int FUN_1800011c0(int);",
+            "",
+            "int FUN_180001240(int a0)",
+            "{",
+            "    __int64 v1001;",
+            "    int v1002;",
+            "    __int64 v1003;",
+            "    __int64 v_lh1;",
+            "    v1001 = (__int64)((__int64)&v_lh1);",
+            "    FUN_180001000((__int64)(v1001));",
+            "    v1002 = (int)FUN_1800011c0((int)(a0));",
+            "    v1003 = (__int64)((__int64)&v_lh1);",
+            "    FUN_180001020((__int64)(v1003));",
+            "    return (int)(v1002);",
+            "}",
+            "",
+        ])
+        lf4 = make_lf(va4, info_0arg, size=0x50, ins_offs=ins4, call_vas=calls4,
+                      leaf_cache={0x180001020: (True, "provably_nothrow_leaf")})
+        out4, ok4 = lift2il64.rebuild_eh_raii_scopes(src_0arg, lf4)
+        out4 = lift2il64.drop_unused_decls(out4, va4)
+        self.assertTrue(ok4)
+        self.assertEqual(lf4.eh_raii_reason, "applied")
+        self.assertIn("EhObj0_FUN_180001020() { FUN_180001000((__int64)this); } ~EhObj0_FUN_180001020();", out4)
+        self.assertIn("    EhObj0_FUN_180001020 eh0;", out4)
+        self.assertNotIn("eh0()", out4)  # avoid C++ Most Vexing Parse
+        # Scalar fields helper produces exact MSVC x64 sizeof without arrays (e.g. 12 B -> 3 ints)
+        self.assertEqual(lift2il64._eh_scalar_fields(8), "__int64 _f0;")
+        self.assertEqual(lift2il64._eh_scalar_fields(12), "int _f0; int _f1; int _f2;")
+        self.assertEqual(lift2il64._eh_scalar_fields(16), "__int64 _f0; __int64 _f1;")
+
+        # 5. Fail-closed structural checks: EVERY invalid/unsupported case returns (text, False) + eh_raii_reason
+        def assert_declined(src, lf_case, expected_reason):
+            res_text, res_ok = lift2il64.rebuild_eh_raii_scopes(src, lf_case)
+            self.assertEqual((res_text, res_ok), (src, False))
+            self.assertEqual(lf_case.eh_raii_reason, expected_reason)
+
+        # (a) info is None
+        assert_declined(src_single, make_lf(va1, None, size=0x70, ins_offs=ins1, call_vas=calls1), "no_eh_info")
+        # (b) tries != []
+        bad_tries = dict(info_single_fh3, tries=[{"low": 0, "high": 0, "catch_high": 1, "catches": []}])
+        assert_declined(src_single, make_lf(va1, bad_tries, size=0x70, ins_offs=ins1, call_vas=calls1), "has_tries")
+        # (c) states == []
+        assert_declined(src_single, make_lf(va1, dict(info_single_fh3, states=[]), size=0x70, ins_offs=ins1, call_vas=calls1), "no_states_or_frame")
+        # (d) unsupported rcx kind
+        bad_rcx = dict(info_single_fh3, states=[{"state": 0, "to": -1, "action": 0x180001900,
+                                                 "cleanup": {"calls": [{"target": 0x180001020, "via": "jmp", "rcx": ("framep", 32)}], "raw": []}}])
+        assert_declined(src_single, make_lf(va1, bad_rcx, size=0x70, ins_offs=ins1, call_vas=calls1), "invalid_state_table")
+        # (e) ancestor/descendant slot collision
+        bad_coll = dict(info_sib, states=[
+            {"state": 0, "to": -1, "action": 0x180001020,
+             "cleanup": {"calls": [{"target": 0x180001020, "via": "fh4-dtor", "rcx": ("frame", 32)}], "raw": []}},
+            {"state": 1, "to": 0, "action": 0x180001030,
+             "cleanup": {"calls": [{"target": 0x180001030, "via": "fh4-dtor", "rcx": ("frame", 32)}], "raw": []}},
+        ])
+        assert_declined(src_sib, make_lf(va3, bad_coll, frame_region=(-16, -8), size=0x80, ins_offs=ins3, call_vas=calls3), "ancestor_slot_collision")
+        # (f) gs_cookie_fo overlap
+        lf_gsover = make_lf(va2, info_two_fh4, frame_region=(-56, -24), gs_cookie_fo=-56, size=0xb0, ins_offs=ins2, call_vas=calls2)
+        assert_declined(src_two_frame, lf_gsover, "slot_layout_failed")
+        # (g) missing normal-path dtor
+        src_nodtor = src_single.replace("    FUN_180001020((__int64)(v1035));\n", "")
+        assert_declined(src_nodtor, make_lf(va1, info_single_fh3, size=0x70, ins_offs=ins1, call_vas=calls1[:2]), "ctor_dtor_match_failed")
+        # (h) out-of-lifetime slot access (read before ctor)
+        src_early_use = src_single.replace(
+            "    v1004 = (__int64)((__int64)&v_lh1);\n",
+            "    v1002 = (unsigned int)(v_lh1);\n    v1004 = (__int64)((__int64)&v_lh1);\n",
+        )
+        assert_declined(src_early_use, make_lf(va1, info_single_fh3, size=0x70, ins_offs=ins1, call_vas=calls1), "ctor_dtor_match_failed")
+        # (i) non-nested interleaved lifetime (ctor0 < ctor1 < dtor0 < dtor1)
+        src_interleaved = "\n".join([
+            "void FUN_180001000(__int64, int);",
+            "void FUN_180001010(__int64, int, int);",
+            "void FUN_180001020(__int64);",
+            "void FUN_180001030(__int64);",
+            "",
+            "int FUN_180001040(int a0, int a1)",
+            "{",
+            "    struct { __int64 q[4]; } lframe;",
+            "    __int64 v1010;",
+            "    __int64 v1058;",
+            "    __int64 v1090;",
+            "    __int64 v1104;",
+            "    v1010 = (__int64)((__int64)&lframe);",
+            "    FUN_180001000((__int64)(v1010), (int)(a0));",
+            "    v1058 = (__int64)((__int64)&lframe + (__int64)8);",
+            "    FUN_180001010((__int64)(v1058), (int)(a1), (int)(a0));",
+            "    v1104 = (__int64)((__int64)&lframe);",
+            "    FUN_180001020((__int64)(v1104));",
+            "    v1090 = (__int64)((__int64)&lframe + (__int64)8);",
+            "    FUN_180001030((__int64)(v1090));",
+            "    return (int)(a0);",
+            "}",
+            "",
+        ])
+        assert_declined(src_interleaved, lf2, "lexical_nesting_mismatch")
+        # (j) goto crossing EH scope boundary
+        src_goto = "\n".join([
+            "void FUN_180001000(__int64);",
+            "void FUN_180001020(__int64);",
+            "int FUN_1800011c0(int);",
+            "",
+            "int FUN_180001240(int a0)",
+            "{",
+            "    __int64 v1001;",
+            "    int v1002;",
+            "    __int64 v1003;",
+            "    __int64 v_lh1;",
+            "    v1001 = (__int64)((__int64)&v_lh1);",
+            "    FUN_180001000((__int64)(v1001));",
+            "    if ((int)(a0) == (int)0) {",
+            "        goto L_out;",
+            "    }",
+            "    v1002 = (int)FUN_1800011c0((int)(a0));",
+            "    v1003 = (__int64)((__int64)&v_lh1);",
+            "    FUN_180001020((__int64)(v1003));",
+            "    L_out:;",
+            "    return (int)(v1002);",
+            "}",
+            "",
+        ])
+        assert_declined(src_goto, make_lf(va4, info_0arg, size=0x50, ins_offs=ins4, call_vas=calls4), "goto_crosses_eh_scope")
+
+        # 5b. Binary-only P2 ip2state lifetime gate & callee-leaf checks
+        # (1) empty ip2state declined
+        assert_declined(src_single, make_lf(va1, dict(info_single_fh3, ip2state=[]), size=0x70, ins_offs=ins1, call_vas=calls1), "ip2state_empty_or_missing")
+        # (2) malformed ip2state: unsorted, out-of-range, invalid state id, mid-instruction offset
+        for bad_ip2 in (
+            [(va1 + 0x38, 0), (va1 + 0x25, 0)],          # unsorted
+            [(va1 + 0x38, 0), (va1 + 0x38, 0)],          # duplicate
+            [(va1 + 0x70, 0)],                           # out-of-range (>= va + size)
+            [(va1 + 0x38, 2)],                           # invalid state id (>= n_states)
+            [(va1 + 0x38, -2)],                          # invalid state id (< -1)
+            [(va1 + 0x39, 0)],                           # mid-instruction (not in lf.ins)
+        ):
+            assert_declined(src_single, make_lf(va1, dict(info_single_fh3, ip2state=bad_ip2), size=0x70, ins_offs=ins1, call_vas=calls1), "ip2state_malformed")
+        # (3) boundary mutation: state 1 already active during its own constructor ctor1 (+0x58)
+        info_boundary = dict(info_two_fh4, ip2state=[(va2 + 0x44, 0), (va2 + 0x58, 1)])
+        assert_declined(
+            src_two_frame,
+            make_lf(va2, info_boundary, frame_region=(-56, -24), gs_cookie_fo=-24, saves={24: "rbx"},
+                    size=0xb0, ins_offs=ins2, call_vas=calls2,
+                    leaf_cache={0x1800011d0: (True, "provably_nothrow_leaf")}),
+            "ip2state_early_state_at_ctor",
+        )
+        # (4a) late mutation: transition delayed directly onto dtor1 (+0x80)
+        info_late = dict(info_two_fh4, ip2state=[(va2 + 0x44, 0), (va2 + 0x80, 1)])
+        assert_declined(
+            src_two_frame,
+            make_lf(va2, info_late, frame_region=(-56, -24), gs_cookie_fo=-24, saves={24: "rbx"},
+                    size=0xb0, ins_offs=ins2, call_vas=calls2,
+                    leaf_cache={0x1800011d0: (True, "provably_nothrow_leaf")}),
+            "ip2state_explicit_entry_mismatch",
+        )
+        # (4b) late_between_noncall: transition at non-call +0x74 after work2 (+0x6c) leaves state 1 unwitnessed
+        info_late_between = dict(info_two_fh4, ip2state=[(va2 + 0x44, 0), (va2 + 0x74, 1)])
+        assert_declined(
+            src_two_frame,
+            make_lf(va2, info_late_between, frame_region=(-56, -24), gs_cookie_fo=-24, saves={24: "rbx"},
+                    size=0xb0, ins_offs=ins2, call_vas=calls2,
+                    leaf_cache={0x1800011d0: (True, "provably_nothrow_leaf")}),
+            "ip2state_unwitnessed_state",
+        )
+        # (5) & (6) Real _eh_callee_is_nothrow_leaf PE-byte classification: pure leaf accepted vs opaque non-leaf declined
+        import ehinfo64
+        # Pure leaf at 0x1800011d0: `mov eax, ecx; add eax, edx; ret` (89 c8 01 d0 c3)
+        # Valid mock dtors: direct leaf at 0x180001020 (`ret`) + 1-hop tail forwarder at 0x180001030 (`jmp 0x180001300`)
+        dtor_tail_bytes = b"\xe9" + (0x180001300 - 0x180001035).to_bytes(4, "little", signed=True) + b"\xcc"
+        valid_dtor_code = {
+            0x180001020: bytes.fromhex("c3 cc"),
+            0x180001030: dtor_tail_bytes,
+            0x180001300: bytes.fromhex("89 c8 c3 cc"),
+        }
+        img_leaf_ok = make_exec_img({**valid_dtor_code, 0x1800011d0: bytes.fromhex("89 c8 01 d0 c3")})
+        # Opaque non-leaf at 0x1800011d0: `call rax; ret` (ff d0 c3)
+        img_leaf_bad = make_exec_img({**valid_dtor_code, 0x1800011d0: bytes.fromhex("ff d0 c3")})
+        # External tail-jmp (to unmapped/oob) and ud2 and EH-handler .pdata rejections
+        img_leaf_tail = make_exec_img({
+            0x1800011d0: bytes.fromhex("e9 00 20 00 00"),     # jmp +0x2005 (outside section)
+            0x180001200: bytes.fromhex("0f 0b c3"),           # ud2; ret
+            0x180001220: bytes.fromhex("89 c8 c3"),           # leaf bytes, but has EH handler in .pdata
+        }, pdata_map={0x180001220: (0x180001223, 0x180002000)})
+        with mock.patch.object(ehinfo64, "pdata", side_effect=lambda im: getattr(im, "_pdata", {})), \
+             mock.patch.object(ehinfo64, "unwind", return_value=(1, 0, [], None, 0, 0x180003000, 0, None)):
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img_leaf_ok, 0x1800011d0), (True, "provably_nothrow_leaf"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img_leaf_ok, 0x180001030), (True, "provably_nothrow_cfg_one_tail"))
+            self.assertFalse(lift2il64._eh_callee_is_nothrow_leaf(img_leaf_bad, 0x1800011d0)[0])
+            self.assertFalse(lift2il64._eh_callee_is_nothrow_leaf(img_leaf_tail, 0x1800011d0)[0])
+            self.assertFalse(lift2il64._eh_callee_is_nothrow_leaf(img_leaf_tail, 0x180001200)[0])
+            self.assertFalse(lift2il64._eh_callee_is_nothrow_leaf(img_leaf_tail, 0x180001220)[0])
+            # __slots__ read-only image stays safe without AttributeError
+            class _SlottedLeafImg:
+                __slots__ = ("base", "pe")
+                def __init__(self):
+                    self.base = 0x180000000
+                    self.pe = None
+            self.assertFalse(lift2il64._eh_callee_is_nothrow_leaf(_SlottedLeafImg(), 0x1800011d0)[0])
+
+            # Benign compressed ip2state across provably-nothrow leaf + leaf/1-hop-tail dtors accepted
+            lf_comp_ok = make_lf(va2, info_two_fh4, frame_region=(-56, -24), gs_cookie_fo=-24, saves={24: "rbx"},
+                                 size=0xb0, ins_offs=ins2, call_vas=calls2, pe_img=img_leaf_ok)
+            _, ok_comp = lift2il64.rebuild_eh_raii_scopes(src_two_frame, lf_comp_ok)
+            self.assertTrue(ok_comp)
+            self.assertEqual(lf_comp_ok.eh_raii_reason, "applied")
+            self.assertEqual(lf_comp_ok.eh_raii_detail, "")
+
+            # Opaque non-leaf compressed call declined with ip2state_opaque_callee_mismatch
+            lf_comp_bad = make_lf(va2, info_two_fh4, frame_region=(-56, -24), gs_cookie_fo=-24, saves={24: "rbx"},
+                                  size=0xb0, ins_offs=ins2, call_vas=calls2, pe_img=img_leaf_bad)
+            assert_declined(src_two_frame, lf_comp_bad, "ip2state_opaque_callee_mismatch")
+            self.assertEqual(lf_comp_bad.eh_raii_detail, "opaque_nonleaf_call")
+
+        # (7) after_inner: valid post-inner state-0 accepted; dropped post-inner state-0 declined via anchored callee
+        src_after_inner = "\n".join([
+            "void FUN_180001000(__int64, int);",
+            "void FUN_180001010(__int64, int, int);",
+            "void FUN_180001020(__int64);",
+            "void FUN_180001030(__int64);",
+            "int FUN_1800011c0(int, int);",
+            "",
+            "int FUN_180001040(int a0, int a1)",
+            "{",
+            "    struct { __int64 q[2]; } lframe;",
+            "    __int64 v1010;",
+            "    unsigned int v1046;",
+            "    __int64 v1058;",
+            "    unsigned int v1079;",
+            "    __int64 v1090;",
+            "    unsigned int v1095;",
+            "    __int64 v1104;",
+            "    v1010 = (__int64)((__int64)&lframe);",
+            "    FUN_180001000((__int64)(v1010), (int)(a0));",
+            "    v1046 = (int)FUN_1800011c0((int)(a0), (int)10);",
+            "    if ((int)(v1046) > (int)0) {",
+            "        v1058 = (__int64)((__int64)&lframe + (__int64)8);",
+            "        FUN_180001010((__int64)(v1058), (int)(a1), (int)(v1046));",
+            "        v1079 = (int)FUN_1800011c0((int)(a1), (int)(v1046));",
+            "        v1090 = (__int64)((__int64)&lframe + (__int64)8);",
+            "        FUN_180001030((__int64)(v1090));",
+            "    }",
+            "    v1095 = (int)FUN_1800011c0((int)(v1046), (int)1);",
+            "    v1104 = (__int64)((__int64)&lframe);",
+            "    FUN_180001020((__int64)(v1104));",
+            "    return (int)((int)(v1095));",
+            "}",
+            "",
+        ])
+        calls_ai = [
+            (0x180001000, va2 + 0x20),
+            (0x1800011c0, va2 + 0x38),
+            (0x180001010, va2 + 0x50),
+            (0x1800011c0, va2 + 0x64),
+            (0x180001030, va2 + 0x78),
+            (0x1800011c0, va2 + 0x88),  # post-inner sample#3 (same callee 0x1800011c0)
+            (0x180001020, va2 + 0x9c),
+        ]
+        ins_ai = [0x00, 0x20, 0x38, 0x50, 0x64, 0x78, 0x88, 0x9c]
+        info_ai_ok = dict(info_two_fh4, ip2state=[(va2 + 0x38, 0), (va2 + 0x64, 1), (va2 + 0x88, 0)])
+        lf_ai_ok = make_lf(va2, info_ai_ok, frame_region=(-56, -40), size=0xb0, ins_offs=ins_ai, call_vas=calls_ai,
+                           leaf_cache={
+                               0x180001020: (True, "provably_nothrow_leaf"),
+                               0x180001030: (True, "provably_nothrow_leaf"),
+                           })
+        _, ok_ai = lift2il64.rebuild_eh_raii_scopes(src_after_inner, lf_ai_ok)
+        self.assertTrue(ok_ai)
+        self.assertEqual(lf_ai_ok.eh_raii_reason, "applied")
+        # Dropping (va2 + 0x88, 0) leaves sample#3 inheriting state 1 -> rejected as anchored callee mismatch
+        info_ai_drop = dict(info_two_fh4, ip2state=[(va2 + 0x38, 0), (va2 + 0x64, 1)])
+        lf_ai_drop = make_lf(va2, info_ai_drop, frame_region=(-56, -40), size=0xb0, ins_offs=ins_ai, call_vas=calls_ai,
+                             leaf_cache={
+                                 0x1800011c0: (True, "provably_nothrow_leaf"),
+                                 0x180001020: (True, "provably_nothrow_leaf"),
+                                 0x180001030: (True, "provably_nothrow_leaf"),
+                             })
+        assert_declined(src_after_inner, lf_ai_drop, "ip2state_anchored_callee_mismatch")
+
+        # (8) same_type: repeated dtor target 0x180001020 disambiguated by distinct receiver slots accepted
+        info_same_type = dict(info_two_fh4, states=[
+            {"state": 0, "to": -1, "action": 0x180001020,
+             "cleanup": {"calls": [{"target": 0x180001020, "via": "fh4-dtor", "rcx": ("frame", 32)}], "raw": []}},
+            {"state": 1, "to": 0, "action": 0x180001020,
+             "cleanup": {"calls": [{"target": 0x180001020, "via": "fh4-dtor", "rcx": ("frame", 40)}], "raw": []}},
+        ], ip2state=[(va2 + 0x38, 0), (va2 + 0x64, 1)])
+        src_same_type = "\n".join([
+            "void FUN_180001000(__int64, int);",
+            "void FUN_180001020(__int64);",
+            "int FUN_1800011c0(int, int);",
+            "",
+            "int FUN_180001040(int a0, int a1)",
+            "{",
+            "    struct { __int64 q[2]; } lframe;",
+            "    __int64 v1010;",
+            "    unsigned int v1046;",
+            "    __int64 v1058;",
+            "    unsigned int v1079;",
+            "    __int64 v1090;",
+            "    __int64 v1104;",
+            "    v1010 = (__int64)((__int64)&lframe);",
+            "    FUN_180001000((__int64)(v1010), (int)(a0));",
+            "    v1046 = (int)FUN_1800011c0((int)(a0), (int)10);",
+            "    if ((int)(v1046) > (int)0) {",
+            "        v1058 = (__int64)((__int64)&lframe + (__int64)8);",
+            "        FUN_180001000((__int64)(v1058), (int)(a1));",
+            "        v1079 = (int)FUN_1800011c0((int)(a1), (int)(v1046));",
+            "        v1090 = (__int64)((__int64)&lframe + (__int64)8);",
+            "        FUN_180001020((__int64)(v1090));",
+            "    }",
+            "    v1104 = (__int64)((__int64)&lframe);",
+            "    FUN_180001020((__int64)(v1104));",
+            "    return (int)((int)(v1046));",
+            "}",
+            "",
+        ])
+        calls_st = [
+            (0x180001000, va2 + 0x20),
+            (0x1800011c0, va2 + 0x38),
+            (0x180001000, va2 + 0x50),
+            (0x1800011c0, va2 + 0x64),
+            (0x180001020, va2 + 0x78),
+            (0x180001020, va2 + 0x90),
+        ]
+        ins_st = [0x00, 0x20, 0x38, 0x50, 0x64, 0x78, 0x90]
+        lf_st = make_lf(va2, info_same_type, frame_region=(-56, -40), size=0xb0, ins_offs=ins_st, call_vas=calls_st,
+                        leaf_cache={0x180001020: (True, "provably_nothrow_leaf")})
+        out_st, ok_st = lift2il64.rebuild_eh_raii_scopes(src_same_type, lf_st)
+        self.assertTrue(ok_st)
+        self.assertEqual(lf_st.eh_raii_reason, "applied")
+        self.assertIn("EhObj0_FUN_180001020 eh0", out_st)
+        self.assertIn("EhObj1_FUN_180001020 eh1", out_st)
+
+        # (9) call_reordering_opt_active + call provenance mismatch declined
+        for bad_opt in (
+            {"layout": "dupret"},
+            {"layout": "elseswap"},
+            {"earlyret": 1},
+            {"tailblock": 1},
+            {"joinrel": 1},
+        ):
+            assert_declined(
+                src_single,
+                make_lf(va1, info_single_fh3, eh_help=-40, size=0x70, ins_offs=ins1, call_vas=calls1, opts=bad_opt),
+                "call_reordering_opt_active",
+            )
+        # Missing/indirect call provenance declined
+        assert_declined(
+            src_single,
+            make_lf(va1, info_single_fh3, eh_help=-40, size=0x70, ins_offs=ins1, call_vas=calls1[:-1]),
+            "call_provenance_mismatch",
+        )
+        assert_declined(
+            src_single,
+            make_lf(va1, info_single_fh3, eh_help=-40, size=0x70, ins_offs=ins1, call_vas=[(None, va1 + 0x20)] + calls1[1:]),
+            "call_provenance_mismatch",
+        )
+
+        # 6. variants() guard & noehraii=1 / eh=try opt-out reason codes
+        class _StubLifter:
+            def __init__(self, applied):
+                self.eh_help = -40
+                self.eh_raii_applied = applied
+                self.ret_reg = None
+                self.frame_region = None
+                self.ret_ambiguous = False
+                self.ret_xmm_alt = False
+                self.ret_both = False
+                self.ret_byte = False
+                self.ret_word = False
+                self.ins = []
+            def byte_webs(self, _n=1):
+                return []
+
+        fake_raii = "struct EhObj0_FUN_180001020 { __int64 _f0; ~EhObj0_FUN_180001020(); };\nvoid FUN_180001000(void)\n{\n    EhObj0_FUN_180001020 eh0;\n}\n"
+        with mock.patch.object(lift2il64, "unit", side_effect=lambda img, va, sz, o=None: (fake_raii, _StubLifter(True))):
+            vs_ok = lift2il64.variants(object(), 0x180001000, 16)
+            self.assertEqual(vs_ok[0], ({}, fake_raii))
+            self.assertFalse(any("eh" in o for o, _ in vs_ok))
+
+        fake_plain = "void FUN_180001000(void)\n{\n    return;\n}\n"
+        with mock.patch.object(lift2il64, "unit", side_effect=lambda img, va, sz, o=None: (
+            fake_plain if not (o or {}).get("eh") else fake_plain.replace("return;", "try { return; } catch (...) { throw; }"),
+            _StubLifter(False),
+        )):
+            vs_fb = lift2il64.variants(object(), 0x180001000, 16)
+            self.assertTrue(any(o.get("eh") == "try" for o, _ in vs_fb))
+
+        # noehraii=1 and eh="try" opt-outs skip rebuild_eh_raii_scopes and set eh_raii_reason
+        code_ret = bytes.fromhex("c3")
+        img_opt, va_opt, sz_opt = self._mem_img(code_ret)
+        img_opt._eh_info_cache = {va_opt: info_single_fh3}
+        with mock.patch.object(lift2il64, "rebuild_eh_raii_scopes", wraps=lift2il64.rebuild_eh_raii_scopes) as spy:
+            _, lf_no = lift2il64.unit(img_opt, va_opt, sz_opt, {"noehraii": 1})
+            self.assertFalse(lf_no.eh_raii_applied)
+            self.assertEqual(lf_no.eh_raii_reason, "disabled_noehraii")
+            self.assertEqual(lf_no.eh_raii_detail, "")
+            self.assertEqual(lf_no.eh_raii_dtor_specs, [])
+            _, lf_wrap = lift2il64.unit(img_opt, va_opt, sz_opt, {"eh": "try"})
+            self.assertFalse(lf_wrap.eh_raii_applied)
+            self.assertEqual(lf_wrap.eh_raii_reason, "eh_wrap_selected")
+            self.assertEqual(lf_wrap.eh_raii_detail, "")
+            self.assertEqual(lf_wrap.eh_raii_dtor_specs, [])
+            spy.assert_not_called()
+
+    def test_lift2il64_eh_cfg_nothrow_verifier_edge_cases(self):
+        import struct
+        import types
+        import ehinfo64
+        import lift2il64
+
+        base = 0x180000000
+        sec_rva = 0x1000
+        sec_size = 0x4000
+
+        def rel32_jmp(src_va, dst_va):
+            return b"\xe9" + struct.pack("<i", dst_va - (src_va + 5))
+
+        def rel32_je(src_va, dst_va):
+            return b"\x0f\x84" + struct.pack("<i", dst_va - (src_va + 6))
+
+        def make_img(code_map, pdata_map=None, unwind_map=None, fill=0xCC, slotted=False):
+            buf = bytearray(bytes([fill]) * sec_size)
+            for cva, raw in code_map.items():
+                off = (cva - base) - sec_rva
+                buf[off:off + len(raw)] = raw
+            sec = types.SimpleNamespace(
+                VirtualAddress=sec_rva,
+                Misc_VirtualSize=sec_size,
+                SizeOfRawData=sec_size,
+                Characteristics=0x60000020,
+            )
+            pe = types.SimpleNamespace(sections=[sec])
+            pd = dict(pdata_map or {})
+            uw = dict(unwind_map or {})
+            raw_bytes = bytes(buf)
+
+            if slotted:
+                class _SlottedExecImg:
+                    __slots__ = ("base", "pe", "_buf", "_pdata", "_unwind")
+                    def __init__(self):
+                        self.base = base
+                        self.pe = pe
+                        self._buf = raw_bytes
+                        self._pdata = pd
+                        self._unwind = uw
+                    def read(self, addr, n):
+                        rel = (addr - self.base) - sec_rva
+                        if rel < 0 or rel + n > len(self._buf):
+                            raise ValueError("oob")
+                        return self._buf[rel:rel + n]
+                return _SlottedExecImg()
+
+            class _ExecImg:
+                def __init__(self):
+                    self.base = base
+                    self.pe = pe
+                    self._buf = raw_bytes
+                    self._pdata = pd
+                    self._unwind = uw
+                def read(self, addr, n):
+                    rel = (addr - self.base) - sec_rva
+                    if rel < 0 or rel + n > len(self._buf):
+                        raise ValueError("oob")
+                    return self._buf[rel:rel + n]
+            return _ExecImg()
+
+        def fake_unwind(im, uva):
+            return im._unwind[uva]
+
+        with mock.patch.object(ehinfo64, "pdata", side_effect=lambda im: getattr(im, "_pdata", {})), \
+             mock.patch.object(ehinfo64, "unwind", side_effect=fake_unwind):
+            # 1. branch_to_ret_end_throw (exact ?skipped@ R4 bug) vs branch_to_ret_end_leaf
+            # 0x1100: test ecx, ecx (85 c9); je +0x03 -> 0x1107 (74 03); xor eax, eax (31 c0); ret (c3) [ret_end == 0x1107]
+            # 0x1107: mov eax, ecx (89 c8); jmp 0x1140 (notify throwing fn)
+            fn_throw = base + 0x1100
+            notify_va = base + 0x1140
+            code_throw = bytes.fromhex("85 c9 74 03 31 c0 c3 89 c8") + rel32_jmp(fn_throw + 9, notify_va)
+            img1 = make_img(
+                {fn_throw: code_throw, notify_va: bytes.fromhex("ff d0 c3")},
+                pdata_map={notify_va: (notify_va + 3, base + 0x3000)},
+                unwind_map={base + 0x3000: (0, 0, [], None, 0, None, 0, None)},
+            )
+            self.assertEqual(
+                lift2il64._eh_callee_is_nothrow_leaf(img1, fn_throw),
+                (False, "opaque_tail_target_opaque_nonleaf_call"),
+            )
+
+            fn_leaf_br = base + 0x1180
+            code_leaf_br = bytes.fromhex("85 c9 74 03 31 c0 c3 89 c8 c3")
+            img1b = make_img({fn_leaf_br: code_leaf_br})
+            self.assertEqual(
+                lift2il64._eh_callee_is_nothrow_leaf(img1b, fn_leaf_br),
+                (True, "provably_nothrow_leaf"),
+            )
+
+            # 2. unreferenced_adjacent_code after ret + rep ret prefix + unreachable 0xCC padding
+            fn_adj = base + 0x1200
+            fn_repret = base + 0x1220
+            img2 = make_img({
+                fn_adj: bytes.fromhex("89 c8 c3 ff d0 0f 0b cc cc"),
+                fn_repret: bytes.fromhex("f3 c3 cc cc"),
+            })
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img2, fn_adj), (True, "provably_nothrow_leaf"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img2, fn_repret), (True, "provably_nothrow_leaf"))
+
+            # 3. loop cycle with ret vs pure infinite loop (no exit)
+            # loop: test ecx, ecx; jz +4 (ret); dec ecx; jnz -4; ret
+            fn_loop_ok = base + 0x1240
+            fn_inf_loop = base + 0x1260
+            img3 = make_img({
+                fn_loop_ok: bytes.fromhex("85 c9 74 04 ff c9 75 fc c3"),
+                fn_inf_loop: bytes.fromhex("eb fe"),  # jmp self
+            })
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img3, fn_loop_ok), (True, "provably_nothrow_leaf"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img3, fn_inf_loop), (False, "opaque_no_ret"))
+
+            # 4. indirect jmp (reg & rip-mem), external jcc, indirect jcc
+            fn_ind_reg = base + 0x1280
+            fn_ind_mem = base + 0x1290
+            fn_ext_jcc = base + 0x12a0
+            img4 = make_img({
+                fn_ind_reg: bytes.fromhex("ff e0"),                      # jmp rax
+                fn_ind_mem: bytes.fromhex("ff 25 00 00 00 00"),          # jmp qword ptr [rip]
+                fn_ext_jcc: bytes.fromhex("85 c9") + rel32_je(fn_ext_jcc + 2, base + 0x2000) + b"\xc3",
+            })
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img4, fn_ind_reg), (False, "opaque_indirect_jmp"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img4, fn_ind_mem), (False, "opaque_indirect_jmp"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img4, fn_ext_jcc), (False, "opaque_external_jcc"))
+
+            # Indirect jcc via mocked Capstone insn with empty/non-IMM operand
+            fn_ind_jcc = base + 0x12c0
+            img4_jcc = make_img({fn_ind_jcc: bytes.fromhex("74 00 c3")})
+            fake_ins = types.SimpleNamespace(address=fn_ind_jcc, size=2, mnemonic="je", operands=[])
+            with mock.patch.object(lift2il64.capstone.Cs, "disasm", return_value=iter([fake_ins])):
+                self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img4_jcc, fn_ind_jcc), (False, "opaque_indirect_jcc"))
+
+            # 5. reachable int3 vs unreachable 0xCC padding
+            fn_rint3 = base + 0x1300
+            img5 = make_img({fn_rint3: bytes.fromhex("85 c9 74 01 c3 cc")})
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img5, fn_rint3), (False, "opaque_int3"))
+
+            # 6. mid-.pdata entry, .pdata with EH handler, .pdata with chained unwind, clip at next_pdata_begin
+            fn_pd_base = base + 0x1400
+            fn_pd_eh = base + 0x1420
+            fn_pd_chain = base + 0x1440
+            fn_before_pd = base + 0x13f8
+            img6 = make_img(
+                {
+                    fn_before_pd: bytes.fromhex("90 90 90 90 90 90 90 90"),  # falls into fn_pd_base
+                    fn_pd_base: bytes.fromhex("90 90 89 c8 c3"),
+                    fn_pd_eh: bytes.fromhex("89 c8 c3"),
+                    fn_pd_chain: bytes.fromhex("89 c8 c3"),
+                },
+                pdata_map={
+                    fn_pd_base: (fn_pd_base + 5, base + 0x3100),
+                    fn_pd_eh: (fn_pd_eh + 3, base + 0x3110),
+                    fn_pd_chain: (fn_pd_chain + 3, base + 0x3120),
+                },
+                unwind_map={
+                    base + 0x3100: (0, 0, [], None, 0, None, 0, None),
+                    base + 0x3110: (1, 0, [], None, 0, base + 0x3500, 0, None),
+                    base + 0x3120: (4, 0, [], None, 0, None, 0, (fn_pd_base, fn_pd_base + 5, base + 0x3100)),
+                },
+            )
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img6, fn_pd_base), (True, "provably_nothrow_leaf"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img6, fn_pd_base + 2), (False, "opaque_mid_pdata_entry"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img6, fn_pd_eh), (False, "opaque_has_eh_handler"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img6, fn_pd_chain), (False, "opaque_chained_unwind"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img6, fn_before_pd), (False, "opaque_fallthrough_out_of_bounds"))
+
+            # 7. 1-hop tail-to-leaf, 1-hop tail-to-throw, 2-hop tail chain, tail cycle, tail-to-mid-.pdata
+            leaf_dst = base + 0x1600
+            throw_dst = base + 0x1620
+            hop1_leaf = base + 0x1500
+            hop1_throw = base + 0x1520
+            hop2_a = base + 0x1540
+            hop2_b = base + 0x1560
+            cyc_a = base + 0x1580
+            cyc_b = base + 0x15a0
+            tail_mid = base + 0x15c0
+            mid_pd_fn = base + 0x1640
+            img7 = make_img(
+                {
+                    leaf_dst: bytes.fromhex("89 c8 c3"),
+                    throw_dst: bytes.fromhex("ff d0 c3"),
+                    hop1_leaf: bytes.fromhex("89 ca") + rel32_jmp(hop1_leaf + 2, leaf_dst),
+                    hop1_throw: bytes.fromhex("89 ca") + rel32_jmp(hop1_throw + 2, throw_dst),
+                    hop2_a: rel32_jmp(hop2_a, hop2_b),
+                    hop2_b: rel32_jmp(hop2_b, leaf_dst),
+                    cyc_a: rel32_jmp(cyc_a, cyc_b),
+                    cyc_b: rel32_jmp(cyc_b, cyc_a),
+                    tail_mid: rel32_jmp(tail_mid, mid_pd_fn + 1),
+                    mid_pd_fn: bytes.fromhex("90 c3"),
+                },
+                pdata_map={mid_pd_fn: (mid_pd_fn + 2, base + 0x3200)},
+                unwind_map={base + 0x3200: (0, 0, [], None, 0, None, 0, None)},
+            )
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img7, hop1_leaf), (True, "provably_nothrow_cfg_one_tail"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img7, hop1_throw), (False, "opaque_tail_target_opaque_nonleaf_call"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img7, hop2_a), (False, "opaque_tail_target_opaque_external_tailjmp"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img7, cyc_a), (False, "opaque_tail_target_opaque_external_tailjmp"))
+            self.assertEqual(lift2il64._eh_verify_nothrow_cfg(img7, cyc_a, max_tail_hops=1, _visiting=frozenset({cyc_a})), (False, "opaque_tail_cycle"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img7, tail_mid), (False, "opaque_tail_target_opaque_mid_pdata_entry"))
+
+            # 8. conditional early-ret + 1-hop tail-to-leaf vs tail-to-throw
+            cond_leaf = base + 0x1700
+            cond_throw = base + 0x1740
+            img8 = make_img({
+                leaf_dst: bytes.fromhex("89 c8 c3"),
+                throw_dst: bytes.fromhex("ff d0 c3"),
+                cond_leaf: bytes.fromhex("48 85 c9 74 01 c3") + rel32_jmp(cond_leaf + 6, leaf_dst),
+                cond_throw: bytes.fromhex("48 85 c9 74 01 c3") + rel32_jmp(cond_throw + 6, throw_dst),
+            })
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img8, cond_leaf), (True, "provably_nothrow_cfg_one_tail"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img8, cond_throw), (False, "opaque_tail_target_opaque_nonleaf_call"))
+
+            # 9. overlapping insn, budget overflow (>128 insns), incomplete decode (invalid opcode 0x06)
+            fn_ovl = base + 0x1800
+            fn_big = base + 0x1900
+            fn_badop = base + 0x1b00
+            # fn_ovl: test ecx, ecx (85 c9); jz +3 -> jumps into byte 1 of `b8 c3 90 90 90` (mov eax, imm32)
+            # 0x1800: 85 c9 (2B); 0x1802: 74 01 (2B -> target 0x1805); 0x1804: b8 c3 90 90 90 (5B); 0x1809: c3
+            img9 = make_img(
+                {
+                    fn_ovl: bytes.fromhex("85 c9 74 01 b8 c3 90 90 90 c3"),
+                    fn_big: (b"\x90" * 135) + b"\xc3",
+                    fn_badop: bytes.fromhex("06 c3"),  # 0x06 invalid in 64-bit mode
+                },
+                pdata_map={fn_big: (fn_big + 136, base + 0x3300)},
+                unwind_map={base + 0x3300: (0, 0, [], None, 0, None, 0, None)},
+            )
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img9, fn_ovl), (False, "opaque_overlapping_insn"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img9, fn_big), (False, "opaque_cfg_budget_exceeded"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img9, fn_badop), (False, "opaque_incomplete_disasm"))
+
+            # 10. tail exit budget: 4 distinct tail exits accepted, 5 distinct tail exits rejected
+            def build_n_tail_exits(entry_va, targets):
+                out = bytearray()
+                cur = entry_va
+                for i, tgt in enumerate(targets[:-1]):
+                    # cmp ecx, i (83 f9 i, 3B); jnz +5 (75 05, 2B); jmp tgt (5B)
+                    out += bytes([0x83, 0xf9, i, 0x75, 0x05])
+                    out += rel32_jmp(cur + 5, tgt)
+                    cur += 10
+                out += rel32_jmp(cur, targets[-1])
+                return bytes(out)
+
+            t_list = [base + 0x2100 + 0x10 * i for i in range(5)]
+            fn_4tails = base + 0x1c00
+            fn_5tails = base + 0x1d00
+            code_map_t = {t: bytes.fromhex("89 c8 c3") for t in t_list}
+            code_map_t[fn_4tails] = build_n_tail_exits(fn_4tails, t_list[:4])
+            code_map_t[fn_5tails] = build_n_tail_exits(fn_5tails, t_list[:5])
+            img10 = make_img(code_map_t)
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img10, fn_4tails), (True, "provably_nothrow_cfg_one_tail"))
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img10, fn_5tails), (False, "opaque_tail_exit_budget_exceeded"))
+
+            # 11. __slots__ read-only image works safely for both _eh_pdata_index and _eh_callee_is_nothrow_leaf
+            fn_slot = base + 0x1e00
+            img_slot = make_img({fn_slot: bytes.fromhex("89 c8 c3")}, slotted=True)
+            self.assertEqual(lift2il64._eh_callee_is_nothrow_leaf(img_slot, fn_slot), (True, "provably_nothrow_leaf"))
+            self.assertFalse(hasattr(img_slot, "_eh_leaf_cache"))
+            self.assertFalse(hasattr(img_slot, "_eh_pdata_idx"))
+
+            # 12. Non-.pdata 0xCC jump-gap tightening: forward jmp over non-0xCC then 0xCC padding
+            #     counts as an external tail hop, so 2-hop chain is rejected while 1-hop leaf passes.
+            fn_2hop_a = base + 0x1f00
+            fn_2hop_b = base + 0x1f10
+            fn_2hop_c = base + 0x1f20
+            fn_1hop_a = base + 0x1f40
+            fn_1hop_b = base + 0x1f50
+            fn_intra_nocc = base + 0x1f70
+            img12 = make_img({
+                fn_2hop_a: rel32_jmp(fn_2hop_a, fn_2hop_b) + b"\x90\xcc\xcc",
+                fn_2hop_b: rel32_jmp(fn_2hop_b, fn_2hop_c) + b"\x90\xcc\xcc",
+                fn_2hop_c: bytes.fromhex("89 c8 c3"),
+                fn_1hop_a: rel32_jmp(fn_1hop_a, fn_1hop_b) + b"\x90\xcc\xcc",
+                fn_1hop_b: bytes.fromhex("89 c8 c3"),
+                fn_intra_nocc: bytes.fromhex("eb 02 90 90 89 c8 c3"),
+            })
+            self.assertEqual(
+                lift2il64._eh_callee_is_nothrow_leaf(img12, fn_2hop_a),
+                (False, "opaque_tail_target_opaque_external_tailjmp"),
+            )
+            self.assertEqual(
+                lift2il64._eh_callee_is_nothrow_leaf(img12, fn_1hop_a),
+                (True, "provably_nothrow_cfg_one_tail"),
+            )
+            self.assertEqual(
+                lift2il64._eh_callee_is_nothrow_leaf(img12, fn_intra_nocc),
+                (True, "provably_nothrow_leaf"),
+            )
+
+    def test_lift2il64_eh_dtor_validation_and_specs(self):
+        import struct
+        import types
+        import ehinfo64
+        import lift2il64
+
+        base = 0x180000000
+        sec_rva = 0x1000
+        sec_size = 0x2000
+        va = base + 0x1040
+
+        class _FakeInsn:
+            def __init__(self, address):
+                self.address = address
+
+        def make_exec_img(code_map):
+            buf = bytearray(b"\xcc" * sec_size)
+            for cva, raw in code_map.items():
+                off = (cva - base) - sec_rva
+                buf[off:off + len(raw)] = raw
+            sec = types.SimpleNamespace(
+                VirtualAddress=sec_rva,
+                Misc_VirtualSize=sec_size,
+                SizeOfRawData=sec_size,
+                Characteristics=0x60000020,
+            )
+            pe = types.SimpleNamespace(sections=[sec])
+
+            class _ExecImg:
+                def __init__(self):
+                    self.base = base
+                    self.pe = pe
+                    self._buf = bytes(buf)
+                    self._pdata = {}
+                def read(self, addr, n):
+                    rel = (addr - self.base) - sec_rva
+                    if rel < 0 or rel + n > len(self._buf):
+                        raise ValueError("oob")
+                    return self._buf[rel:rel + n]
+            return _ExecImg()
+
+        src_two = "\n".join([
+            "void FUN_180001000(__int64, int);",
+            "void FUN_180001010(__int64, int, int);",
+            "void FUN_180001020(__int64);",
+            "void FUN_180001030(__int64);",
+            "int FUN_1800011c0(int, int);",
+            "",
+            "int FUN_180001040(int a0, int a1)",
+            "{",
+            "    struct { __int64 q[2]; } lframe;",
+            "    __int64 v1010;",
+            "    unsigned int v1046;",
+            "    __int64 v1058;",
+            "    unsigned int v1079;",
+            "    __int64 v1090;",
+            "    __int64 v1104;",
+            "    v1010 = (__int64)((__int64)&lframe);",
+            "    FUN_180001000((__int64)(v1010), (int)(a0));",
+            "    v1046 = (int)FUN_1800011c0((int)(a0), (int)10);",
+            "    if ((int)(v1046) > (int)0) {",
+            "        v1058 = (__int64)((__int64)&lframe + (__int64)8);",
+            "        FUN_180001010((__int64)(v1058), (int)(a1), (int)(v1046));",
+            "        v1079 = (int)FUN_1800011c0((int)(a1), (int)(v1046));",
+            "        v1090 = (__int64)((__int64)&lframe + (__int64)8);",
+            "        FUN_180001030((__int64)(v1090));",
+            "    }",
+            "    v1104 = (__int64)((__int64)&lframe);",
+            "    FUN_180001020((__int64)(v1104));",
+            "    return (int)((int)(v1046));",
+            "}",
+            "",
+        ])
+        calls = [
+            (0x180001000, va + 0x20),  # ctor0
+            (0x1800011c0, va + 0x38),  # work1
+            (0x180001010, va + 0x50),  # ctor1
+            (0x1800011c0, va + 0x64),  # work2
+            (0x180001030, va + 0x78),  # dtor1 (setup at +0x72, after at +0x7d)
+            (0x180001020, va + 0x90),  # dtor0
+        ]
+        ins_offs = [0x00, 0x20, 0x38, 0x50, 0x64, 0x72, 0x78, 0x7d, 0x90, 0x98]
+        base_info = {
+            "va": va, "fh": 4, "magic": 0x28, "max_state": 2, "unwind_help": 0,
+            "frame": {"pushes": ["rdi"], "alloc": 0x50, "total": 0x58, "fpreg": None},
+            "states": [
+                {"state": 0, "to": -1, "action": 0x180001020,
+                 "cleanup": {"calls": [{"target": 0x180001020, "via": "fh4-dtor", "rcx": ("frame", 32)}], "raw": []}},
+                {"state": 1, "to": 0, "action": 0x180001030,
+                 "cleanup": {"calls": [{"target": 0x180001030, "via": "fh4-dtor", "rcx": ("frame", 40)}], "raw": []}},
+            ],
+            "tries": [],
+        }
+
+        def make_lf(ip2state, img):
+            img._eh_info_cache = {va: dict(base_info, ip2state=ip2state)}
+            img._is_eh_cache = {va: True}
+            lf = object.__new__(lift2il64.Lifter)
+            lf.img = img
+            lf.va = va
+            lf.size = 0xb0
+            lf.ins = [_FakeInsn(va + o) for o in ins_offs]
+            lf.eh_call_vas = list(calls)
+            lf.frame_region = (-56, -40)
+            lf.gs_cookie_fo = None
+            lf.eh_help = None
+            lf.saves = {}
+            lf.spilled = set()
+            lf.opts = {}
+            return lf
+
+        dtor0_va = 0x180001020
+        dtor1_va = 0x180001030
+        rel_leaf_va = base + 0x1500
+        dtor1_tail = b"\xe9" + struct.pack("<i", rel_leaf_va - (dtor1_va + 5)) + b"\xcc"
+
+        with mock.patch.object(ehinfo64, "pdata", side_effect=lambda im: getattr(im, "_pdata", {})):
+            # (a) Throwing dtor1: as_built & earlier_setup accepted; lost_parent (explicit & non-explicit) & stale_inner rejected
+            img_throw = make_exec_img({
+                dtor0_va: bytes.fromhex("c3"),
+                dtor1_va: bytes.fromhex("ff d0 c3"),  # throwing (call rax)
+            })
+            lf_as_built = make_lf([(va + 0x38, 0), (va + 0x64, 1), (va + 0x78, 0)], img_throw)
+            out_ab, ok_ab = lift2il64.rebuild_eh_raii_scopes(src_two, lf_as_built)
+            self.assertTrue(ok_ab)
+            self.assertEqual(lf_as_built.eh_raii_reason, "applied")
+            self.assertEqual(lf_as_built.eh_raii_detail, "")
+            self.assertIn("#if defined(_MSC_VER) && _MSC_VER >= 1900\n#define C2_DTOR_MAY_THROW noexcept(false)\n#else\n#define C2_DTOR_MAY_THROW\n#endif", out_ab)
+            self.assertIn("~EhObj0_FUN_180001020();", out_ab)
+            self.assertIn("~EhObj1_FUN_180001030() C2_DTOR_MAY_THROW;", out_ab)
+            self.assertEqual(len(lf_as_built.eh_raii_dtor_specs), 2)
+            sp0, sp1 = lf_as_built.eh_raii_dtor_specs
+            self.assertEqual(sp0["source_noexcept_spec"], "unknown_from_binary")
+            self.assertEqual(sp1["source_noexcept_spec"], "unknown_from_binary")
+            self.assertEqual(sp1["parent_state"], 0)
+            self.assertEqual(sp1["dtor_va"], dtor1_va)
+            self.assertEqual(sp1["receiver_loc"], ("frame", -48))
+            self.assertTrue(sp1["binary_ip2state_agreed"])
+            self.assertFalse(sp1["callee_nothrow_proved"])
+            self.assertTrue(sp1["emit_may_throw"])
+            self.assertEqual(sp1["callee_proof"], "opaque_nonleaf_call")
+            self.assertNotEqual(sp1["callee_proof"], "ip2state_exact")
+            self.assertFalse(sp0["binary_ip2state_agreed"])
+            self.assertTrue(sp0["callee_nothrow_proved"])
+            self.assertFalse(sp0["emit_may_throw"])
+            self.assertEqual(sp0["callee_proof"], "provably_nothrow_leaf")
+
+            lf_earlier = make_lf([(va + 0x38, 0), (va + 0x64, 1), (va + 0x72, 0)], img_throw)
+            _, ok_es = lift2il64.rebuild_eh_raii_scopes(src_two, lf_earlier)
+            self.assertTrue(ok_es)
+            self.assertEqual(lf_earlier.eh_raii_reason, "applied")
+            self.assertEqual(lf_earlier.eh_raii_detail, "")
+            self.assertTrue(lf_earlier.eh_raii_dtor_specs[1]["binary_ip2state_agreed"])
+
+            # lost_parent explicit: (dtor1_va, -1) -> Step 6 rejection
+            lf_lp_exp = make_lf([(va + 0x38, 0), (va + 0x64, 1), (va + 0x78, -1)], img_throw)
+            _, ok_lpe = lift2il64.rebuild_eh_raii_scopes(src_two, lf_lp_exp)
+            self.assertFalse(ok_lpe)
+            self.assertEqual(lf_lp_exp.eh_raii_reason, "ip2state_explicit_entry_mismatch")
+
+            # lost_parent non-explicit: (setup_va, -1) -> Step 8 opaque dtor rejection
+            lf_lp_non = make_lf([(va + 0x38, 0), (va + 0x64, 1), (va + 0x72, -1)], img_throw)
+            _, ok_lpn = lift2il64.rebuild_eh_raii_scopes(src_two, lf_lp_non)
+            self.assertFalse(ok_lpn)
+            self.assertEqual(lf_lp_non.eh_raii_reason, "ip2state_dtor_opaque_mismatch")
+            self.assertEqual(lf_lp_non.eh_raii_detail, "opaque_nonleaf_call")
+
+            # stale_inner: (after_dtor1_va, 0) -> Step 8 opaque dtor rejection
+            lf_stale = make_lf([(va + 0x38, 0), (va + 0x64, 1), (va + 0x7d, 0)], img_throw)
+            _, ok_st = lift2il64.rebuild_eh_raii_scopes(src_two, lf_stale)
+            self.assertFalse(ok_st)
+            self.assertEqual(lf_stale.eh_raii_reason, "ip2state_dtor_opaque_mismatch")
+            self.assertEqual(lf_stale.eh_raii_detail, "opaque_nonleaf_call")
+
+            # (b) Compressed ip2state (no dtor transitions): throwing rejected, leaf & 1-hop tail-leaf accepted
+            compressed = [(va + 0x38, 0), (va + 0x64, 1)]
+            lf_c_throw = make_lf(compressed, img_throw)
+            _, ok_ct = lift2il64.rebuild_eh_raii_scopes(src_two, lf_c_throw)
+            self.assertFalse(ok_ct)
+            self.assertEqual(lf_c_throw.eh_raii_reason, "ip2state_dtor_opaque_mismatch")
+            self.assertEqual(lf_c_throw.eh_raii_detail, "opaque_nonleaf_call")
+
+            img_leaf = make_exec_img({dtor0_va: bytes.fromhex("c3"), dtor1_va: bytes.fromhex("89 c8 c3")})
+            lf_c_leaf = make_lf(compressed, img_leaf)
+            _, ok_cl = lift2il64.rebuild_eh_raii_scopes(src_two, lf_c_leaf)
+            self.assertTrue(ok_cl)
+            self.assertEqual(lf_c_leaf.eh_raii_detail, "")
+            self.assertEqual(lf_c_leaf.eh_raii_dtor_specs[1]["callee_proof"], "provably_nothrow_leaf")
+            self.assertEqual(lf_c_leaf.eh_raii_dtor_specs[1]["source_noexcept_spec"], "unknown_from_binary")
+
+            img_tail = make_exec_img({
+                dtor0_va: bytes.fromhex("c3"),
+                dtor1_va: dtor1_tail,
+                rel_leaf_va: bytes.fromhex("89 c8 c3"),
+            })
+            lf_c_tail = make_lf(compressed, img_tail)
+            _, ok_ctl = lift2il64.rebuild_eh_raii_scopes(src_two, lf_c_tail)
+            self.assertTrue(ok_ctl)
+            self.assertEqual(lf_c_tail.eh_raii_detail, "")
+            self.assertEqual(lf_c_tail.eh_raii_dtor_specs[1]["callee_proof"], "provably_nothrow_cfg_one_tail")
+
+            # (c) Step 2b normal-path destructor invariant checks (target, receiver, successor chain)
+            def run_step2b(dtor_callee=dtor0_va, dtor_loc=("frame", -56), st_to=-1, anc_set=None):
+                st_info = [{"state": 0, "to": st_to, "dtor_va": dtor0_va, "loc_key": ("frame", -56)}]
+                ancs = [set() if anc_set is None else set(anc_set)]
+                ctor_c = {"line": 0, "callee": 0x180001000, "arg_locs": [(("frame", -56), ())], "block": 0}
+                work_c = {"line": 1, "callee": 0x1800011c0, "arg_locs": [(None, ())], "block": 0}
+                dtor_c = {"line": 2, "callee": dtor_callee, "arg_locs": [(dtor_loc, ())], "block": 0}
+                matched = {0: {"ctor": ctor_c, "dtors": [dtor_c], "scope_end": 2, "ctor_block": 0, "sub_dtor_by_blk": {}}}
+                blocks = {0: {"id": 0, "parent": None, "start": 0, "end": 3, "kind": "root"}}
+                block_of = [0, 0, 0]
+                lf_d = object.__new__(lift2il64.Lifter)
+                lf_d.img = img_leaf
+                lf_d.va = va
+                lf_d.size = 0x60
+                lf_d.ins = [_FakeInsn(va + o) for o in (0x00, 0x10, 0x20, 0x30)]
+                lf_d.eh_call_vas = [(0x180001000, va + 0x10), (0x1800011c0, va + 0x20), (dtor_callee, va + 0x30)]
+                info_d = {"ip2state": [(va + 0x20, 0), (va + 0x30, -1)]}
+                return lift2il64._eh_validate_ip2state(
+                    lf_d, info_d, st_info, ancs, matched, [ctor_c, work_c, dtor_c], blocks, block_of
+                )
+
+            self.assertEqual(run_step2b(), (True, "ok"))
+            self.assertEqual(run_step2b(dtor_callee=0x180001099), (False, "dtor_target_mismatch"))
+            self.assertEqual(run_step2b(dtor_loc=("frame", -48)), (False, "dtor_receiver_mismatch"))
+            self.assertEqual(run_step2b(st_to=0, anc_set=set()), (False, "dtor_successor_chain_mismatch"))
+
+            # (d) R6 policy P2 + Syntax A tests:
+            # 1. Throwing-outer destructor (dtor0 unproved, actual == expected == -1; dtor1 proven leaf)
+            img_throw_outer = make_exec_img({
+                dtor0_va: bytes.fromhex("ff d0 c3"),  # unproved throwing outer dtor
+                dtor1_va: bytes.fromhex("89 c8 c3"),  # proven leaf inner dtor
+            })
+            lf_to = make_lf([(va + 0x38, 0), (va + 0x64, 1), (va + 0x90, -1)], img_throw_outer)
+            out_to, ok_to = lift2il64.rebuild_eh_raii_scopes(src_two, lf_to)
+            self.assertTrue(ok_to)
+            self.assertEqual(lf_to.eh_raii_reason, "applied")
+            sp0_to, sp1_to = lf_to.eh_raii_dtor_specs
+            self.assertTrue(sp0_to["binary_ip2state_agreed"])
+            self.assertFalse(sp0_to["callee_nothrow_proved"])
+            self.assertTrue(sp0_to["emit_may_throw"])
+            self.assertEqual(sp0_to["callee_proof"], "opaque_nonleaf_call")
+            self.assertNotEqual(sp0_to["callee_proof"], "ip2state_exact")
+            self.assertEqual(sp0_to["normal_calls"][0]["callee_proof"], "opaque_nonleaf_call")
+            self.assertTrue(sp1_to["callee_nothrow_proved"])
+            self.assertFalse(sp1_to["emit_may_throw"])
+            self.assertIn("#if defined(_MSC_VER) && _MSC_VER >= 1900\n#define C2_DTOR_MAY_THROW noexcept(false)\n#else\n#define C2_DTOR_MAY_THROW\n#endif\nstruct EhObj0_FUN_180001020", out_to)
+            self.assertIn("~EhObj0_FUN_180001020() C2_DTOR_MAY_THROW;", out_to)
+            self.assertIn("~EhObj1_FUN_180001030();", out_to)
+
+            # 2. All-leaf destructors: zero-diff (NO C2_DTOR_MAY_THROW macro or qualifier emitted)
+            lf_all_leaf = make_lf([(va + 0x38, 0), (va + 0x64, 1), (va + 0x78, 0), (va + 0x90, -1)], img_tail)
+            out_al, ok_al = lift2il64.rebuild_eh_raii_scopes(src_two, lf_all_leaf)
+            self.assertTrue(ok_al)
+            for sp in lf_all_leaf.eh_raii_dtor_specs:
+                self.assertTrue(sp["callee_nothrow_proved"])
+                self.assertFalse(sp["emit_may_throw"])
+                self.assertNotEqual(sp["callee_proof"], "ip2state_exact")
+            self.assertNotIn("C2_DTOR_MAY_THROW", out_al)
+            self.assertIn("~EhObj0_FUN_180001020();", out_al)
+            self.assertIn("~EhObj1_FUN_180001030();", out_al)
+
+            # 3. 3-object throwing-inner destructor (Outer & Inner proven leaves, Middle unproved):
+            #    ONLY ~EhObj1 gets C2_DTOR_MAY_THROW (refutes root-only shortcuts).
+            dtor2_va = 0x180001038
+            img_three = make_exec_img({
+                dtor0_va: bytes.fromhex("c3"),        # Outer leaf
+                dtor1_va: bytes.fromhex("ff d0 c3"),  # Middle throwing (state 1 -> 0)
+                dtor2_va: bytes.fromhex("89 c8 c3"),  # Inner leaf (state 2 -> 1)
+            })
+            src_three = "\n".join([
+                "void FUN_180001000(__int64, int);",
+                "void FUN_180001010(__int64, int);",
+                "void FUN_180001018(__int64, int);",
+                "void FUN_180001020(__int64);",
+                "void FUN_180001030(__int64);",
+                "void FUN_180001038(__int64);",
+                "int FUN_1800011c0(int, int);",
+                "",
+                "int FUN_180001040(int a0, int a1)",
+                "{",
+                "    struct { __int64 q[3]; } lframe;",
+                "    __int64 v1001;",
+                "    int v1002;",
+                "    __int64 v1003;",
+                "    int v1004;",
+                "    __int64 v1005;",
+                "    int v1006;",
+                "    __int64 v1007;",
+                "    __int64 v1008;",
+                "    __int64 v1009;",
+                "    v1001 = (__int64)((__int64)&lframe);",
+                "    FUN_180001000((__int64)(v1001), (int)(a0));",
+                "    v1002 = (int)FUN_1800011c0((int)(a0), (int)1);",
+                "    v1003 = (__int64)((__int64)&lframe + (__int64)8);",
+                "    FUN_180001010((__int64)(v1003), (int)(v1002));",
+                "    v1004 = (int)FUN_1800011c0((int)(a1), (int)2);",
+                "    v1005 = (__int64)((__int64)&lframe + (__int64)16);",
+                "    FUN_180001018((__int64)(v1005), (int)(v1004));",
+                "    v1006 = (int)FUN_1800011c0((int)(v1002), (int)(v1004));",
+                "    v1007 = (__int64)((__int64)&lframe + (__int64)16);",
+                "    FUN_180001038((__int64)(v1007));",
+                "    v1008 = (__int64)((__int64)&lframe + (__int64)8);",
+                "    FUN_180001030((__int64)(v1008));",
+                "    v1009 = (__int64)((__int64)&lframe);",
+                "    FUN_180001020((__int64)(v1009));",
+                "    return (int)(v1006);",
+                "}",
+                "",
+            ])
+            calls_three = [
+                (0x180001000, va + 0x10),  # ctor0
+                (0x1800011c0, va + 0x20),  # work0
+                (0x180001010, va + 0x30),  # ctor1
+                (0x1800011c0, va + 0x40),  # work1
+                (0x180001018, va + 0x50),  # ctor2
+                (0x1800011c0, va + 0x60),  # work2
+                (dtor2_va, va + 0x70),     # dtor2 (Inner)
+                (dtor1_va, va + 0x80),     # dtor1 (Middle)
+                (dtor0_va, va + 0x90),     # dtor0 (Outer)
+            ]
+            ins_three = [0x00, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0x90, 0x98]
+            info_three = {
+                "va": va, "fh": 4, "magic": 0x28, "max_state": 3, "unwind_help": 0,
+                "frame": {"pushes": ["rdi"], "alloc": 0x50, "total": 0x58, "fpreg": None},
+                "states": [
+                    {"state": 0, "to": -1, "action": dtor0_va,
+                     "cleanup": {"calls": [{"target": dtor0_va, "via": "fh4-dtor", "rcx": ("frame", 32)}], "raw": []}},
+                    {"state": 1, "to": 0, "action": dtor1_va,
+                     "cleanup": {"calls": [{"target": dtor1_va, "via": "fh4-dtor", "rcx": ("frame", 40)}], "raw": []}},
+                    {"state": 2, "to": 1, "action": dtor2_va,
+                     "cleanup": {"calls": [{"target": dtor2_va, "via": "fh4-dtor", "rcx": ("frame", 48)}], "raw": []}},
+                ],
+                "tries": [],
+                "ip2state": [(va + 0x20, 0), (va + 0x40, 1), (va + 0x60, 2), (va + 0x70, 1), (va + 0x80, 0)],
+            }
+            img_three._eh_info_cache = {va: info_three}
+            img_three._is_eh_cache = {va: True}
+            lf_three = object.__new__(lift2il64.Lifter)
+            lf_three.img = img_three
+            lf_three.va = va
+            lf_three.size = 0xb0
+            lf_three.ins = [_FakeInsn(va + o) for o in ins_three]
+            lf_three.eh_call_vas = list(calls_three)
+            lf_three.frame_region = (-56, -32)
+            lf_three.gs_cookie_fo = None
+            lf_three.eh_help = None
+            lf_three.saves = {}
+            lf_three.spilled = set()
+            lf_three.opts = {}
+            out_3, ok_3 = lift2il64.rebuild_eh_raii_scopes(src_three, lf_three)
+            self.assertTrue(ok_3)
+            self.assertEqual([sp["emit_may_throw"] for sp in lf_three.eh_raii_dtor_specs], [False, True, False])
+            self.assertEqual([sp["callee_nothrow_proved"] for sp in lf_three.eh_raii_dtor_specs], [True, False, True])
+            self.assertIn("~EhObj0_FUN_180001020();", out_3)
+            self.assertIn("~EhObj1_FUN_180001030() C2_DTOR_MAY_THROW;", out_3)
+            self.assertIn("~EhObj2_FUN_180001038();", out_3)
+
+            # 4. Two-return-path outer destructor (sub_dtor_by_blk + unproved outer dtor)
+            src_two_ret = "\n".join([
+                "void FUN_180001000(__int64, int);",
+                "void FUN_180001020(__int64);",
+                "int FUN_1800011c0(int, int);",
+                "",
+                "int FUN_180001040(int a0, int a1)",
+                "{",
+                "    struct { __int64 q[1]; } lframe;",
+                "    __int64 v1001;",
+                "    int v1002;",
+                "    __int64 v1003;",
+                "    __int64 v1004;",
+                "    v1001 = (__int64)((__int64)&lframe);",
+                "    FUN_180001000((__int64)(v1001), (int)(a0));",
+                "    v1002 = (int)FUN_1800011c0((int)(a0), (int)(a1));",
+                "    if ((int)(v1002) > (int)0) {",
+                "        v1003 = (__int64)((__int64)&lframe);",
+                "        FUN_180001020((__int64)(v1003));",
+                "        return (int)(v1002);",
+                "    }",
+                "    v1004 = (__int64)((__int64)&lframe);",
+                "    FUN_180001020((__int64)(v1004));",
+                "    return (int)(a1);",
+                "}",
+                "",
+            ])
+            calls_2ret = [
+                (0x180001000, va + 0x10),  # ctor0
+                (0x1800011c0, va + 0x20),  # work0
+                (dtor0_va, va + 0x38),     # early-return dtor0 (sub_dtor_by_blk)
+                (dtor0_va, va + 0x50),     # fallthrough dtor0
+            ]
+            ins_2ret = [0x00, 0x10, 0x20, 0x38, 0x50, 0x58]
+            info_2ret = {
+                "va": va, "fh": 4, "magic": 0x28, "max_state": 1, "unwind_help": 0,
+                "frame": {"pushes": ["rdi"], "alloc": 0x50, "total": 0x58, "fpreg": None},
+                "states": [
+                    {"state": 0, "to": -1, "action": dtor0_va,
+                     "cleanup": {"calls": [{"target": dtor0_va, "via": "fh4-dtor", "rcx": ("frame", 32)}], "raw": []}},
+                ],
+                "tries": [],
+                "ip2state": [(va + 0x20, 0), (va + 0x38, -1)],
+            }
+            img_2ret = make_exec_img({dtor0_va: bytes.fromhex("ff d0 c3")})
+            img_2ret._eh_info_cache = {va: info_2ret}
+            img_2ret._is_eh_cache = {va: True}
+            lf_2ret = object.__new__(lift2il64.Lifter)
+            lf_2ret.img = img_2ret
+            lf_2ret.va = va
+            lf_2ret.size = 0x70
+            lf_2ret.ins = [_FakeInsn(va + o) for o in ins_2ret]
+            lf_2ret.eh_call_vas = list(calls_2ret)
+            lf_2ret.frame_region = (-56, -48)
+            lf_2ret.gs_cookie_fo = None
+            lf_2ret.eh_help = None
+            lf_2ret.saves = {}
+            lf_2ret.spilled = set()
+            lf_2ret.opts = {}
+            out_2ret, ok_2ret = lift2il64.rebuild_eh_raii_scopes(src_two_ret, lf_2ret)
+            self.assertTrue(ok_2ret)
+            self.assertEqual(len(lf_2ret.eh_raii_dtor_specs), 1)
+            sp_2ret = lf_2ret.eh_raii_dtor_specs[0]
+            self.assertEqual(len(sp_2ret["normal_calls"]), 2)
+            self.assertTrue(sp_2ret["binary_ip2state_agreed"])
+            self.assertFalse(sp_2ret["callee_nothrow_proved"])
+            self.assertTrue(sp_2ret["emit_may_throw"])
+            self.assertEqual(sp_2ret["callee_proof"], "opaque_nonleaf_call")
+            self.assertIn("#define C2_DTOR_MAY_THROW noexcept(false)", out_2ret)
+            self.assertIn("~EhObj0_FUN_180001020() C2_DTOR_MAY_THROW;", out_2ret)
+
+            # 5. Macro name collision guard fails closed
+            src_collide = "// C2_DTOR_MAY_THROW\n" + src_two
+            lf_col = make_lf([(va + 0x38, 0), (va + 0x64, 1), (va + 0x90, -1)], img_throw_outer)
+            out_col, ok_col = lift2il64.rebuild_eh_raii_scopes(src_collide, lf_col)
+            self.assertEqual((out_col, ok_col), (src_collide, False))
+            self.assertEqual(lf_col.eh_raii_reason, "dtor_macro_name_collision")
 
 
 if __name__ == "__main__":

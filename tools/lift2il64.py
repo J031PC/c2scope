@@ -26,7 +26,7 @@ What differs from x86 (the IL dialect is the same: lift2il's tokens, so il2c's E
     their restores leave no tuples;
   - rip-relative operands are globals by address (`g_<va>`), which x64check resolves to the original address.
 """
-import argparse, collections, json, os, random, re, sys, time
+import argparse, bisect, collections, json, os, random, re, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -62,6 +62,8 @@ for _a, _b in (("eax", "rax"), ("ecx", "rcx"), ("edx", "rdx"), ("ebx", "rbx"), (
 for _k in range(8, 16):
     for _s in ("d", "w", "b"):
         CANON["r%d%s" % (_k, _s)] = "r%d" % _k
+for _k in range(16):
+    CANON["ymm%d" % _k] = "xmm%d" % _k
 CCOF = {"je": "e", "jne": "ne", "jl": "l", "jle": "le", "jg": "g", "jge": "ge",
         "jb": "b", "jbe": "be", "ja": "a", "jae": "ae", "js": "l", "jns": "ge"}
 ARITH = {"add": "add", "sub": "sub", "and": "and", "or": "or", "xor": "xor", "shl": "shl", "sal": "shl",
@@ -81,10 +83,18 @@ DEFAULT_FLAGS = [["/O2", "/GS-"]]
 
 # packed SSE: mnemonic -> (intrinsic, form, kind read, kind written); kinds: f = __m128, i = __m128i.
 # forms: bin d = f(d, s); bini d = f(d, s, imm); un d = f(s); uni d = f(s, imm); shi d = f(d, imm)
-VT = {"f": "a016", "i": "b016", "d": "c016"}
+VT = {"f": "a016", "i": "b016", "d": "c016", "yf": "a032", "yi": "b032", "yd": "c032"}
 CASTN = {("i", "f"): "_mm_castsi128_ps", ("f", "i"): "_mm_castps_si128", ("f", "d"): "_mm_castps_pd",
-         ("d", "f"): "_mm_castpd_ps", ("i", "d"): "_mm_castsi128_pd", ("d", "i"): "_mm_castpd_si128"}  # (from, to)
-SETZERO = {"f": "_mm_setzero_ps", "i": "_mm_setzero_si128", "d": "_mm_setzero_pd"}
+         ("d", "f"): "_mm_castpd_ps", ("i", "d"): "_mm_castsi128_pd", ("d", "i"): "_mm_castpd_si128",
+         ("yi", "yf"): "_mm256_castsi256_ps", ("yf", "yi"): "_mm256_castps_si256",
+         ("yf", "yd"): "_mm256_castps_pd", ("yd", "yf"): "_mm256_castpd_ps",
+         ("yi", "yd"): "_mm256_castsi256_pd", ("yd", "yi"): "_mm256_castpd_si256",
+         ("f", "yf"): "_mm256_castps128_ps256", ("d", "yd"): "_mm256_castpd128_pd256",
+         ("i", "yi"): "_mm256_castsi128_si256",
+         ("yf", "f"): "_mm256_castps256_ps128", ("yd", "d"): "_mm256_castpd256_pd128",
+         ("yi", "i"): "_mm256_castsi256_si128"}  # (from, to)
+SETZERO = {"f": "_mm_setzero_ps", "i": "_mm_setzero_si128", "d": "_mm_setzero_pd",
+           "yf": "_mm256_setzero_ps", "yi": "_mm256_setzero_si256", "yd": "_mm256_setzero_pd"}
 PACKED = {}
 for _m, _f in (("mulps", "mul"), ("addps", "add"), ("subps", "sub"), ("divps", "div"), ("minps", "min"),
                ("maxps", "max"), ("andps", "and"), ("andnps", "andnot"), ("orps", "or"), ("xorps", "xor"),
@@ -148,12 +158,28 @@ VEX_SCALAR_MINMAX = {"vminss": ("_mm_min_ss", "f", "e004"), "vmaxss": ("_mm_max_
                      "vminsd": ("_mm_min_sd", "d", "e008"), "vmaxsd": ("_mm_max_sd", "d", "e008")}
 VEX_CMP = ("vcomiss", "vucomiss", "vcomisd", "vucomisd")
 VEX_PACKED = {"v" + _k: _v for _k, _v in PACKED.items()}
+_VEX_PACKED_256_SKIP = frozenset(
+    ("vmovhlps", "vmovlhps") +
+    tuple("vcmp%sp%s" % (c, s) for c in ("eq", "lt", "le", "neq", "nlt", "nle", "ord", "unord") for s in ("s", "d"))
+)
+VEX_PACKED_256 = {
+    _k: (_v[0].replace("_mm_", "_mm256_").replace("si128", "si256"), _v[1], "y" + _v[2], "y" + _v[3])
+    for _k, _v in VEX_PACKED.items()
+    if _k not in _VEX_PACKED_256_SKIP
+}
 VEX_NEUTRAL = tuple("v" + _m for _m in NEUTRAL)
 VEX_FMA = {}
+VEX_FMA_256 = {}
 for _op in ("fmadd", "fmsub", "fnmadd", "fnmsub"):
     for _ord, _perm in (("132", (0, 2, 1)), ("213", (0, 1, 2)), ("231", (1, 2, 0))):
         for _sfx, _kind, _sc in (("ss", "f", True), ("sd", "d", True), ("ps", "f", False), ("pd", "d", False)):
             VEX_FMA["v%s%s%s" % (_op, _ord, _sfx)] = ("_mm_%s_%s" % (_op, _sfx), _perm, _kind, _sc)
+            if not _sc:
+                VEX_FMA_256["v%s%s%s" % (_op, _ord, _sfx)] = ("_mm256_%s_%s" % (_op, _sfx), _perm, "y" + _kind)
+VEX_BCAST_256 = {
+    "vbroadcastss": ("_mm256_broadcast_ss", "_mm256_set1_ps", "yf", "e004", "f"),
+    "vbroadcastsd": ("_mm256_broadcast_sd", "_mm256_set1_pd", "yd", "e008", "d"),
+}
 
 
 
@@ -161,7 +187,6 @@ def canon(n):
     return CANON.get(n, n)
 
 
-_EH = None
 RETVAR = False           # the return value as its own variable (see webs); opts["retvar"] overrides
 MARKS = False            # lsearch64: each statement ends in //@<address of its instruction>
 
@@ -230,6 +255,83 @@ class Image:
         return self.base + s.VirtualAddress <= va < self.base + s.VirtualAddress + s.Misc_VirtualSize
 
 
+def _cached_eh_info(img, va):
+    """Per-Image cached wrapper around ehinfo64.eh_info(img, va), safe on __slots__/read-only Image."""
+    cache = getattr(img, "_eh_info_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            img._eh_info_cache = cache
+        except Exception:
+            pass
+    if va not in cache:
+        try:
+            import ehinfo64
+            cache[va] = ehinfo64.eh_info(img, va)
+        except Exception:
+            cache[va] = None
+    return cache[va]
+
+
+def _verify_gs_check_cookie(img, target_va):
+    """Symbol-free 8-instruction verification of MSVC x64 __security_check_cookie across 17.00 (repz ret),
+    19.16 (bnd jne / bnd ret), and 19.29 (plain jne / ret), with optional single direct jmp rel32 ILT thunk.
+    Returns (True, cookie_global_va) on exact match, else (False, None)."""
+    cache = getattr(img, "_gs_check_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            img._gs_check_cache = cache
+        except Exception:
+            pass
+    if target_va in cache:
+        return cache[target_va]
+
+    def _finish(res):
+        cache[target_va] = res
+        return res
+
+    if not img.is_code(target_va):
+        return _finish((False, None))
+    insns = img.insns(target_va, 48)
+    if not insns:
+        return _finish((False, None))
+    if insns[0].mnemonic.split()[-1] == "jmp" and insns[0].operands and insns[0].operands[0].type == X.X86_OP_IMM:
+        tgt = insns[0].operands[0].imm
+        if not img.is_code(tgt):
+            return _finish((False, None))
+        insns = img.insns(tgt, 48)
+    if len(insns) < 8:
+        return _finish((False, None))
+    i0, i1, i2, i3, i4, i5, i6, i7 = insns[:8]
+    if i0.mnemonic != "cmp" or len(i0.operands) != 2:
+        return _finish((False, None))
+    o0, o1 = i0.operands
+    if o0.type != X.X86_OP_REG or img.md.reg_name(o0.reg) != "rcx":
+        return _finish((False, None))
+    if o1.type != X.X86_OP_MEM or o1.size != 8 or o1.mem.index or not o1.mem.base or \
+            img.md.reg_name(o1.mem.base) != "rip":
+        return _finish((False, None))
+    cookie_va = i0.address + i0.size + o1.mem.disp
+    if i1.mnemonic.split()[-1] != "jne" or not i1.operands or i1.operands[0].type != X.X86_OP_IMM or \
+            i1.operands[0].imm != i7.address:
+        return _finish((False, None))
+    if i2.mnemonic != "rol" or i2.op_str != "rcx, 0x10":
+        return _finish((False, None))
+    if i3.mnemonic != "test" or i3.op_str != "cx, 0xffff":
+        return _finish((False, None))
+    if i4.mnemonic.split()[-1] != "jne" or not i4.operands or i4.operands[0].type != X.X86_OP_IMM or \
+            i4.operands[0].imm != i6.address:
+        return _finish((False, None))
+    if i5.mnemonic.split()[-1] != "ret":
+        return _finish((False, None))
+    if i6.mnemonic != "ror" or i6.op_str != "rcx, 0x10":
+        return _finish((False, None))
+    if i7.mnemonic.split()[-1] != "jmp":
+        return _finish((False, None))
+    return _finish((True, cookie_va))
+
+
 # --------------------------------------------------------------------------------------------------- the lifter
 
 class Lifter:
@@ -258,15 +360,16 @@ class Lifter:
         self.value_ret = False
         self.calls = []                     # (index, arity, stack slots)
         self.slot_tys = {}                  # frame slot name -> the types it is read / written as
+        self.gs_insns = set()               # verified /GS cookie prologue/epilogue instructions
+        self.gs_cookie_fo = None            # frame offset of verified /GS cookie slot
         self.hit_set = set(kept_hit_tests(self.ins)) if self.opts.get("keeptest") else set()
         if end - va < size and not self.switches:
             pass
 
     # ---- registers read / written
     def regs(self, i):
-        if i.mnemonic == "nop":
-            return set(), set()              # `nop dword ptr [rax + rax]` (padding) reads nothing: as a read of
-                                             # rax it joined every value rax held across loops into one web
+        if i.mnemonic in ("nop", "vzeroupper"):
+            return set(), set()              # `nop dword ptr [rax + rax]` (padding) / `vzeroupper` read nothing
         r, w = i.regs_access()
         rn = {canon(self.md.reg_name(x)) for x in r}
         wn = {canon(self.md.reg_name(x)) for x in w}
@@ -290,7 +393,7 @@ class Lifter:
         for op in i.operands:                # a partial write keeps the rest of the register
             if op.type == X.X86_OP_REG and op.access & capstone.CS_AC_WRITE:
                 n = self.md.reg_name(op.reg)
-                if (op.size < 4 and not n.startswith("xmm")) or (n.startswith("xmm") and m in ("movss", "movsd")
+                if (op.size < 4 and not n.startswith(("xmm", "ymm"))) or (n.startswith("xmm") and m in ("movss", "movsd")
                                                                   and i.operands[1].type == X.X86_OP_REG):
                     rn.add(canon(n))
         keep = (set(GPR) - {"rsp", "rip"}) | set(XMM)
@@ -425,7 +528,8 @@ class Lifter:
 
     # ---- reaching definitions; webs after the call arities are known
     def reaching(self):
-        self.acc = [self.regs(i) for i in self.ins]
+        skip = getattr(self, "gs_insns", ())
+        self.acc = [(set(), set()) if k in skip else self.regs(i) for k, i in enumerate(self.ins)]
         n = len(self.bl)
         gen = []
         for b in self.bl:
@@ -458,7 +562,8 @@ class Lifter:
             cur = {r: set(ds) for r, ds in IN[bn].items()}
             for k in b:
                 rd, wr = self.acc[k]
-                for r in rd | self.maybe_reads(k):
+                mr = set() if k in skip else self.maybe_reads(k)
+                for r in rd | mr:
                     self.reach_defs[(k, r)] = set(cur.get(r) or {("undef", r)})
                 for r in wr:
                     cur[r] = {(k, r)}
@@ -512,6 +617,7 @@ class Lifter:
         for k, (rd, wr) in enumerate(self.acc):
             for r in wr:
                 find((k, r))
+        self._coalesce_inplace_32(parent, find, union)
         # webs in address order of their first definition (then register name): the names, and so the
         # declarations, must not follow set iteration order (the hash seed)
         def order(d):
@@ -535,6 +641,174 @@ class Lifter:
                 names[root] = "t%d" % (1000 + n)
         self.names = names
         self.nwebs = n                  # webs are t1001..t(1000+nwebs); see temp and vtemp for the other ranges
+
+    def _coalesce_inplace_32(self, parent, find, union):
+        """Coalesce a 32-bit GPR input web W_in with a multi-branch in-place 32-bit update web W_out on the
+        same register r when every use of W_in flows exclusively into W_out (no external uses, zero
+        interference). Preserves single-variable mutation semantics (e.g. `val += 7; / val -= 5;`) so MSVC
+        keeps in-place `sub r32, imm` and avoids splitting register allocation across branches."""
+        if self.opts.get("noinplace32"):
+            return
+        by_root = collections.defaultdict(list)
+        for key in list(parent):
+            by_root[find(key)].append(key)
+
+        # Build use map: def_key -> list of (use_k, r) for real reads
+        uses = collections.defaultdict(list)
+        for (k, r), ds in self.reach_defs.items():
+            if r in self.maybe_reads(k) and r not in self.acc[k][0] and (k, r) not in self.real_maybe:
+                continue
+            for d in ds:
+                uses[d].append((k, r))
+
+        inplace_ops = set(ARITH) | {"inc", "dec", "neg", "not"}
+        # Instructions guaranteed to overwrite all arithmetic flags (CF, OF, SF, ZF).
+        # Excludes inc/dec (preserve CF), not (no flags), shifts/rotates (partial flags).
+        flag_killers = {"add", "sub", "and", "or", "xor", "cmp", "test", "neg", "imul", "mul",
+                        "comiss", "ucomiss", "comisd", "ucomisd", "call"} | set(VEX_CMP)
+        flag_readers = {"sbb", "adc", "lahf", "pushf", "pushfq"}
+
+        def flags_used(k_def):
+            """Conservative CFG check: True if flags written at k_def may be read before being killed."""
+            bn = next((bi for bi, b in enumerate(self.bl) if k_def in b), None)
+            if bn is None:
+                return True
+            b = self.bl[bn]
+            for j in b[b.index(k_def) + 1:]:
+                ins = self.ins[j]
+                jm = ins.mnemonic
+                if self.is_ret(ins):
+                    return False
+                if self.is_tailjmp(ins) or ins.address in self.switches:
+                    return True
+                if jm == "jmp":
+                    break
+                if jm.startswith(("j", "set", "cmov")) or jm in flag_readers:
+                    return True
+                if jm in flag_killers:
+                    return False
+            visited = set()
+            work = list(self.succ.get(bn, ()))
+            while work:
+                sb = work.pop()
+                if sb in visited:
+                    continue
+                visited.add(sb)
+                killed = False
+                for j in self.bl[sb]:
+                    ins = self.ins[j]
+                    jm = ins.mnemonic
+                    if self.is_ret(ins):
+                        killed = True
+                        break
+                    if self.is_tailjmp(ins) or ins.address in self.switches:
+                        return True
+                    if jm == "jmp":
+                        break
+                    if jm.startswith(("j", "set", "cmov")) or jm in flag_readers:
+                        return True
+                    if jm in flag_killers:
+                        killed = True
+                        break
+                if not killed:
+                    work.extend(self.succ.get(sb, ()))
+            return False
+
+        def is_32_inplace(d, reg):
+            k, r = d
+            if not isinstance(k, int) or r != reg:
+                return False
+            i = self.ins[k]
+            m, ops = i.mnemonic, i.operands
+            if m not in inplace_ops or not ops or ops[0].type != X.X86_OP_REG or ops[0].size != 4:
+                return False
+            if canon(self.md.reg_name(ops[0].reg)) != reg:
+                return False
+            if m in ("xor", "sub") and len(ops) >= 2 and ops[1].type == X.X86_OP_REG and ops[0].reg == ops[1].reg:
+                return False
+            return True
+
+        def is_32_in_def(d, reg):
+            k, r = d
+            if r != reg or r not in GPR or r == "rsp":
+                return False
+            if k == "entry":
+                return r in ARGR and self.args_read.get(ARGR.index(r)) in ("1004", "2004")
+            if not isinstance(k, int):
+                return False
+            i = self.ins[k]
+            ops = i.operands
+            return bool(ops) and ops[0].type == X.X86_OP_REG and ops[0].size == 4 and \
+                canon(self.md.reg_name(ops[0].reg)) == reg
+
+        for w_root, w_defs in list(by_root.items()):
+            if len(w_defs) < 2:
+                continue
+            regs = {d[1] for d in w_defs}
+            if len(regs) != 1:
+                continue
+            reg = next(iter(regs))
+            if reg not in GPR or reg == "rsp":
+                continue
+            if not all(is_32_inplace(d, reg) for d in w_defs):
+                continue
+            w_ks = {d[0] for d in w_defs}
+            # Collect candidate input roots feeding W_out on `reg` (directly or through a 1-step 32-bit in-place op)
+            in_roots = set()
+            for k in w_ks:
+                for d in self.reach_defs.get((k, reg), set()):
+                    dr = find(d)
+                    if dr == w_root:
+                        continue
+                    if isinstance(d[0], int) and is_32_inplace(d, reg):
+                        # e.g. `add edx, edx` feeding `xor edx, 3`: trace one step back
+                        for d2 in self.reach_defs.get((d[0], reg), set()):
+                            dr2 = find(d2)
+                            if dr2 != w_root and dr2 != dr:
+                                in_roots.add(dr2)
+                    else:
+                        in_roots.add(dr)
+            if len(in_roots) != 1:
+                continue
+            in_root = next(iter(in_roots))
+            in_defs = by_root.get(in_root, [])
+            if not in_defs or not all(is_32_in_def(d, reg) for d in in_defs):
+                continue
+            # Verify EVERY real use of W_in flows exclusively into W_out (no external use, ret, call, or tailjmp)
+            all_ok = True
+            mid_ks = set()
+            for d in in_defs:
+                u_list = uses.get(d, [])
+                if not u_list:
+                    all_ok = False
+                    break
+                for uk, ur in u_list:
+                    if not isinstance(uk, int) or ur != reg:
+                        all_ok = False
+                        break
+                    ui = self.ins[uk]
+                    if ui.mnemonic == "call" or self.is_ret(ui) or self.is_tailjmp(ui):
+                        all_ok = False
+                        break
+                    if uk in w_ks:
+                        continue
+                    # Allow a single-hop 32-bit in-place op on `reg` whose sole uses are inside W_out
+                    mid = (uk, reg)
+                    mid_uses = uses.get(mid, [])
+                    if is_32_inplace(mid, reg) and mid_uses and all(
+                            isinstance(mk, int) and mk in w_ks and mr == reg for mk, mr in mid_uses):
+                        mid_ks.add(uk)
+                        continue
+                    all_ok = False
+                    break
+                if not all_ok:
+                    break
+            # Preserve `sub` (a, b2) borrow/overflow and `neg` flag semantics: skip coalescing if any
+            # `sub`/`neg` in the update chain has its flags consumed before the next full flag-killer.
+            if all_ok and any(self.ins[k].mnemonic in ("sub", "neg") and flags_used(k) for k in w_ks | mid_ks):
+                all_ok = False
+            if all_ok:
+                union(in_root, w_root)
 
     def byte_keep(self, k, r):
         """The read of r at k is only the partial write's "rest of the register" (`mov al, 1`, `xor al, al`, setcc)
@@ -587,18 +861,23 @@ class Lifter:
 
     # ---- the frame
     def is_eh(self):
-        """The executable's unwind data gives this function a C++ exception frame (a __CxxFrameHandler3 FuncInfo:
-        ehinfo64.funcinfo_of)."""
-        global _EH
-        if _EH is None:
-            _EH = {}
-        if self.va not in _EH:
+        """The executable's unwind data gives this function a C++ exception frame (FH3 __CxxFrameHandler3 or
+        VS2019+ FH4 __CxxFrameHandler4 FuncInfo via ehinfo64.funcinfo_of), cached per-Image so distinct images
+        sharing a VA never poison each other."""
+        cache = getattr(self.img, "_is_eh_cache", None)
+        if cache is None:
+            cache = {}
+            try:
+                self.img._is_eh_cache = cache
+            except Exception:
+                pass
+        if self.va not in cache:
             try:
                 import ehinfo64
-                _EH[self.va] = ehinfo64.funcinfo_of(self.img, self.va) is not None
+                cache[self.va] = ehinfo64.funcinfo_of(self.img, self.va) is not None
             except Exception:
-                _EH[self.va] = False
-        return _EH[self.va]
+                cache[self.va] = False
+        return cache[self.va]
 
     def prologue(self):
         """Indices that leave no tuples: callee-saved pushes / pops, rsp adjustment, saves of callee-saved
@@ -714,6 +993,178 @@ class Lifter:
                     self.spilled.add((fo - 8) // 8)
         return out
 
+    def find_gs_cookie(self, pro):
+        """Strict, fail-closed MSVC x64 /GS stack security cookie recognizer (called after prologue() sets
+        rsp_at/rbp_at). Sets self.gs_insns and self.gs_cookie_fo ONLY when the complete prologue setup,
+        every normal exit check (with symbol-free CRT helper & cookie global VA match), and exclusive
+        frame-slot ownership all verify without ambiguity; otherwise leaves both empty/None."""
+        self.gs_insns = set()
+        self.gs_cookie_fo = None
+        if self.opts.get("nogs") or not self.bl:
+            return
+        ins = self.ins
+        md = self.md
+        b0 = self.bl[0]
+
+        pro_hits = []
+        for pos, k_ld in enumerate(b0):
+            if k_ld in pro:
+                continue
+            i_ld = ins[k_ld]
+            if i_ld.mnemonic != "mov" or len(i_ld.operands) != 2:
+                continue
+            o0, o1 = i_ld.operands
+            if o0.type != X.X86_OP_REG or o0.size != 8:
+                continue
+            if o1.type != X.X86_OP_MEM or o1.size != 8 or o1.mem.index or not o1.mem.base or \
+                    md.reg_name(o1.mem.base) != "rip":
+                continue
+            reg = canon(md.reg_name(o0.reg))
+            cookie_va = self.gaddr(i_ld, o1.mem)
+            k_xr = xor_base = k_st = cookie_fo = None
+            for pos2 in range(pos + 1, len(b0)):
+                k2 = b0[pos2]
+                i2 = ins[k2]
+                if k_xr is None:
+                    if k2 not in pro and i2.mnemonic == "xor" and len(i2.operands) == 2 and \
+                            i2.operands[0].type == X.X86_OP_REG and i2.operands[0].size == 8 and \
+                            canon(md.reg_name(i2.operands[0].reg)) == reg and \
+                            i2.operands[1].type == X.X86_OP_REG and i2.operands[1].size == 8 and \
+                            md.reg_name(i2.operands[1].reg) in ("rsp", "rbp"):
+                        xb = md.reg_name(i2.operands[1].reg)
+                        if xb == "rbp" and self.rbp_at[k2] is None:
+                            break
+                        k_xr, xor_base = k2, xb
+                        continue
+                    rd, wr = self.acc[k2]
+                    if reg in rd or reg in wr:
+                        break
+                else:
+                    if k2 not in pro and i2.mnemonic == "mov" and len(i2.operands) == 2 and \
+                            i2.operands[0].type == X.X86_OP_MEM and i2.operands[0].size == 8 and \
+                            i2.operands[1].type == X.X86_OP_REG and i2.operands[1].size == 8 and \
+                            canon(md.reg_name(i2.operands[1].reg)) == reg:
+                        fo = self.frame_off(k2, i2.operands[0], self.rsp_at[k2], self.rbp_at[k2])
+                        if fo is not None and fo < 0:
+                            k_st, cookie_fo = k2, fo
+                            break
+                    rd, wr = self.acc[k2]
+                    if reg in rd or reg in wr:
+                        break
+            if k_xr is not None and k_st is not None:
+                pro_hits.append((k_ld, k_xr, k_st, reg, xor_base, cookie_va, cookie_fo))
+
+        if len(pro_hits) != 1:
+            return
+        k_ld, k_xr, k_st, pro_reg, xor_base, cookie_va, cookie_fo = pro_hits[0]
+        if cookie_fo in self.saves or cookie_fo == self.eh_help:
+            return
+        pro_set = {k_ld, k_xr, k_st}
+
+        # Prologue cookie register must have zero uses beyond k_ld -> k_xr -> k_st (nor reach ret as rax)
+        for (ku, ru), ds in self.reach_defs.items():
+            if ru != pro_reg or not isinstance(ku, int):
+                continue
+            if (k_ld, pro_reg) in ds and ku != k_xr and pro_reg in self.acc[ku][0]:
+                return
+            if (k_xr, pro_reg) in ds and ku != k_st and pro_reg in self.acc[ku][0]:
+                return
+            if ((k_ld, pro_reg) in ds or (k_xr, pro_reg) in ds) and pro_reg == "rax" and self.is_ret(ins[ku]):
+                return
+
+        exits = [k for k, i in enumerate(ins) if self.is_ret(i) or self.is_tailjmp(i)]
+        if not exits:
+            return
+
+        epi_set = set()
+        for ke in exits:
+            bn = next((bi for bi, b in enumerate(self.bl) if ke in b), None)
+            if bn is None:
+                return
+            b = self.bl[bn]
+            pos_e = b.index(ke)
+            k_call = None
+            for p in range(pos_e - 1, -1, -1):
+                k = b[p]
+                if ins[k].mnemonic == "call":
+                    if ins[k].operands and ins[k].operands[0].type == X.X86_OP_IMM:
+                        k_call = k
+                    break
+            if k_call is None or k_call in pro:
+                return
+            ok_h, h_cookie_va = _verify_gs_check_cookie(self.img, ins[k_call].operands[0].imm)
+            if not ok_h or h_cookie_va != cookie_va:
+                return
+
+            p_call = b.index(k_call)
+            k_exr = k_eld = None
+            for p in range(p_call - 1, -1, -1):
+                k = b[p]
+                i = ins[k]
+                if k_exr is None:
+                    if k not in pro and i.mnemonic == "xor" and len(i.operands) == 2 and \
+                            i.operands[0].type == X.X86_OP_REG and i.operands[0].size == 8 and \
+                            md.reg_name(i.operands[0].reg) == "rcx" and \
+                            i.operands[1].type == X.X86_OP_REG and i.operands[1].size == 8 and \
+                            md.reg_name(i.operands[1].reg) == xor_base:
+                        if xor_base == "rsp" and self.rsp_at[k] != self.rsp_at[k_xr]:
+                            return
+                        if xor_base == "rbp" and self.rbp_at[k] != self.rbp_at[k_xr]:
+                            return
+                        k_exr = k
+                        continue
+                    if "rcx" in self.acc[k][0] or "rcx" in self.acc[k][1]:
+                        return
+                else:
+                    if k not in pro and i.mnemonic == "mov" and len(i.operands) == 2 and \
+                            i.operands[0].type == X.X86_OP_REG and i.operands[0].size == 8 and \
+                            md.reg_name(i.operands[0].reg) == "rcx" and \
+                            i.operands[1].type == X.X86_OP_MEM and i.operands[1].size == 8:
+                        fo = self.frame_off(k, i.operands[1], self.rsp_at[k], self.rbp_at[k])
+                        if fo != cookie_fo:
+                            return
+                        k_eld = k
+                        break
+                    if "rcx" in self.acc[k][0] or "rcx" in self.acc[k][1]:
+                        return
+            if k_exr is None or k_eld is None:
+                return
+            if bn == 0 and k_eld <= k_st:
+                return
+            for (ku, ru), ds in self.reach_defs.items():
+                if ru != "rcx" or not isinstance(ku, int):
+                    continue
+                if (k_eld, "rcx") in ds and ku != k_exr and "rcx" in self.acc[ku][0]:
+                    return
+                if (k_exr, "rcx") in ds and ku != k_call and "rcx" in self.acc[ku][0]:
+                    return
+            epi_set |= {k_eld, k_exr, k_call}
+
+        if pro_set & epi_set:
+            return
+        all_gs = pro_set | epi_set
+
+        # Strict frame-slot exclusivity: no read, write, overlap, or lea of cookie_fo outside pro | all_gs
+        for k, i in enumerate(ins):
+            if k in all_gs or k in pro:
+                continue
+            for op in i.operands:
+                if op.type != X.X86_OP_MEM:
+                    continue
+                fo = self.frame_off(k, op, self.rsp_at[k], self.rbp_at[k])
+                if fo is None:
+                    continue
+                if i.mnemonic == "lea":
+                    if cookie_fo <= fo < cookie_fo + 8:
+                        return
+                else:
+                    sz = max(op.size, 1)
+                    if fo < cookie_fo + 8 and fo + sz > cookie_fo:
+                        return
+
+        self.gs_insns = all_gs
+        self.gs_cookie_fo = cookie_fo
+
     def bstart_addr(self):
         return self.bstart
 
@@ -800,7 +1251,8 @@ class Lifter:
         lo = min(leas)
         # up to the saved registers: the object's size is not in the code (a pointer to it is all a callee gets);
         # slots above it the code uses are fields (spilled in the original too)
-        hi = min([fo for fo in self.saves if lo < fo < npush_top] + [npush_top])
+        gs_hi = [self.gs_cookie_fo] if self.gs_cookie_fo is not None and lo < self.gs_cookie_fo < npush_top else []
+        hi = min([fo for fo in self.saves if lo < fo < npush_top] + gs_hi + [npush_top])
         if hi <= lo and 8 <= lo < 0x28:              # a small local array in the home slots (no frame below)
             hi = 0x28
             for p in range((lo - 8) // 8, 4):
@@ -810,6 +1262,8 @@ class Lifter:
                       # an address-taken slot above the accessed ones (only callees touch it): the same object's
                       # field (two locals, cl may order and size the frame differently)
                       ([fo + 8 for fo in leas if fo < hi] if self.opts.get("framelea") else []))
+            if self.gs_cookie_fo is not None and lo < self.gs_cookie_fo:
+                top = max(top, self.gs_cookie_fo)
             hi = min(lo + ((top - lo + 7) // 8) * 8, hi)
         self.frame_region = (lo, hi)
         self.lines.append("F frame %d" % (hi - lo))
@@ -1208,6 +1662,8 @@ class Lifter:
         for b in self.bl:
             pend = {}
             for k in b:
+                if k in self.gs_insns:
+                    continue
                 i = self.ins[k]
                 if i.mnemonic == "call":
                     # stack arguments are slots 0..n-1 with no gap: a store further up is to a local (an EH
@@ -1536,21 +1992,28 @@ class Lifter:
 
     def xmm_ops(self, i):
         return [n for n, op in enumerate(i.operands) if op.type == X.X86_OP_REG and
-                self.md.reg_name(op.reg).startswith("xmm")]
+                self.md.reg_name(op.reg).startswith(("xmm", "ymm"))]
+
+    def _is_ymm_insn(self, i):
+        return any((op.type == X.X86_OP_REG and self.md.reg_name(op.reg).startswith("ymm")) or
+                   (op.type == X.X86_OP_MEM and op.size == 32) for op in i.operands)
 
     def mark_vectors(self):
-        """vk: web root -> "f" / "i" for xmm webs a packed instruction reads or writes (a web holding the
-        caller's argument or a call's result stays scalar: it converts where a packed instruction reads it)."""
+        """vk: web root -> "f" / "i" / "d" (128-bit) or "yf" / "yi" / "yd" (256-bit) for vector webs."""
         self.vk = {}
         self.vtemps = 0
         copy16 = lambda k, i: i.mnemonic in ("movdqa", "movdqu", "movaps", "movups", "movapd", "movupd") + VEX_VEC_MOVES and \
             k not in self.pro and len(i.operands) == 2 and \
             any(op.type == X.X86_OP_MEM and op.size == 16 for op in i.operands)
+        copy32 = lambda k, i: i.mnemonic in VEX_VEC_MOVES and k not in self.pro and len(i.operands) == 2 and \
+            self._is_ymm_insn(i)
         is_vex_packed = lambda i: (i.mnemonic in VEX_PACKED and not (
             i.mnemonic in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and
             i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and
-            i.operands[1].reg == i.operands[2].reg)) or (i.mnemonic in VEX_FMA and not VEX_FMA[i.mnemonic][3])
-        self.vec_used = any(i.mnemonic in PACKED or copy16(k, i) or is_vex_packed(i) for k, i in enumerate(self.ins))
+            i.operands[1].reg == i.operands[2].reg)) or (i.mnemonic in VEX_FMA and not VEX_FMA[i.mnemonic][3]) or \
+            (i.mnemonic in VEX_BCAST_256 and self._is_ymm_insn(i))
+        self.vec_used = any(i.mnemonic in PACKED or copy16(k, i) or copy32(k, i) or is_vex_packed(i)
+                            for k, i in enumerate(self.ins))
         if not self.vec_used:
             return
         origin = set()
@@ -1582,14 +2045,28 @@ class Lifter:
             m = i.mnemonic
             if k in self.pro:
                 continue
+            is256 = self._is_ymm_insn(i)
+            if is256 and m in VEX_BCAST_256:
+                _bm, _sm, kout, _ty, _pc = VEX_BCAST_256[m]
+                if i.operands and i.operands[0].type == X.X86_OP_REG:
+                    r = canon(self.md.reg_name(i.operands[0].reg))
+                    if self.find((k, r)) in origin:
+                        raise Unsupported("a vector written into a scalar argument's web")
+                    mark(self.find((k, r)), kout)
+                continue
             if m in VEX_PACKED:
                 if m in ("vxorps", "vxorpd", "vpxor") and len(i.operands) == 3 and \
                         i.operands[1].type == X.X86_OP_REG and i.operands[2].type == X.X86_OP_REG and \
                         i.operands[1].reg == i.operands[2].reg:
                     continue
-                _f, form, kin, kout = VEX_PACKED[m]
+                if is256:
+                    if m not in VEX_PACKED_256:
+                        raise Unsupported("256-bit VEX %s" % m)
+                    _f, form, kin, kout = VEX_PACKED_256[m]
+                else:
+                    _f, form, kin, kout = VEX_PACKED[m]
                 for n in self.xmm_ops(i):
-                    r = self.md.reg_name(i.operands[n].reg)
+                    r = canon(self.md.reg_name(i.operands[n].reg))
                     if n == 0:
                         if self.find((k, r)) in origin:
                             raise Unsupported("a vector written into a scalar argument's web")
@@ -1598,9 +2075,12 @@ class Lifter:
                         mark(self.root_r(k, r), kin)
                 continue
             if m in VEX_FMA and not VEX_FMA[m][3]:
-                _f, _perm, kind, _sc = VEX_FMA[m]
+                if is256:
+                    _f, _perm, kind = VEX_FMA_256[m]
+                else:
+                    _f, _perm, kind, _sc = VEX_FMA[m]
                 for n in self.xmm_ops(i):
-                    r = self.md.reg_name(i.operands[n].reg)
+                    r = canon(self.md.reg_name(i.operands[n].reg))
                     if n == 0:
                         if (k, r) in self.reach_defs:
                             mark(self.root_r(k, r), kind)
@@ -1638,14 +2118,17 @@ class Lifter:
                     mark(self.find((k, r)), kout)
                 else:
                     mark(self.root_r(k, r), kin)
-        for k, i in enumerate(self.ins):               # a 16-byte load / store: a vector (a struct copy)
-            if copy16(k, i):
+        for k, i in enumerate(self.ins):               # a 16-byte or 32-byte load / store: a vector
+            if copy16(k, i) or copy32(k, i):
                 bm = i.mnemonic[1:] if i.mnemonic.startswith("v") else i.mnemonic
                 kind = "i" if bm.startswith("movdq") else "d" if bm.endswith("pd") else "f"
-                r = self.md.reg_name(i.operands[0].reg if i.operands[0].type == X.X86_OP_REG else i.operands[1].reg)
+                if copy32(k, i):
+                    kind = "y" + kind
                 if i.operands[0].type == X.X86_OP_REG:
+                    r = canon(self.md.reg_name(i.operands[0].reg))
                     mark(self.find((k, r)), kind)
-                else:
+                if i.operands[1].type == X.X86_OP_REG:
+                    r = canon(self.md.reg_name(i.operands[1].reg))
                     mark(self.root_r(k, r), kind)
         changed = True
         while changed:                                # copies and register-only logic ops carry the kind
@@ -1656,8 +2139,8 @@ class Lifter:
                 if k in self.pro or len(xs) != 2 or not (m in ("movaps", "movups", "movdqa", "movdqu", "movss", "movapd", "movupd") + VEX_VEC_MOVES or
                                                          m in NEUTRAL):
                     continue
-                rd = self.md.reg_name(i.operands[0].reg)
-                rs = self.md.reg_name(i.operands[1].reg)
+                rd = canon(self.md.reg_name(i.operands[0].reg))
+                rs = canon(self.md.reg_name(i.operands[1].reg))
                 a, b = self.find((k, rd)), self.root_r(k, rs)
                 kind = self.vk.get(a) or self.vk.get(b)
                 if kind:
@@ -1713,41 +2196,66 @@ class Lifter:
         self.intrin_used = True
 
     def vkind_r(self, k, r):
-        return self.vk.get(self.root_r(k, r))
+        return self.vk.get(self.root_r(k, canon(r)))
 
     def vkind_w(self, k, r):
-        return self.vk.get(self.find((k, r)))
+        return self.vk.get(self.find((k, canon(r))))
 
     def vread(self, k, op, kind, bcast=False):
-        """A vector operand of kind f / i."""
+        """A vector operand of kind f / i / d (128-bit) or yf / yi / yd (256-bit)."""
         if op.type == X.X86_OP_MEM:
+            if kind.startswith("y"):
+                # AVX2 256-bit VEX memory operands are unaligned; load via _mm256_loadu_* so cl folds them safely.
+                mt = self.opnd(k, op, {"yf": "e004", "yd": "e008", "yi": VT["yi"]}[kind])
+                t = self.vtemp(VT[kind])
+                ld = {"yf": "_mm256_loadu_ps", "yd": "_mm256_loadu_pd", "yi": "_mm256_loadu_si256"}[kind]
+                pc = {"yf": "f", "yd": "d", "yi": "Y"}[kind]
+                self.intrin(k, ld, t, [(mt, pc)])
+                return t
             return self.opnd(k, op, VT[kind])
         if op.type == X.X86_OP_IMM:
             return "%d:1004" % op.imm
-        r = self.md.reg_name(op.reg)
+        r = canon(self.md.reg_name(op.reg))
         have = self.vkind_r(k, r)
-        if have is None and kind == "d":              # a scalar double
+        if have is None and kind in ("d", "yd"):       # a scalar double
             f = "%s:e008" % self.var_read(k, r)
-            t = self.vtemp(VT["d"])
-            self.intrin(k, "_mm_set1_pd" if bcast else "_mm_set_sd", t, [(f, "")])
-            have, tok = "d", t
+            t = self.vtemp(VT[kind])
+            if kind == "yd":
+                self.intrin(k, "_mm256_set1_pd", t, [(f, "")])
+            else:
+                self.intrin(k, "_mm_set1_pd" if bcast else "_mm_set_sd", t, [(f, "")])
+            have, tok = kind, t
         elif have is None:                            # a scalar float (an argument, a call's result)
             f = "%s:e004" % self.var_read(k, r)
-            t = self.vtemp(VT["f"])
-            self.intrin(k, "_mm_set1_ps" if bcast else "_mm_set_ss", t, [(f, "")])
-            have, tok = "f", t
+            if kind.startswith("y"):
+                t = self.vtemp(VT["yf"])
+                self.intrin(k, "_mm256_set1_ps", t, [(f, "")])
+                have, tok = "yf", t
+            else:
+                t = self.vtemp(VT["f"])
+                self.intrin(k, "_mm_set1_ps" if bcast else "_mm_set_ss", t, [(f, "")])
+                have, tok = "f", t
         else:
             tok = "%s:%s" % (self.var_read(k, r), VT[have])
         if have != kind:
-            t = self.vtemp(VT[kind])
-            self.intrin(k, CASTN[(have, kind)], t, [(tok, "")])
-            tok = t
+            if (have, kind) in CASTN:
+                t = self.vtemp(VT[kind])
+                self.intrin(k, CASTN[(have, kind)], t, [(tok, "")])
+                tok = t
+            else:
+                # Two-step width + element-type cast (e.g. yi -> i -> f)
+                mid = have[1:] if have.startswith("y") else ("y" + have)
+                t1 = self.vtemp(VT[mid])
+                self.intrin(k, CASTN[(have, mid)], t1, [(tok, "")])
+                t2 = self.vtemp(VT[kind])
+                self.intrin(k, CASTN[(mid, kind)], t2, [(t1, "")])
+                tok = t2
         return tok
 
     def vwrite(self, k, op, kind, emit_value):
         """Write a vector of kind into register op: emit_value(dst token) emits it; a web of the other kind gets
         a cast."""
-        r = self.md.reg_name(op.reg)
+        r = canon(self.md.reg_name(op.reg))
         have = self.vkind_w(k, r)
         if have is None and kind in ("f", "d"):       # only the low lane is read later: a scalar
             t = self.vtemp(VT[kind])
@@ -1764,7 +2272,14 @@ class Lifter:
             return
         t = self.vtemp(VT[kind])
         emit_value(t)
-        self.intrin(k, CASTN[(kind, have)], d, [(t, "")])
+        if (kind, have) in CASTN:
+            self.intrin(k, CASTN[(kind, have)], d, [(t, "")])
+        else:
+            # Two-step width + element-type cast (e.g. yf -> f -> i)
+            mid = kind[1:] if kind.startswith("y") else ("y" + kind)
+            t1 = self.vtemp(VT[mid])
+            self.intrin(k, CASTN[(kind, mid)], t1, [(t, "")])
+            self.intrin(k, CASTN[(mid, have)], d, [(t1, "")])
 
     def xread(self, k, r, ty):
         """xmm register r read as a scalar of type ty: a vector web gives its low lane."""
@@ -1978,23 +2493,29 @@ class Lifter:
         raise Unsupported("%s on a vector" % m)
 
     def vex_insn(self, k, i):
-        """Lift 128-bit and scalar AVX/AVX2/FMA3 VEX instructions (v* mnemonics only).
-        Tightly scoped so non-AVX SSE/x64 paths are untouched."""
+        """Lift scalar, 128-bit, and 256-bit AVX/AVX2/FMA3 VEX instructions (v* mnemonics only).
+        Tightly scoped so non-AVX SSE/x64 paths are untouched; 512-bit zmm remains fail-closed."""
         m, ops = i.mnemonic, i.operands
         if not m.startswith("v"):
             return False
+        if m == "vzeroupper":
+            return True
         for op in ops:
-            if op.type == X.X86_OP_REG and self.md.reg_name(op.reg).startswith(("ymm", "zmm")):
-                raise Unsupported("256/512-bit VEX %s" % m)
+            if op.type == X.X86_OP_REG and self.md.reg_name(op.reg).startswith("zmm"):
+                raise Unsupported("512-bit VEX %s" % m)
+        is256 = self._is_ymm_insn(i)
+        if is256:
+            return self._vex256_insn(k, i)
         xs = self.xmm_ops(i)
         touch = bool(self.vk) and any((n == 0 and self.vkind_w(k, self.md.reg_name(ops[n].reg))) or
-                                      (n > 0 and (k, self.md.reg_name(ops[n].reg)) in self.reach_defs and
+                                      (n > 0 and (k, canon(self.md.reg_name(ops[n].reg))) in self.reach_defs and
                                        self.vkind_r(k, self.md.reg_name(ops[n].reg))) for n in xs)
-        # 1. Zero idioms: vxorps/vxorpd/vpxor d, s, s
+        # 1. Zero idioms: vxorps/vxorpd/vpxor d, s, s (also covers `vxorps xmmN, xmmN, xmmN` zeroing ymmN)
         if m in ("vxorps", "vxorpd", "vpxor") and len(ops) == 3 and \
                 ops[1].type == X.X86_OP_REG and ops[2].type == X.X86_OP_REG and ops[1].reg == ops[2].reg:
-            if self.vk and self.vkind_w(k, self.md.reg_name(ops[0].reg)):
-                kout = "i" if m == "vpxor" else "d" if m == "vxorpd" else "f"
+            wk = self.vkind_w(k, self.md.reg_name(ops[0].reg)) if self.vk else None
+            if wk:
+                kout = ("y" if wk.startswith("y") else "") + ("i" if m == "vpxor" else "d" if m == "vxorpd" else "f")
                 self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, SETZERO[kout], d, []))
             else:
                 ty = "e008" if m in ("vxorpd", "vpxor") else "e004"
@@ -2124,16 +2645,104 @@ class Lifter:
         # 7. Scalar VEX min/max: vminss/vmaxss/vminsd/vmaxsd
         if m in VEX_SCALAR_MINMAX and len(ops) == 3:
             iname, kind, ty = VEX_SCALAR_MINMAX[m]
-            t1, t2, t3 = self.vtemp(VT[kind]), self.vtemp(VT[kind]), self.vtemp(VT[kind])
-            self.intrin(k, "_mm_set_ss" if kind == "f" else "_mm_set_sd", t1, [(self.opnd(k, ops[1], ty), "")])
-            if ops[2].type == X.X86_OP_MEM:
-                self.intrin(k, "_mm_load_ss" if kind == "f" else "_mm_load_sd", t2, [(self.opnd(k, ops[2], ty), kind)])
+            if touch:
+                a = self.vread(k, ops[1], kind)
+                if ops[2].type == X.X86_OP_MEM:
+                    b = self.vtemp(VT[kind])
+                    self.intrin(k, "_mm_load_ss" if kind == "f" else "_mm_load_sd", b,
+                                [(self.opnd(k, ops[2], ty), kind)])
+                else:
+                    b = self.vread(k, ops[2], kind)
+                self.vwrite(k, ops[0], kind, lambda d: self.intrin(k, iname, d, [(a, ""), (b, "")]))
             else:
-                self.intrin(k, "_mm_set_ss" if kind == "f" else "_mm_set_sd", t2, [(self.opnd(k, ops[2], ty), "")])
-            self.intrin(k, iname, t3, [(t1, ""), (t2, "")])
-            self.intrin(k, "_mm_cvtss_f32" if kind == "f" else "_mm_cvtsd_f64", self.dst(k, ops[0], ty), [(t3, "")])
+                # Pure scalar vminss/vmaxss/vminsd/vmaxsd: IEEE/NaN semantics match (a < b) ? a : b
+                # and (a > b) ? a : b (returning operand 2 on NaN or unordered), avoiding _mm_set_ss zeroing.
+                a, b = self.opnd(k, ops[1], ty), self.opnd(k, ops[2], ty)
+                if ops[2].type == X.X86_OP_MEM and not b.startswith("flit_"):
+                    tb = self.vtemp(ty)
+                    self.emit(k, "OPASSIGN", [tb], [b])
+                    b = tb
+                t = self.temp("9000")
+                self.emit(k, "OPCMP", [t], [a, b])
+                cc = "l" if m.startswith("vmin") else "g"
+                self.emit(k, "OPCMOV", [self.dst(k, ops[0], ty)], [t, a, b], "cc=%s" % cc)
             return True
         raise Unsupported("vex %s" % m)
+
+    def _vex256_insn(self, k, i):
+        """Lift 256-bit ymm AVX/AVX2/FMA3 VEX instructions to `_mm256_*` intrinsics."""
+        m, ops = i.mnemonic, i.operands
+        # 1. 256-bit zero idioms: vxorps/vxorpd/vpxor ymm, ymm, ymm
+        if m in ("vxorps", "vxorpd", "vpxor") and len(ops) == 3 and \
+                ops[1].type == X.X86_OP_REG and ops[2].type == X.X86_OP_REG and ops[1].reg == ops[2].reg:
+            kout = "yi" if m == "vpxor" else "yd" if m == "vxorpd" else "yf"
+            self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, SETZERO[kout], d, []))
+            return True
+        # 2. Broadcast: vbroadcastss/vbroadcastsd ymm, mem/xmm
+        if m in VEX_BCAST_256 and len(ops) == 2 and ops[0].type == X.X86_OP_REG:
+            bmem, bset, kout, ty, pc = VEX_BCAST_256[m]
+            if ops[1].type == X.X86_OP_MEM:
+                mt = self.opnd(k, ops[1], ty)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, bmem, d, [(mt, pc)]))
+            else:
+                sv = self.xread(k, canon(self.md.reg_name(ops[1].reg)), ty)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, bset, d, [(sv, "")]))
+            return True
+        # 3. 256-bit FMA3: v{fmadd,fmsub,fnmadd,fnmsub}{132,213,231}{ps,pd}
+        if m in VEX_FMA_256 and len(ops) == 3:
+            name, perm, kind = VEX_FMA_256[m]
+            args = [self.vread(k, ops[p], kind) for p in perm]
+            self.vwrite(k, ops[0], kind, lambda d: self.intrin(k, name, d, [(a, "") for a in args]))
+            return True
+        # 4. 256-bit packed arithmetic / logic / shifts / shuffles
+        if m in VEX_PACKED_256:
+            name, form, kin, kout = VEX_PACKED_256[m]
+            if form == "bin" and len(ops) == 3:
+                a, b = self.vread(k, ops[1], kin), self.vread(k, ops[2], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), (b, "")]))
+                return True
+            if form == "bini" and len(ops) == 4:
+                a, b = self.vread(k, ops[1], kin), self.vread(k, ops[2], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), (b, ""), ("%d:1004" % ops[3].imm, "")]))
+                return True
+            if form == "un" and len(ops) == 2:
+                a = self.vread(k, ops[1], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, "")]))
+                return True
+            if form == "uni" and len(ops) == 3:
+                a = self.vread(k, ops[1], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), ("%d:1004" % ops[2].imm, "")]))
+                return True
+            if form == "shi" and len(ops) == 3 and ops[2].type == X.X86_OP_IMM:
+                a = self.vread(k, ops[1], kin)
+                self.vwrite(k, ops[0], kout, lambda d: self.intrin(k, name, d, [(a, ""), ("%d:1004" % ops[2].imm, "")]))
+                return True
+        # 5. 256-bit moves: vmovups/vmovaps/vmovupd/vmovapd/vmovdqu/vmovdqa
+        if m in VEX_VEC_MOVES and len(ops) == 2:
+            bm = m[1:]
+            kind = "yi" if bm.startswith("movdq") else "yd" if bm.endswith("pd") else "yf"
+            una = bm in ("movups", "movdqu", "movupd")
+            if ops[0].type == X.X86_OP_REG and ops[1].type == X.X86_OP_REG:
+                have = self.vkind_w(k, self.md.reg_name(ops[0].reg)) or kind
+                a = self.vread(k, ops[1], have)
+                self.vwrite(k, ops[0], have, lambda d: self.emit(k, "OPASSIGN", [d], [a]))
+            elif ops[0].type == X.X86_OP_REG:
+                mty = {"yf": "e004", "yd": "e008", "yi": "1001"}[kind] if una else VT[kind]
+                mt = self.opnd(k, ops[1], mty)
+                pc = {"yf": "f", "yd": "d", "yi": "Y"}[kind]
+                ld = ({"yf": "_mm256_loadu_ps", "yd": "_mm256_loadu_pd", "yi": "_mm256_loadu_si256"} if una else
+                      {"yf": "_mm256_load_ps", "yd": "_mm256_load_pd", "yi": "_mm256_load_si256"})[kind]
+                self.vwrite(k, ops[0], kind, lambda d: self.intrin(k, ld, d, [(mt, pc)]))
+            else:
+                v = self.vread(k, ops[1], kind)
+                mty = {"yf": "e004", "yd": "e008", "yi": "1001"}[kind] if una else VT[kind]
+                mt = self.opnd(k, ops[0], mty)
+                pc = {"yf": "f", "yd": "d", "yi": "Y"}[kind]
+                st = ({"yf": "_mm256_storeu_ps", "yd": "_mm256_storeu_pd", "yi": "_mm256_storeu_si256"} if una else
+                      {"yf": "_mm256_store_ps", "yd": "_mm256_store_pd", "yi": "_mm256_store_si256"})[kind]
+                self.intrin(k, st, None, [(mt, pc), (v, "")])
+            return True
+        raise Unsupported("256-bit VEX %s" % m)
 
     # ---- the driver
     def run(self):
@@ -2143,6 +2752,11 @@ class Lifter:
         self.find_tls()
         pro = self.prologue()
         self.pro = pro
+        self.find_gs_cookie(pro)
+        if self.gs_insns:
+            pro = pro | self.gs_insns
+            self.pro = pro
+            self.reaching()
         self.find_out_slots()
         self.find_frame_region()
         # what the function reads of its own arguments (before the bodies are lifted: arity of tail calls)
@@ -2212,6 +2826,8 @@ class Lifter:
         # pass 1: decide call arguments and returns (which maybe-reads are real), then the webs
         self.call_toks = {}
         for k, i in enumerate(self.ins):
+            if k in self.gs_insns:
+                continue
             if i.mnemonic == "call" or self.is_tailjmp(i):
                 self.call_toks[k] = None
         self.decide_calls()
@@ -2253,21 +2869,60 @@ class Lifter:
         for k in self.call_toks:
             self.call_args(k, tail=self.ins[k].mnemonic == "jmp", decide=True)
 
+    def _is_vex_packed_consumed(self, d):
+        """True when an xmm0 def d=(kd, 'xmm0') is a 128-bit VEX packed scratch already consumed by a real
+        non-ret instruction (e.g. a store or subsequent packed op), not a scalar float/double return value."""
+        kd, r = d
+        if not isinstance(kd, int):
+            return False
+        i = self.ins[kd]
+        if self._is_ymm_insn(i):
+            return False
+        m, ops = i.mnemonic, i.operands
+        is_zero = m in ("vxorps", "vxorpd", "vpxor") and len(ops) == 3 and \
+            ops[1].type == X.X86_OP_REG and ops[2].type == X.X86_OP_REG and ops[1].reg == ops[2].reg
+        is_packed = (m in VEX_PACKED and not is_zero) or (m in VEX_FMA and not VEX_FMA[m][3]) or \
+            (m in VEX_VEC_MOVES and any(op.type == X.X86_OP_MEM and op.size == 16 for op in ops))
+        if not is_packed and not is_zero:
+            return False
+        users = [kk for (kk, rr), ds in self.reach_defs.items()
+                 if rr == r and d in ds and isinstance(kk, int) and not self.is_ret(self.ins[kk])
+                 and r in self.acc[kk][0]]
+        if not users:
+            return False
+        if is_zero:
+            return all(self.ins[kk].mnemonic in VEX_PACKED or
+                       (self.ins[kk].mnemonic in VEX_FMA and not VEX_FMA[self.ins[kk].mnemonic][3]) or
+                       (self.ins[kk].mnemonic in VEX_VEC_MOVES and
+                        any(op.type == X.X86_OP_MEM and op.size == 16 for op in self.ins[kk].operands))
+                       for kk in users)
+        return True
+
     def decide_ret(self):
         """rax / xmm0 at a ret is the return value when every path writes it in this function (a call's result
         counts: `call f; ret` is `return f()` when some other ret returns a value of its own)."""
         rets = [k for k, i in enumerate(self.ins) if self.is_ret(i)]
         tails = [k for k in self.call_toks if self.ins[k].mnemonic == "jmp"]
-        own = lambda k, r: any(d[0] not in ("entry", "undef") and self.ins[d[0]].mnemonic != "call"
+        has_vzu_before = lambda d0, rk: any(self.ins[j].mnemonic == "vzeroupper" for j in range(d0 + 1, rk))
+        own = lambda k, r: any(d[0] not in ("entry", "undef") and self.ins[d[0]].mnemonic != "call" and
+                               not (r == "xmm0" and self._is_ymm_insn(self.ins[d[0]]) and has_vzu_before(d[0], k))
                                for d in self.reach_defs.get((k, r), set()))
         any_x = any(own(k, "xmm0") for k in rets)
         any_r = any(own(k, "rax") for k in rets)
+        self.ret_xmm_alt = False
+        if any_x and not any_r and rets:
+            xdefs = [d for k in rets for d in self.reach_defs.get((k, "xmm0"), set())
+                     if d[0] not in ("entry", "undef") and self.ins[d[0]].mnemonic != "call" and
+                     not (self._is_ymm_insn(self.ins[d[0]]) and has_vzu_before(d[0], k))]
+            if xdefs and all(self._is_vex_packed_consumed(d) for d in xdefs):
+                any_x = False
+                self.ret_xmm_alt = True
         self.ret_reg = "xmm0" if any_x and not any_r else "rax" if any_r else None
         self.ret_both = any_x and any_r
         # ambiguous: rax left over from a call on some path, or own defs that are read elsewhere too
         clob = any(any(d[0] not in ("entry", "undef") and self.ins[d[0]].mnemonic == "call"
                        for d in self.reach_defs.get((k, "rax"), set())) for k in rets) or bool(tails)
-        self.ret_ambiguous = clob or self.ret_reg is not None
+        self.ret_ambiguous = clob or self.ret_reg is not None or self.ret_xmm_alt
         mode = self.opts.get("ret")
         if mode == "void":
             self.ret_reg = None
@@ -2645,9 +3300,15 @@ class Lifter:
                             self.emit(k, "OPRET", [], ["%s:%s" % (self.var_read(k, "rax"), w)])
                     elif self.ret_reg == "xmm0":
                         self.value_ret = True
-                        t = self.xmm_ty_at(k, "xmm0")
-                        self.float_ret = t
-                        self.emit(k, "OPRET", [], [self.xread(k, "xmm0", t)])
+                        vk = self.vkind_r(k, "xmm0") if self.vk else None
+                        if vk and vk.startswith("y"):
+                            t = VT[vk]
+                            self.float_ret = t
+                            self.emit(k, "OPRET", [], ["%s:%s" % (self.var_read(k, "xmm0"), t)])
+                        else:
+                            t = self.xmm_ty_at(k, "xmm0")
+                            self.float_ret = t
+                            self.emit(k, "OPRET", [], [self.xread(k, "xmm0", t)])
                     else:
                         self.emit(k, "OPRET", [], [])
                     continue
@@ -2826,10 +3487,20 @@ class Lifter:
                         continue
                     a = self.opnd(k, ops[0])
                     b2 = self.opnd(k, ops[1]) if len(ops) > 1 else "1:1004"
+                    if m == "sub" and ops[0].type == X.X86_OP_REG and ops[0].size == 4 and len(ops) > 1 and \
+                            ops[1].type == X.X86_OP_IMM:
+                        dn, dty = d.rsplit(":", 1)
+                        an = a.rsplit(":", 1)[0]
+                        if dn == an and dty == "2004" and dn.startswith("_a") and dn[2:].isdigit() and \
+                                self.args_read.get(int(dn[2:])) == "1004":
+                            d = dn + ":1004"
+                            a = an + ":1004"
                     if m in ("shl", "shr", "sar") and len(ops) > 1 and ops[1].type == X.X86_OP_REG:
                         b2 = "%s:1004" % self.var_read(k, "rcx")    # a C shift count is an int (cl)
                     self.emit(k, ARITH[m], [d], [a, b2])
-                    flags = (d, "0:%s" % d.rsplit(":", 1)[1], "i")
+                    flk = "andb" if (m == "and" and ops[0].type == X.X86_OP_REG and ops[0].size == 1 and
+                                     len(ops) > 1 and ops[1].type == X.X86_OP_IMM) else "i"
+                    flags = (d, "0:%s" % d.rsplit(":", 1)[1], flk)
                     if m in ("sub",) and a.rsplit(":", 1)[0] != d.rsplit(":", 1)[0]:
                         flags = (a, b2, "i")
                     continue
@@ -2940,8 +3611,11 @@ class Lifter:
                             d = d.rsplit(":", 1)[0] + ":2004"
                         self.emit(k, "OPSETCC", [d], [t], "cc=%s" % cc)
                     else:
+                        note = "cc=%s" % cc
+                        if fl == "andb" and cc in ("e", "ne") and not self.opts.get("noandcmov"):
+                            note += " ifform=1"
                         self.emit(k, "OPCMOV", [self.dst(k, ops[0])], [t, self.opnd(k, ops[1]), self.opnd(k, ops[0])],
-                                  "cc=%s" % cc)
+                                  note)
                     continue
                 if m.startswith("set") or m.startswith("cmov"):
                     raise Unsupported("condition %s" % m)
@@ -3653,6 +4327,9 @@ def make_emitter(il, params, ret):
     il2c.CTYPE.setdefault("a016", "__m128")
     il2c.CTYPE.setdefault("b016", "__m128i")
     il2c.CTYPE.setdefault("c016", "__m128d")
+    il2c.CTYPE.setdefault("a032", "__m256")
+    il2c.CTYPE.setdefault("b032", "__m256i")
+    il2c.CTYPE.setdefault("c032", "__m256d")
     CTYPE, strip_reg = il2c.CTYPE, il2c.strip_reg
 
     class E(il2c.Emitter):
@@ -3660,7 +4337,9 @@ def make_emitter(il, params, ret):
             super().__init__(il, params, ret, False)
             self.gl = set()
             self.gl16 = set()                 # globals read / written as a 16-byte vector: declared aligned
+            self.gl32 = set()                 # globals read / written as a 32-byte vector: declared aligned
             self.calls = {}                   # va -> {"sigs": set of param tuples, "ret": type or None}
+            self.call_vas = []                # [(callee_va_or_None, insn_va_or_None), ...] in emission order
             self.argty = {}
             self.intrin = False
             self.tls = set()
@@ -3670,7 +4349,8 @@ def make_emitter(il, params, ret):
                     self.decl["lframe"] = "struct { __int64 q[%d]; }" % ((n + 7) // 8)
             # one declaration per variable, of its widest type: a narrower write converts (a 32-bit write
             # zero-extends), never `*(T*)&v`, which would take the variable's address and give it a stack home
-            rank = ["2001", "1001", "2002", "1002", "1004", "2004", "e004", "e008", "1008", "a016", "b016", "c016"]
+            rank = ["2001", "1001", "2002", "1002", "1004", "2004", "e004", "e008", "1008",
+                    "a016", "b016", "c016", "a032", "b032", "c032"]
             wide, addr_only = {}, {}
             for l in il:
                 amp = " s0=&" in l or "; s0=&" in l
@@ -3714,6 +4394,8 @@ def make_emitter(il, params, ret):
                 self.gl.add(va)
                 if ty in ("a016", "b016", "c016") and va % 16 == 0:
                     self.gl16.add(va)
+                if ty in ("a032", "b032", "c032") and va % 32 == 0:
+                    self.gl32.add(va)
                 return "(%s)(*(%s*)g_%x)" % (CTYPE.get(ty, "int"), CTYPE.get(ty, "int"), va)
             return super().var(n, ty)
 
@@ -3726,6 +4408,8 @@ def make_emitter(il, params, ret):
                     self.gl.add(va)
                     if m.group(2) in ("a016", "b016", "c016") and va % 16 == 0:
                         self.gl16.add(va)
+                    if m.group(2) in ("a032", "b032", "c032") and va % 32 == 0:
+                        self.gl32.add(va)
                     return "*(%s*)g_%x" % (CTYPE.get(m.group(2), "int"), va)
                 mt = re.match(r"^\?gt_([0-9a-f]+)@@3HA$", m.group(1))
                 if mt:
@@ -3772,8 +4456,11 @@ def make_emitter(il, params, ret):
             if line["notes"].get("s0") == "&" and t.startswith("["):
                 return "(%s)&%s" % (CTYPE.get(want, "__int64"), self.mem(t))
             if line["notes"].get("s0") == "&" and t.startswith("?g_"):
-                va = self.gva(t.rsplit(":", 1)[0])
+                gname, _, gty = t.rpartition(":")
+                va = self.gva(gname)
                 self.gl.add(va)
+                if gty in ("a032", "b032", "c032") and va % 32 == 0:
+                    self.gl32.add(va)
                 return "(%s)g_%x" % (CTYPE.get(want, "__int64"), va)
             if line["notes"].get("s0") == "&" and re.match(r"^_(?:a|l|lh)\d+(?:_\d+|v)?:", t):
                 n = t.rsplit(":", 1)[0]
@@ -3809,9 +4496,28 @@ def make_emitter(il, params, ret):
                 dt = self.ty(L["dsts"][0])
                 if L["op"] == "OPSETCC":
                     return "%s = (%s)(%s);" % (self.lvalue(L["dsts"][0]), CTYPE.get(dt, "int"), cond)
-                return "%s = (%s)((%s) ? %s : %s);" % (self.lvalue(L["dsts"][0]), CTYPE.get(dt, "int"), cond,
-                                                       self.rvalue(L["srcs"][1], L, dt),
-                                                       self.rvalue(L["srcs"][2], L, dt))
+                lv = self.lvalue(L["dsts"][0])
+                dtc = CTYPE.get(dt, "int")
+                alt_e = self.rvalue(L["srcs"][1], L, dt)
+                cur_e = self.rvalue(L["srcs"][2], L, dt)
+                if L["notes"].get("ifform") and cc in ("e", "ne"):
+                    dn = strip_reg(L["dsts"][0]).rsplit(":", 1)[0]
+
+                    def _aliases(tok):
+                        t = strip_reg(tok).rsplit(":", 1)[0]
+                        if t == dn:
+                            return True
+                        return "[" in t and bool(re.search(r"(?<![\w?@$])%s(?=:)" % re.escape(dn), t))
+
+                    ae, be = self.rvalue(a, LC, want), self.rvalue(b, LC, want)
+                    if cc == "e":
+                        if not (_aliases(L["srcs"][2]) or _aliases(a) or _aliases(b)):
+                            return "%s = (%s)(%s); if (%s != %s) %s = (%s)(%s);" % (
+                                lv, dtc, alt_e, ae, be, lv, dtc, cur_e)
+                    elif not (_aliases(L["srcs"][1]) or _aliases(a) or _aliases(b)):
+                        return "%s = (%s)(%s); if (%s != %s) %s = (%s)(%s);" % (
+                            lv, dtc, cur_e, ae, be, lv, dtc, alt_e)
+                return "%s = (%s)((%s) ? %s : %s);" % (lv, dtc, cond, alt_e, cur_e)
             if L["op"] == "OPSWITCH":
                 idx = self.rvalue(L["srcs"][0], L, "1004" if L["srcs"][0].endswith(":1004") else "2004")
                 cases = [c.split(":") for c in L["notes"]["sw"].split(",")]
@@ -3829,9 +4535,19 @@ def make_emitter(il, params, ret):
         def body(self):
             orig = self.stmt
             pending = []
+            self.call_vas = []
 
             def stmt2(L):
                 r = orig(L)
+                if L.get("op") == "OPCALL" and isinstance(r, str) and r:
+                    toks = L["text"].split()
+                    try:
+                        insn_va = int(toks[1], 16) if len(toks) > 1 else None
+                    except (ValueError, TypeError):
+                        insn_va = None
+                    mc = re.search(r"FUN_([0-9a-f]+)\(", r)
+                    callee_va = int(mc.group(1), 16) if mc else None
+                    self.call_vas.append((callee_va, insn_va))
                 if MARKS and isinstance(r, str) and r and "\n" not in r:
                     r = r + "  //@" + L["text"].split()[1]       # the instruction it came from (lsearch64)
                 if isinstance(r, tuple) and r[0] == "switch":
@@ -3898,8 +4614,9 @@ def make_emitter(il, params, ret):
                 pc = dict((x[:-1], x[-1]) for x in L["notes"].get("pc", "").split(",") if x)
                 av = []
                 for n, a in enumerate(argv):
-                    c = {"f": "float*", "i": "__m128i*", "m": "__m128*", "d": "double*", "b": "unsigned char*",
-                         "w": "unsigned short*", "l": "unsigned long*", "q": "unsigned __int64*", "Q": "__int64*"}.get(pc.get(str(n)))
+                    c = {"f": "float*", "i": "__m128i*", "m": "__m128*", "d": "double*", "Y": "__m256i*",
+                         "M": "__m256*", "D": "__m256d*", "b": "unsigned char*", "w": "unsigned short*",
+                         "l": "unsigned long*", "q": "unsigned __int64*", "Q": "__int64*"}.get(pc.get(str(n)))
                     av.append("(%s)(%s)" % (c, a) if c else a)
                 mns = re.match(r"^newsize(\d+)$", nm)
                 if mns:
@@ -3995,7 +4712,8 @@ def make_emitter(il, params, ret):
 
 
 CT = {"e004": "float", "e008": "double", "1008": "__int64", "1004": "int", "2004": "unsigned int",
-      "2001": "unsigned char", "1001": "signed char", "2002": "unsigned short", "1002": "short"}
+      "2001": "unsigned char", "1001": "signed char", "2002": "unsigned short", "1002": "short",
+      "a032": "__m256", "b032": "__m256i", "c032": "__m256d"}
 
 
 RV_SIZES = {"__int64": 8, "unsigned __int64": 8, "int": 4, "unsigned int": 4}
@@ -4429,7 +5147,7 @@ def drop_unused_decls(text, va):
     out = []
     for ln in body.split("\n"):
         d = re.match(r"^    [\w ]+ (\w+);$", ln)
-        if d and len(re.findall(r"\b%s\b" % re.escape(d.group(1)), body)) == 1:
+        if d and not ln.lstrip().startswith("EhObj") and len(re.findall(r"\b%s\b" % re.escape(d.group(1)), body)) == 1:
             continue
         out.append(ln)
     return text[:m.end()] + "\n".join(out)
@@ -4480,6 +5198,216 @@ def float_negs(text):
             return m.group(0)
         return "%s %s %s) {" % (a, {"<=": ">", "<": ">="}[m.group(2)], m.group(3))
     return FNEG.sub(rep, text)
+
+
+TAIL_ASSIGN = re.compile(r"^(\s*)(v\d+) = \((double|float)\)\((.+)\);$")
+TAIL_BIN = re.compile(r"^(v\d+) ([+\-*/]) (v\d+)$")
+TAIL_RET = re.compile(r"^(\s*)return \((double|float)\)\((v\d+)\);$")
+TAIL_PCOPY = re.compile(r"^    (v\d+) = \((double|float)\)\(\(\2\)\((a\d+)\)\);$")
+TAIL_NUM = re.compile(r"(?:\b\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[fF]?\b")
+TAIL_CF = re.compile(r"\b(?:if|else|while|for|goto|switch|return)\b|^\s*\w+:")
+
+
+def factor_common_float_tail(text):
+    """Factor an identical pure scalar float/double return tail duplicated across both arms of a top-level
+    `if (...) { ... return ...; } ... return ...;` diamond back into a single post-branch join.
+    Strictly preserves IEEE 754 NaN payload, signed-zero, and operand-order semantics (never commutes ops,
+    never widens/narrows types, and requires pure pre-branch expressions with zero mutation or aliasing)."""
+    lines = text.split("\n")
+    sig_idx = None
+    for idx, ln in enumerate(lines):
+        if re.match(r"^(?:double|float) FUN_[0-9a-f]+\([^\n]*\)$", ln) and idx + 1 < len(lines) and lines[idx + 1] == "{":
+            sig_idx = idx
+            break
+    if sig_idx is None:
+        return text
+    sig_m = re.match(r"^(double|float) FUN_[0-9a-f]+\((.*)\)$", lines[sig_idx])
+    if not sig_m:
+        return text
+    ret_ty = sig_m.group(1)
+    param_types = {}
+    for part in sig_m.group(2).split(","):
+        pm = re.match(r"^\s*(double|float)\s+(a\d+)\s*$", part)
+        if pm:
+            param_types[pm.group(2)] = pm.group(1)
+
+    end_idx = len(lines) - 1
+    while end_idx > sig_idx + 1 and not lines[end_idx].strip():
+        end_idx -= 1
+    if lines[end_idx] != "}":
+        return text
+
+    if_idx = close_idx = None
+    for idx in range(sig_idx + 2, end_idx):
+        ln = lines[idx]
+        if ln.startswith("    if (") and ln.endswith(") {"):
+            depth = 1
+            for j in range(idx + 1, end_idx):
+                depth += lines[j].count("{") - lines[j].count("}")
+                if depth == 0:
+                    if lines[j] == "    }":
+                        if_idx, close_idx = idx, j
+                    break
+            break
+    if if_idx is None or close_idx is None:
+        return text
+
+    pre_lines = lines[sig_idx + 2:if_idx]
+    arm1 = lines[if_idx + 1:close_idx]
+    arm2 = lines[close_idx + 1:end_idx]
+    if len(arm1) < 3 or len(arm2) < 3:
+        return text
+    if any(TAIL_CF.search(l) for l in pre_lines + arm1[:-1] + arm2[:-1]):
+        return text
+
+    m1_t = TAIL_ASSIGN.match(arm1[-3])
+    m1_r = TAIL_ASSIGN.match(arm1[-2])
+    m1_ret = TAIL_RET.match(arm1[-1])
+    m2_t = TAIL_ASSIGN.match(arm2[-3])
+    m2_r = TAIL_ASSIGN.match(arm2[-2])
+    m2_ret = TAIL_RET.match(arm2[-1])
+    if not all((m1_t, m1_r, m1_ret, m2_t, m2_r, m2_ret)):
+        return text
+
+    ty = m1_t.group(3)
+    if ty != ret_ty:
+        return text
+    if not (m1_r.group(3) == m1_ret.group(2) == m2_t.group(3) == m2_r.group(3) == m2_ret.group(2) == ty):
+        return text
+
+    body_text = "\n".join(lines[sig_idx + 2:end_idx])
+    decl_types = {}
+    for l in pre_lines:
+        dm = re.match(r"^    (double|float) (v\d+);$", l)
+        if dm:
+            decl_types[dm.group(2)] = dm.group(1)
+
+    typed_vars = {v for v, t in decl_types.items() if t == ty}
+    typed_params = {a for a, t in param_types.items() if t == ty}
+
+    def is_mutated_in(var, text_chunk):
+        if re.search(r"\b%s\s*(?:=(?!=)|[+\-*/&|^]=|\+\+|--)" % var, text_chunk):
+            return True
+        return bool(re.search(r"(?:\+\+|--)\s*%s\b" % var, text_chunk))
+
+    def is_addr_taken(var, text_chunk):
+        return bool(re.search(r"&\s*%s\b" % var, text_chunk))
+
+    # Normalize only immutable pre-branch parameter-copy aliases: `    vK = (T)((T)(aM));`
+    aliases = {}
+    for l in pre_lines:
+        mc = TAIL_PCOPY.match(l)
+        if not mc:
+            continue
+        vk, ty_c, am = mc.group(1), mc.group(2), mc.group(3)
+        if ty_c != ty or vk not in typed_vars or am not in typed_params:
+            continue
+        if len(re.findall(r"\b%s\s*(?:=(?!=)|[+\-*/&|^]=|\+\+|--)" % vk, body_text)) == 1 and \
+                not re.search(r"(?:\+\+|--)\s*%s\b" % vk, body_text) and \
+                not is_mutated_in(am, body_text) and \
+                not is_addr_taken(vk, body_text) and not is_addr_taken(am, body_text):
+            aliases[vk] = "(%s)(%s)" % (ty_c, am)
+
+    def norm_expr(e):
+        for vk, rep in aliases.items():
+            e = re.sub(r"\b%s\b" % vk, rep, e)
+        return e
+
+    def is_pure_float_expr(e):
+        if not re.match(r"^[a-zA-Z0-9_() .+\-*/]+$", e):
+            return False
+        if re.search(r"[a-zA-Z_]\w*\s*\(", e):
+            return False
+        if re.search(r"(?:^|[(+\-*/])\s*\*|\*\s*\)", e):
+            return False
+        d = 0
+        for ch in e:
+            if ch == "(":
+                d += 1
+            elif ch == ")":
+                d -= 1
+                if d < 0:
+                    return False
+        if d != 0:
+            return False
+        stripped = TAIL_NUM.sub("", e)
+        idents = re.findall(r"\b[a-zA-Z_]\w*\b", stripped)
+        allowed = {ty} | typed_vars | typed_params
+        return all(tok in allowed for tok in idents)
+
+    t1, expr1 = m1_t.group(2), m1_t.group(4)
+    t2, expr2 = m2_t.group(2), m2_t.group(4)
+    r1, r1_rhs = m1_r.group(2), m1_r.group(4)
+    r2, r2_rhs = m2_r.group(2), m2_r.group(4)
+    if m1_ret.group(3) != r1 or m2_ret.group(3) != r2:
+        return text
+    if not ({t1, t2, r1, r2} <= typed_vars):
+        return text
+
+    norm1, norm2 = norm_expr(expr1), norm_expr(expr2)
+    if norm1 != norm2 or not is_pure_float_expr(expr1) or not is_pure_float_expr(expr2) or not is_pure_float_expr(norm1):
+        return text
+    chosen_expr = expr1 if expr1 == expr2 else norm1
+
+    b1 = TAIL_BIN.match(r1_rhs)
+    b2 = TAIL_BIN.match(r2_rhs)
+    if not b1 or not b2 or b1.group(2) != b2.group(2):
+        return text
+    op = b1.group(2)
+    if b1.group(1) == t1 and b2.group(1) == t2:
+        pos = "left"
+        q1, q2 = b1.group(3), b2.group(3)
+    elif b1.group(3) == t1 and b2.group(3) == t2:
+        pos = "right"
+        q1, q2 = b1.group(1), b2.group(1)
+    else:
+        return text
+    if q1 not in typed_vars or q2 not in typed_vars:
+        return text
+
+    tail_tmps = {t1, t2, r1, r2}
+    if ({t1, t2} & {r1, r2}) or (tail_tmps & {q1, q2}):
+        return text
+    if any(re.search(r"\b%s\b" % tmp, chosen_expr) for tmp in tail_tmps):
+        return text
+    non_decl_pre = [l for l in pre_lines if not re.match(r"^    (?:double|float) v\d+;$", l)]
+    other_text = "\n".join(non_decl_pre + [lines[if_idx]] + arm1[:-3] + arm2[:-3])
+    if any(re.search(r"\b%s\b" % tmp, other_text) for tmp in tail_tmps):
+        return text
+
+    expr_vars = set(re.findall(r"\b(?:v\d+|a\d+)\b", chosen_expr))
+    arms_text = "\n".join(arm1 + arm2)
+    pre_text = "\n".join(non_decl_pre)
+    for ev in expr_vars:
+        if is_mutated_in(ev, arms_text) or is_addr_taken(ev, body_text):
+            return text
+        if ev.startswith("v") and not re.search(r"\b%s\s*=" % ev, pre_text):
+            return text
+
+    if q1 not in expr_vars and not is_addr_taken(q1, body_text):
+        join_var = q1
+    else:
+        join_var = next((v for v in (r2, t2) if v not in (t1, r1)), None)
+        if join_var is None:
+            return text
+
+    new_arm1 = list(arm1[:-3])
+    if q1 != join_var:
+        new_arm1.append("        %s = (%s)(%s);" % (join_var, ty, q1))
+    new_arm2 = ["    " + l for l in arm2[:-3]]
+    if q2 != join_var:
+        new_arm2.append("        %s = (%s)(%s);" % (join_var, ty, q2))
+    joined_rhs = "%s %s %s" % (t1, op, join_var) if pos == "left" else "%s %s %s" % (join_var, op, t1)
+    tail = [
+        "    %s = (%s)(%s);" % (t1, ty, chosen_expr),
+        "    %s = (%s)(%s);" % (r1, ty, joined_rhs),
+        "    return (%s)(%s);" % (ty, r1),
+    ]
+    new_lines = lines[:if_idx + 1] + new_arm1 + ["    } else {"] + new_arm2 + ["    }"] + tail + lines[end_idx:]
+    out = "\n".join(new_lines)
+    for dead in ({t2, r2} - {t1, r1, join_var}):
+        out = re.sub(r"^    %s %s;\n" % (ty, dead), "", out, flags=re.M)
+    return out
 
 
 PREDEC = re.compile(r"^(\s*)\*\((int|__int64|short|char)\*\)(\(\(char\*\)\(\w+\)(?: \+ \d+)?\)) ([-+])= \(\2\)1;\n"
@@ -4623,7 +5551,7 @@ def variants(img, va, size):
     seen.add(text)
     alts = []
     rets = [{"ret": "void"}] if lf.ret_reg else [{"ret": "rax"}]
-    if getattr(lf, "ret_both", False):
+    if getattr(lf, "ret_both", False) or getattr(lf, "ret_xmm_alt", False):
         rets.append({"ret": "xmm0"})
     frames = [{"frame": "wide"}] if lf.frame_region else []
     alts = rets + frames + [dict(r, **f) for r in rets for f in frames]
@@ -4685,7 +5613,9 @@ def variants(img, va, size):
         alts = alts + [dict(a, joinrel=1) for a in [{}] + alts]   # a kept xadd release: the join's release per arm
     alts += [{"layout": "dupret"}, {"layout": "gotos"}]   # early returns copied / no structuring: the best of
     # 4 readings in 7% of 590 fo4 near-misses (best edits -0.8%, no match); last, so a --vs 4 bench skips them
-    if lf.eh_help is not None:                   # the game has a C++ exception frame here: only an EH body can match
+    if (lf.eh_help is not None or lf.is_eh()) and not getattr(lf, "eh_raii_applied", False):
+        # C++ exception frame (FH3 UnwindHelp or VS2019+ FH4 FuncInfo4) where RAII reconstruction did not apply:
+        # fallback to try/catch wrap
         alts = [dict(a, eh=m) for m in ("try", "swallow") for a in [{}] + alts]
         out, seen = [], set()
     for o in alts:
@@ -4761,6 +5691,1580 @@ def eh_wrap(body, mode, ret):
     return "\n".join(lines[:k] + ["    try {"] + inner + tail + ["}"])
 
 
+EH_TSIZE = {"unsigned char": 1, "char": 1, "signed char": 1, "unsigned short": 2, "short": 2,
+            "int": 4, "unsigned int": 4, "float": 4, "__int64": 8, "unsigned __int64": 8, "double": 8}
+
+_RE_LFRAME_TOK = re.compile(
+    r"(?P<deref>\*\((?P<dty>[\w ]+)\*\)\(\(char\*\)\(\(__int64\)&lframe\)(?: \+ (?P<doff>\d+))?\))"
+    r"|(?P<idx>\*\((?P<ity>[\w ]+)\*\)\(\(char\*\)\(\(__int64\)&lframe\) \+ (?P<iexpr>[^;)]+?)\))"
+    r"|(?P<lea>\(__int64\)&lframe(?: \+ \(__int64\)(?P<loff>\d+))?)"
+)
+
+
+def _eh_scalar_fields(size):
+    """Non-array scalar fields totaling `size` bytes with exact MSVC x64 sizeof (no array members so /GS
+    never misclassifies <= 8 B RAII structs as GS buffers)."""
+    align = size & -size
+    if align > 8:
+        align = 8
+    cty = {8: "__int64", 4: "int", 2: "unsigned short", 1: "unsigned char"}[align]
+    return " ".join("%s _f%d;" % (cty, i) for i in range(size // align))
+
+
+def _eh_strip_expr(expr):
+    """Strip balanced outer parentheses and leading pointer/integer casts."""
+    s = expr.strip()
+    while True:
+        prev = s
+        if s.startswith("(") and s.endswith(")"):
+            d, ok = 0, True
+            for k, ch in enumerate(s):
+                d += (ch == "(") - (ch == ")")
+                if d == 0 and k + 1 < len(s):
+                    ok = False
+                    break
+            if ok and d == 0:
+                s = s[1:-1].strip()
+                continue
+        m = re.match(r"^\((?:__int64|unsigned __int64|char\*|void\*)\)\s*(.+)$", s)
+        if m:
+            s = m.group(1).strip()
+            continue
+        if s == prev:
+            break
+    return s
+
+
+def _eh_parse_direct_addr(expr, fr_lo):
+    """Parse a direct address expression `&lframe [+ N]` or `&v_lhN` -> ('frame', fo) / ('argval', n) / None."""
+    s = _eh_strip_expr(expr)
+    if fr_lo is not None:
+        m = re.match(r"^&lframe(?:\s*\+\s*(?:\(__int64\))?(\d+))?$", s)
+        if m:
+            return ("frame", fr_lo + int(m.group(1) or 0))
+    m = re.match(r"^&v_lh(\d+)(?:\s*\+\s*(?:\(__int64\))?0)?$", s)
+    if m:
+        return ("argval", int(m.group(1)))
+    return None
+
+
+def _eh_intervals_overlap(a0, a1, b0, b1):
+    return a0 < b1 and b0 < a1
+
+
+_EH_CFG_MAX_INSNS = 128
+_EH_CFG_MAX_NO_PDATA_BYTES = 256
+_EH_CFG_MAX_PDATA_BYTES = 4096
+_EH_CFG_MAX_TAIL_EXITS = 4
+_EH_CFG_FORBIDDEN_MNEMS = frozenset((
+    "call", "lcall", "syscall", "sysenter", "int", "int1", "into",
+    "ud2", "ud0", "ud1", "hlt", "icebp", "retf", "iret", "iretd",
+    "iretq", "sysret", "sysexit", "xabort",
+))
+_EH_CFG_COND_MNEMS = frozenset((
+    "ja", "jae", "jb", "jbe", "jc", "je", "jg", "jge", "jl", "jle",
+    "jna", "jnae", "jnb", "jnbe", "jnc", "jne", "jng", "jnge", "jnl",
+    "jnle", "jno", "jnp", "jns", "jnz", "jo", "jp", "jpe", "jpo",
+    "js", "jz",
+    "jcxz", "jecxz", "jrcxz",
+    "loop", "loope", "loopz", "loopne", "loopnz",
+))
+
+
+def _eh_pdata_index(img):
+    """Return (pdata_dict, sorted_begins, sorted_ends), memoized safely on img._eh_pdata_idx."""
+    idx = getattr(img, "_eh_pdata_idx", None)
+    if idx is not None:
+        return idx
+    import ehinfo64
+    pd = ehinfo64.pdata(img)
+    items = sorted(
+        (b, e) for b, (e, _u) in pd.items()
+        if isinstance(b, int) and not isinstance(b, bool)
+        and isinstance(e, int) and not isinstance(e, bool)
+        and e > b
+    )
+    begins = [b for b, _e in items]
+    ends = [e for _b, e in items]
+    idx = (pd, begins, ends)
+    try:
+        img._eh_pdata_idx = idx
+    except Exception:
+        pass
+    return idx
+
+
+def _eh_resolve_callee_region(img, target_va):
+    """Resolve and validate the executable byte region for callee entry `target_va`.
+    Rejects non-exec/out-of-bounds targets, mid-.pdata entries, EH handlers, and chained unwind."""
+    pe = getattr(img, "pe", None)
+    base = getattr(img, "base", None)
+    if (pe is None or not isinstance(base, int) or isinstance(base, bool)
+            or not isinstance(target_va, int) or isinstance(target_va, bool)
+            or target_va <= base):
+        return False, "opaque_invalid_target"
+
+    rva = target_va - base
+    sec = None
+    try:
+        for s in pe.sections:
+            if s.VirtualAddress <= rva < s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData):
+                sec = s
+                break
+    except Exception:
+        return False, "opaque_section_error"
+    if sec is None or not (sec.Characteristics & 0x20000000):
+        return False, "opaque_non_exec"
+
+    sec_raw_end = base + sec.VirtualAddress + sec.SizeOfRawData
+    if target_va >= sec_raw_end:
+        return False, "opaque_size_out_of_bounds"
+
+    try:
+        pd, begins, ends = _eh_pdata_index(img)
+    except Exception:
+        return False, "opaque_pdata_error"
+
+    pos = bisect.bisect_right(begins, target_va)
+    if pos > 0 and begins[pos - 1] < target_va < ends[pos - 1]:
+        return False, "opaque_mid_pdata_entry"
+
+    in_pdata = target_va in pd
+    if in_pdata:
+        try:
+            import ehinfo64
+            end_va, uva = pd[target_va]
+            flags, _plen, _codes, _freg, _foff, hva, _hdata, chain = ehinfo64.unwind(img, uva)
+        except Exception:
+            return False, "opaque_unwind_error"
+        if chain is not None:
+            return False, "opaque_chained_unwind"
+        if hva is not None or (flags & 0x3):
+            return False, "opaque_has_eh_handler"
+        if (not isinstance(end_va, int) or isinstance(end_va, bool)
+                or end_va <= target_va or end_va > sec_raw_end):
+            return False, "opaque_size_out_of_bounds"
+        fn_end = end_va
+        fn_size = fn_end - target_va
+        if fn_size <= 0 or fn_size > _EH_CFG_MAX_PDATA_BYTES:
+            return False, "opaque_size_out_of_bounds"
+    else:
+        next_pdata_begin = begins[pos] if pos < len(begins) else sec_raw_end
+        fn_end = min(target_va + _EH_CFG_MAX_NO_PDATA_BYTES, sec_raw_end, next_pdata_begin)
+        fn_size = fn_end - target_va
+        if fn_size <= 0 or fn_size > _EH_CFG_MAX_NO_PDATA_BYTES:
+            return False, "opaque_size_out_of_bounds"
+
+    try:
+        raw = img.read(target_va, fn_size)
+    except Exception:
+        return False, "opaque_read_error"
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) != fn_size:
+        return False, "opaque_read_short"
+
+    return True, (in_pdata, fn_end, bytes(raw))
+
+
+def _eh_verify_nothrow_cfg(img, target_va, max_tail_hops=1, _visiting=None):
+    """Bounded CFG reachability verifier (Q3b) for binary-only nothrow callee proof.
+    Every reachable path from target_va must be call-free, trap-free, indirect-jump-free,
+    external-jcc-free, EH-free, and terminate at `ret` or a direct tail `jmp` verified at
+    depth <= max_tail_hops (<= 1, with every tail target verified at max_tail_hops=0)."""
+    visiting = frozenset() if _visiting is None else _visiting
+    if target_va in visiting:
+        return False, "opaque_tail_cycle"
+
+    ok, info_or_reason = _eh_resolve_callee_region(img, target_va)
+    if not ok:
+        return False, info_or_reason
+    in_pdata, fn_end, raw = info_or_reason
+
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    md.detail = True
+    worklist = [target_va]
+    visited = set()
+    covered = {}
+    saw_ret = False
+    tail_targets = []
+    tail_set = set()
+
+    while worklist:
+        pc = worklist.pop()
+        if pc in visited:
+            continue
+        if pc < target_va or pc >= fn_end:
+            return False, "opaque_fallthrough_out_of_bounds"
+        if pc in covered and covered[pc] != pc:
+            return False, "opaque_overlapping_insn"
+        if len(visited) >= _EH_CFG_MAX_INSNS:
+            return False, "opaque_cfg_budget_exceeded"
+
+        off = pc - target_va
+        insns = list(md.disasm(raw[off:off + 15], pc, count=1))
+        if not insns:
+            return False, "opaque_incomplete_disasm"
+        ins = insns[0]
+        if ins.address != pc or ins.size <= 0 or pc + ins.size > fn_end:
+            return False, "opaque_incomplete_disasm"
+        for bva in range(pc, pc + ins.size):
+            owner = covered.get(bva)
+            if owner is not None and owner != pc:
+                return False, "opaque_overlapping_insn"
+            covered[bva] = pc
+        visited.add(pc)
+
+        next_pc = pc + ins.size
+        parts = ins.mnemonic.split()
+        if not parts:
+            return False, "opaque_incomplete_disasm"
+        base_m = parts[-1]
+
+        if base_m == "int3":
+            return False, "opaque_int3"
+        if base_m in _EH_CFG_FORBIDDEN_MNEMS:
+            return False, "opaque_nonleaf_%s" % base_m
+
+        if base_m == "ret":
+            saw_ret = True
+            continue
+
+        if base_m == "jmp":
+            ops = ins.operands
+            if not ops or ops[0].type != capstone.CS_OP_IMM:
+                return False, "opaque_indirect_jmp"
+            t = ops[0].imm
+            is_external = (t < target_va or t >= fn_end)
+            if (not is_external and not in_pdata
+                    and t > next_pc and t - target_va <= len(raw)
+                    and any(b == 0xCC for b in raw[next_pc - target_va : t - target_va])):
+                is_external = True
+            if not is_external:
+                if t not in visited:
+                    worklist.append(t)
+            else:
+                if t == target_va:
+                    return False, "opaque_tail_cycle"
+                if max_tail_hops <= 0:
+                    return False, "opaque_external_tailjmp"
+                if t not in tail_set:
+                    if len(tail_targets) >= _EH_CFG_MAX_TAIL_EXITS:
+                        return False, "opaque_tail_exit_budget_exceeded"
+                    tail_set.add(t)
+                    tail_targets.append(t)
+            continue
+
+        if base_m in _EH_CFG_COND_MNEMS:
+            ops = ins.operands
+            if not ops or ops[0].type != capstone.CS_OP_IMM:
+                return False, "opaque_indirect_jcc"
+            t = ops[0].imm
+            if t < target_va or t >= fn_end:
+                return False, "opaque_external_jcc"
+            if next_pc >= fn_end:
+                return False, "opaque_fallthrough_out_of_bounds"
+            if next_pc not in visited:
+                worklist.append(next_pc)
+            if t not in visited:
+                worklist.append(t)
+            continue
+
+        if base_m.startswith("j"):
+            return False, "opaque_indirect_jmp"
+
+        if next_pc >= fn_end:
+            return False, "opaque_fallthrough_out_of_bounds"
+        if next_pc not in visited:
+            worklist.append(next_pc)
+
+    if not saw_ret and not tail_targets:
+        return False, "opaque_no_ret"
+    if not tail_targets:
+        return True, "provably_nothrow_leaf"
+
+    next_visiting = visiting | {target_va}
+    for t in tail_targets:
+        t_ok, t_reason = _eh_verify_nothrow_cfg(img, t, max_tail_hops=0, _visiting=next_visiting)
+        if not t_ok:
+            return False, "opaque_tail_target_%s" % t_reason
+    return True, "provably_nothrow_cfg_one_tail"
+
+
+def _eh_callee_is_nothrow_leaf(img, target_va):
+    """Binary-only callee nothrow CFG classifier (zero symbol names consulted).
+    Returns (True, 'provably_nothrow_leaf' | 'provably_nothrow_cfg_one_tail') ONLY when PE executable bytes
+    at target_va form a bounded call-free, trap-free, EH-free CFG terminating at `ret` or <= 1 direct tail
+    hop into a verified nothrow leaf. Memoized per Image safely on __slots__/read-only img."""
+    cache = getattr(img, "_eh_leaf_cache", None)
+    if cache is None:
+        cache = {}
+        try:
+            img._eh_leaf_cache = cache
+        except Exception:
+            pass
+    if target_va in cache:
+        return cache[target_va]
+
+    res = _eh_verify_nothrow_cfg(img, target_va, max_tail_hops=1)
+    try:
+        cache[target_va] = res
+    except Exception:
+        pass
+    return res
+
+
+def _eh_validate_ip2state(lf, info, st_info, ancs, matched, all_calls, blocks, block_of):
+    """Binary-only EH lifetime gate (Q3b): verify that proposed lexical RAII scopes agree with the binary's
+    `ip2state` map at every call site (including normal-path destructors), tolerating compression ONLY across
+    provably-nothrow leaf / 1-hop-tail-leaf callees."""
+    lf.eh_raii_detail = ""
+    lf.eh_raii_dtor_specs = []
+    eh_call_vas = getattr(lf, "eh_call_vas", None)
+    if not isinstance(eh_call_vas, list) or len(eh_call_vas) != len(all_calls):
+        return False, "call_provenance_mismatch"
+    call_by_va = {}
+    for c, pair in zip(all_calls, eh_call_vas):
+        if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+            return False, "call_provenance_mismatch"
+        prov_callee, insn_va = pair
+        if prov_callee != c["callee"] or not isinstance(insn_va, int) or isinstance(insn_va, bool):
+            return False, "call_provenance_mismatch"
+        if insn_va in call_by_va:
+            return False, "call_provenance_duplicate_va"
+        c["va"] = insn_va
+        call_by_va[insn_va] = c
+
+    # 1. Well-formedness of ip2state
+    ip2state = info.get("ip2state")
+    if not isinstance(ip2state, list) or len(ip2state) == 0:
+        return False, "ip2state_empty_or_missing"
+    func_va = getattr(lf, "va", None)
+    func_size = getattr(lf, "size", None)
+    ins_list = getattr(lf, "ins", None)
+    if (not isinstance(func_va, int) or isinstance(func_va, bool)
+            or not isinstance(func_size, int) or isinstance(func_size, bool) or func_size <= 0):
+        return False, "ip2state_malformed"
+    if not isinstance(ins_list, (list, tuple)) or not ins_list:
+        return False, "ip2state_malformed"
+    insn_addrs = set()
+    for ins in ins_list:
+        addr = getattr(ins, "address", None)
+        if not isinstance(addr, int) or isinstance(addr, bool):
+            return False, "ip2state_malformed"
+        insn_addrs.add(addr)
+
+    n_states = len(st_info)
+    prev_ip = None
+    for entry in ip2state:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            return False, "ip2state_malformed"
+        ip_v, st_v = entry
+        if (not isinstance(ip_v, int) or isinstance(ip_v, bool)
+                or not isinstance(st_v, int) or isinstance(st_v, bool)):
+            return False, "ip2state_malformed"
+        if not (func_va <= ip_v < func_va + func_size):
+            return False, "ip2state_malformed"
+        if prev_ip is not None and ip_v <= prev_ip:
+            return False, "ip2state_malformed"
+        if not (-1 <= st_v < n_states):
+            return False, "ip2state_malformed"
+        if ip_v not in insn_addrs:
+            return False, "ip2state_malformed"
+        prev_ip = ip_v
+
+    # 2. Compute proposed lexical state S(c) for every call in all_calls
+    def is_anc_blk(b_anc, b_desc):
+        cur = b_desc
+        while cur is not None:
+            if cur == b_anc:
+                return True
+            cur = blocks[cur]["parent"]
+        return False
+
+    ctor_by_line = {matched[s]["ctor"]["line"]: s for s in range(n_states)}
+    dtor_by_line = {}
+    for s in range(n_states):
+        for dc in matched[s]["dtors"]:
+            dtor_by_line[dc["line"]] = s
+
+    def proposed_state_at_line(li):
+        blk = block_of[li]
+        active = []
+        for q in range(n_states):
+            m = matched[q]
+            if not is_anc_blk(m["ctor_block"], blk):
+                continue
+            if not (m["ctor"]["line"] < li < m["scope_end"] or (li == m["scope_end"] and li not in dtor_by_line)):
+                continue
+            sub_map = m.get("sub_dtor_by_blk") or {}
+            if blk in sub_map and li >= sub_map[blk]:
+                continue
+            active.append(q)
+        return max(active) if active else -1
+
+    for c in all_calls:
+        li = c["line"]
+        if li in ctor_by_line:
+            s = ctor_by_line[li]
+            c["role"] = "ctor"
+            c["role_state"] = s
+            c["proposed_state"] = st_info[s]["to"]
+        elif li in dtor_by_line:
+            s = dtor_by_line[li]
+            c["role"] = "dtor"
+            c["role_state"] = s
+            c["proposed_state"] = st_info[s]["to"]
+        else:
+            c["role"] = "body_call"
+            c["role_state"] = None
+            c["proposed_state"] = proposed_state_at_line(li)
+
+    # 2b. Normal-path destructor invariants (distinct from unwind destruction in states[s]["cleanup"])
+    for c in all_calls:
+        if c["role"] != "dtor":
+            continue
+        s = c["role_state"]
+        if c["callee"] != st_info[s]["dtor_va"]:
+            return False, "dtor_target_mismatch"
+        arg_locs = c.get("arg_locs")
+        if not arg_locs or not isinstance(arg_locs[0], (tuple, list)) or arg_locs[0][0] != st_info[s]["loc_key"]:
+            return False, "dtor_receiver_mismatch"
+        to_st = st_info[s]["to"]
+        if not ((to_st == -1 or to_st in ancs[s]) and c["proposed_state"] == to_st):
+            return False, "dtor_successor_chain_mismatch"
+
+    # 3. Effective binary state M(addr)
+    def eff_state(addr):
+        st = -1
+        for ip_v, s_v in ip2state:
+            if ip_v <= addr:
+                st = s_v
+            else:
+                break
+        return st
+
+    # 4. Empirically ip2state-anchored callees (throwing-eligible by the binary's own table)
+    anchored_callees = {
+        call_by_va[ip_v]["callee"]
+        for ip_v, st_v in ip2state
+        if st_v >= 0 and ip_v in call_by_va and call_by_va[ip_v]["role"] != "dtor"
+    }
+
+    # 5. Constructor safety: state s must NEVER already be active during its own constructor
+    for s in range(n_states):
+        ctor_va = matched[s]["ctor"]["va"]
+        actual = eff_state(ctor_va)
+        if actual == s or (actual >= 0 and s in ancs[actual]):
+            return False, "ip2state_early_state_at_ctor"
+
+    # 6. Explicit-entry consistency (uniform across all call sites, including normal-path dtors)
+    for ip_v, st_v in ip2state:
+        if st_v >= 0:
+            ctor_va = matched[st_v]["ctor"]["va"]
+            dtor_vas = [dc["va"] for dc in matched[st_v]["dtors"]]
+            if ip_v <= ctor_va or ip_v in dtor_vas or ip_v >= max(dtor_vas):
+                return False, "ip2state_explicit_entry_mismatch"
+        if ip_v in call_by_va:
+            c = call_by_va[ip_v]
+            if st_v != c["proposed_state"]:
+                return False, "ip2state_explicit_entry_mismatch"
+
+    # 7. Active-state witnessing: every state s must have >= 1 non-dtor call with S(c) == s and M(c) == s
+    for s in range(n_states):
+        if not any(c["role"] != "dtor" and c["proposed_state"] == s and eff_state(c["va"]) == s
+                   for c in all_calls):
+            return False, "ip2state_unwitnessed_state"
+
+    # 8. Call-site cleanup equivalence at EVERY call (including normal-path destructors)
+    dtor_calls_by_state = {s: [] for s in range(n_states)}
+    for c in all_calls:
+        actual = eff_state(c["va"])
+        expected = c["proposed_state"]
+        if c["role"] == "dtor":
+            s = c["role_state"]
+            is_nt, cls_reason = _eh_callee_is_nothrow_leaf(lf.img, c["callee"])
+            if actual != expected and not is_nt:
+                lf.eh_raii_detail = cls_reason
+                return False, "ip2state_dtor_opaque_mismatch"
+            dtor_calls_by_state[s].append({
+                "va": c["va"],
+                "actual_state": actual,
+                "expected_state": expected,
+                "agreed": (actual == expected),
+                "callee_nothrow_proved": bool(is_nt),
+                "callee_proof": cls_reason,
+            })
+            continue
+        if actual == expected:
+            continue
+        if c["callee"] in anchored_callees:
+            return False, "ip2state_anchored_callee_mismatch"
+        is_nt, cls_reason = _eh_callee_is_nothrow_leaf(lf.img, c["callee"])
+        if not is_nt:
+            lf.eh_raii_detail = cls_reason
+            return False, "ip2state_opaque_callee_mismatch"
+
+    dtor_specs = []
+    for s in range(n_states):
+        ncalls = dtor_calls_by_state[s]
+        agreed = all(nc["agreed"] for nc in ncalls)
+        is_nt, cfg_proof = _eh_callee_is_nothrow_leaf(lf.img, st_info[s]["dtor_va"])
+        dtor_specs.append({
+            "state": s,
+            "parent_state": st_info[s]["to"],
+            "dtor_va": st_info[s]["dtor_va"],
+            "receiver_loc": st_info[s]["loc_key"],
+            "normal_calls": ncalls,
+            "binary_ip2state_agreed": agreed,
+            "callee_nothrow_proved": bool(is_nt),
+            "callee_proof": cfg_proof,
+            "emit_may_throw": (not is_nt),
+            "source_noexcept_spec": "unknown_from_binary",
+        })
+    lf.eh_raii_dtor_specs = dtor_specs
+    return True, "ok"
+
+
+def rebuild_eh_raii_scopes(text, lf):
+    """Reconstruct scoped C++ RAII objects from FH3/FH4 unwind metadata (`ehinfo64.eh_info`) and lifted C++ body.
+    Strictly fail-closed: returns `(text, False)` unchanged whenever any invariant or lifetime check fails."""
+    lf.eh_raii_detail = ""
+    lf.eh_raii_dtor_specs = []
+    def _decline(reason):
+        lf.eh_raii_reason = reason
+        return text, False
+
+    info = _cached_eh_info(lf.img, lf.va)
+    if not isinstance(info, dict):
+        return _decline("no_eh_info")
+    if info.get("tries"):
+        return _decline("has_tries")
+    states = info.get("states")
+    frame = info.get("frame")
+    if not isinstance(states, list) or not states or not isinstance(frame, dict):
+        return _decline("no_states_or_frame")
+    frame_total = frame.get("total")
+    if not isinstance(frame_total, int) or frame_total < 0:
+        return _decline("invalid_frame_total")
+    opts = getattr(lf, "opts", None) or {}
+    if (opts.get("layout") in ("dupret", "elseswap") or opts.get("earlyret")
+            or opts.get("tailblock") or opts.get("joinrel")):
+        return _decline("call_reordering_opt_active")
+
+    n_states = len(states)
+    fr = getattr(lf, "frame_region", None)
+    fr_lo, fr_hi = fr if fr is not None else (None, None)
+    spilled = getattr(lf, "spilled", set()) or set()
+    saves = getattr(lf, "saves", None) or {}
+    gs_cookie_fo = getattr(lf, "gs_cookie_fo", None)
+    eh_help = getattr(lf, "eh_help", None)
+
+    # 1. Validate state table & decode per-state target/slot
+    st_info = []
+    for idx, st in enumerate(states):
+        if not isinstance(st, dict) or st.get("state") != idx:
+            return _decline("invalid_state_table")
+        to = st.get("to")
+        if not (to == -1 or (isinstance(to, int) and 0 <= to < idx)):
+            return _decline("invalid_state_table")
+        cleanup = st.get("cleanup")
+        if not isinstance(cleanup, dict):
+            return _decline("invalid_state_table")
+        calls = cleanup.get("calls")
+        if not isinstance(calls, list) or len(calls) != 1 or not isinstance(calls[0], dict):
+            return _decline("invalid_state_table")
+        c0 = calls[0]
+        dtor_va = c0.get("target")
+        rcx = c0.get("rcx")
+        if not isinstance(dtor_va, int) or dtor_va <= 0:
+            return _decline("invalid_state_table")
+        if not isinstance(rcx, (tuple, list)) or len(rcx) != 2:
+            return _decline("invalid_state_table")
+        kind, loc = rcx[0], rcx[1]
+        if kind not in ("frame", "argval") or not isinstance(loc, int):
+            return _decline("invalid_state_table")
+        if kind == "frame":
+            fo = loc - frame_total
+            if fo >= 0 or fr is None or not (fr_lo <= fo < fr_hi):
+                return _decline("invalid_state_table")
+            loc_key = ("frame", fo)
+        else:
+            if not (0 <= loc < 4) or loc in spilled:
+                return _decline("invalid_state_table")
+            loc_key = ("argval", loc)
+        if re.search(r"\beh%d\b" % idx, text) or re.search(r"\bEhObj%d_FUN_%x\b" % (idx, dtor_va), text):
+            return _decline("name_collision")
+        st_info.append({"state": idx, "to": to, "dtor_va": dtor_va, "kind": kind, "loc": loc, "loc_key": loc_key})
+
+    def ancestors_of(s):
+        out = set()
+        cur = st_info[s]["to"]
+        while cur != -1:
+            if cur in out or not (0 <= cur < n_states):
+                return None
+            out.add(cur)
+            cur = st_info[cur]["to"]
+        return out
+
+    ancs = []
+    for s in range(n_states):
+        a = ancestors_of(s)
+        if a is None:
+            return _decline("invalid_state_table")
+        ancs.append(a)
+
+    # Disallow ancestor/descendant slot collision (sibling slot reuse is permitted)
+    for s1 in range(n_states):
+        for s2 in range(s1 + 1, n_states):
+            if st_info[s1]["loc_key"] == st_info[s2]["loc_key"] and s1 in ancs[s2]:
+                return _decline("ancestor_slot_collision")
+
+    # 2. Split lifted text into header, signature, local declarations, body
+    lines = text.split("\n")
+    sig_re = re.compile(r"^(\S[^\n]*) FUN_%x\(([^\n]*)\)$" % lf.va)
+    sig_idx = None
+    for idx, ln in enumerate(lines):
+        if sig_re.match(ln) and idx + 1 < len(lines) and lines[idx + 1] == "{":
+            sig_idx = idx
+            break
+    if sig_idx is None:
+        return _decline("body_parse_failed")
+    end_idx = len(lines) - 1
+    while end_idx > sig_idx + 1 and not lines[end_idx].strip():
+        end_idx -= 1
+    if lines[end_idx] != "}":
+        return _decline("body_parse_failed")
+
+    head_lines = lines[:sig_idx]
+    sig_line = lines[sig_idx]
+    trail_lines = lines[end_idx + 1:]
+
+    # Parse forward declarations: callee_va -> list of (ret_ty, [param_tys])
+    fwd_sigs = {}
+    fwd_line_idx = {}
+    for h_i, ln in enumerate(head_lines):
+        mf = re.match(r"^([\w ]+?\*?) FUN_([0-9a-f]+)\(([^()]*)\);$", ln)
+        if mf:
+            cva = int(mf.group(2), 16)
+            raw_p = mf.group(3).strip()
+            ptys = [] if not raw_p or raw_p == "void" else [p.strip() for p in raw_p.split(",")]
+            fwd_sigs.setdefault(cva, []).append((mf.group(1).strip(), ptys))
+            fwd_line_idx.setdefault(cva, []).append(h_i)
+
+    # Split declarations and body statements
+    decl_start = sig_idx + 2
+    body_start = decl_start
+    lframe_decl_rel = None
+    v_decls = {}  # name -> (rel_decl_idx, ty)
+    while body_start < end_idx:
+        ln = lines[body_start]
+        mlf = re.match(r"^    struct \{ __int64 q\[(\d+)\]; \} lframe;$", ln)
+        if mlf:
+            lframe_decl_rel = body_start - decl_start
+            body_start += 1
+            continue
+        md = re.match(r"^    ([\w ]+?\*?) (\w+);$", ln)
+        if md and not ln.lstrip().startswith("return "):
+            v_decls[md.group(2)] = (body_start - decl_start, md.group(1).strip())
+            body_start += 1
+            continue
+        break
+
+    decl_lines = lines[decl_start:body_start]
+    body_lines = lines[body_start:end_idx]
+    if not body_lines:
+        return _decline("body_parse_failed")
+
+    has_frame_eh = any(s["kind"] == "frame" for s in st_info)
+    if has_frame_eh and lframe_decl_rel is None:
+        return _decline("missing_lframe_decl")
+
+    # 3. Validate lframe syntax & infer object sizes
+    lframe_derefs = []  # (line_idx, fo, width, rel_off, ty)
+    lframe_leas = []    # (line_idx, fo, rel_off)
+    lframe_idxs = []    # (line_idx, fo_base, rel_base)
+    if lframe_decl_rel is not None and fr is not None:
+        for li, ln in enumerate(body_lines):
+            if "lframe" not in ln:
+                continue
+            rem = _RE_LFRAME_TOK.sub("", ln)
+            if re.search(r"\blframe\b", rem):
+                return _decline("slot_layout_failed")
+            for m in _RE_LFRAME_TOK.finditer(ln):
+                if m.group("deref"):
+                    dty = m.group("dty").strip()
+                    dw = EH_TSIZE.get(dty)
+                    if dw is None:
+                        return _decline("slot_layout_failed")
+                    doff = int(m.group("doff") or 0)
+                    lframe_derefs.append((li, fr_lo + doff, dw, doff, dty))
+                elif m.group("idx"):
+                    ity = m.group("ity").strip()
+                    if ity not in EH_TSIZE:
+                        return _decline("slot_layout_failed")
+                    iexpr = m.group("iexpr")
+                    mc = re.search(r" \+ (\d+)$", iexpr)
+                    boff = int(mc.group(1)) if mc else 0
+                    lframe_idxs.append((li, fr_lo + boff, boff))
+                elif m.group("lea"):
+                    loff = int(m.group("loff") or 0)
+                    lframe_leas.append((li, fr_lo + loff, loff))
+
+    eh_frame_fos = {s["loc_key"][1] for s in st_info if s["kind"] == "frame"}
+    non_eh_lea_fos = {fo for _, fo, _ in lframe_leas if fo not in eh_frame_fos}
+    non_eh_lea_fos |= {fo for _, fo, _ in lframe_idxs if fo not in eh_frame_fos}
+    other_local_spans = []
+    other_local_fos = set()
+    for nm, (_di, ty) in v_decls.items():
+        ml = re.match(r"^v_l(\d+)(?:v[id]?)?$", nm)
+        if ml:
+            lfo = -int(ml.group(1))
+            lw = EH_TSIZE.get(ty, 16 if "128" in ty else 8)
+            other_local_fos.add(lfo)
+            other_local_spans.append((lfo, lfo + lw))
+    push_bot = -8 * len(frame.get("pushes") or [])
+
+    argval_parts = {}  # argn -> list of (offset, var_name, ty, decl_rel_idx)
+    for s in st_info:
+        if s["kind"] == "argval":
+            n = s["loc"]
+            if n not in argval_parts:
+                parts = []
+                for nm, (di, ty) in v_decls.items():
+                    ma = re.match(r"^v_lh%d(?:_(\d+))?$" % n, nm)
+                    if ma:
+                        off = int(ma.group(1)) if ma.group(1) is not None else 0
+                        w = EH_TSIZE.get(ty)
+                        if w is None or off < 0 or off + w > 8:
+                            return _decline("slot_layout_failed")
+                        parts.append((off, nm, ty, di))
+                if not any(off == 0 for off, _, _, _ in parts):
+                    return _decline("slot_layout_failed")
+                # Verify any pointer-offset dereferences through &v_lhN stay within 8 B
+                for ln in body_lines:
+                    for md in re.finditer(r"\*\(([\w ]+)\*\)\(\(char\*\)\(\(__int64\)&v_lh%d\)(?: \+ (\d+))?\)" % n, ln):
+                        dw = EH_TSIZE.get(md.group(1).strip())
+                        doff = int(md.group(2) or 0)
+                        if dw is None or doff < 0 or doff + dw > 8:
+                            return _decline("slot_layout_failed")
+                argval_parts[n] = sorted(parts)
+            s["obj_size"] = 8
+        else:
+            fo = s["loc_key"][1]
+            bounds = [f for f in eh_frame_fos if f > fo]
+            bounds += [f for f in non_eh_lea_fos if f > fo]
+            bounds += [f for f in other_local_fos if f > fo]
+            bounds += [sfo for sfo in saves if sfo > fo]
+            if eh_help is not None and eh_help > fo:
+                bounds.append(eh_help)
+            if gs_cookie_fo is not None and gs_cookie_fo > fo:
+                bounds.append(gs_cookie_fo)
+            if push_bot > fo:
+                bounds.append(push_bot)
+            if fr_hi is not None and fr_hi > fo:
+                bounds.append(fr_hi)
+            if not bounds:
+                return _decline("slot_layout_failed")
+            sz = min(bounds) - fo
+            if not (0 < sz <= 4096):
+                return _decline("slot_layout_failed")
+            s["obj_size"] = sz
+
+    # Check frame overlaps and straddling accesses
+    frame_states = [s for s in st_info if s["kind"] == "frame"]
+    for s in frame_states:
+        fo, hi = s["loc_key"][1], s["loc_key"][1] + s["obj_size"]
+        if gs_cookie_fo is not None and _eh_intervals_overlap(fo, hi, gs_cookie_fo, gs_cookie_fo + 8):
+            return _decline("slot_layout_failed")
+        if eh_help is not None and _eh_intervals_overlap(fo, hi, eh_help, eh_help + 8):
+            return _decline("slot_layout_failed")
+        for sfo, sreg in saves.items():
+            sw = 16 if str(sreg).startswith("xmm") else 8
+            if _eh_intervals_overlap(fo, hi, sfo, sfo + sw):
+                return _decline("slot_layout_failed")
+        for l0, l1 in other_local_spans:
+            if _eh_intervals_overlap(fo, hi, l0, l1):
+                return _decline("slot_layout_failed")
+        for _, ifo, _ in lframe_idxs:
+            if ifo < hi:
+                return _decline("slot_layout_failed")
+        for s2 in frame_states:
+            if s2["loc_key"] != s["loc_key"]:
+                fo2, hi2 = s2["loc_key"][1], s2["loc_key"][1] + s2["obj_size"]
+                if _eh_intervals_overlap(fo, hi, fo2, hi2):
+                    return _decline("slot_layout_failed")
+    for _, dfo, dw, _, _ in lframe_derefs:
+        for s in frame_states:
+            fo, hi = s["loc_key"][1], s["loc_key"][1] + s["obj_size"]
+            if _eh_intervals_overlap(dfo, dfo + dw, fo, hi) and not (fo <= dfo and dfo + dw <= hi):
+                return _decline("slot_layout_failed")
+
+    # 4. Parse structured block tree
+    blocks = [{"id": 0, "parent": None, "start": 0, "end": len(body_lines), "kind": "func", "indent": "    "}]
+    blk_stack = [0]
+    block_of = [0] * len(body_lines)
+    for li, ln in enumerate(body_lines):
+        st = ln.strip()
+        if not st:
+            block_of[li] = blk_stack[-1]
+            continue
+        if st.startswith("}") and st.endswith("{"):
+            if len(blk_stack) <= 1:
+                return _decline("block_parse_failed")
+            closed = blk_stack.pop()
+            blocks[closed]["end"] = li
+            parent = blk_stack[-1]
+            block_of[li] = parent
+            bid = len(blocks)
+            kind = "else" if "else" in st else "block"
+            ind = ln[:len(ln) - len(ln.lstrip())] + "    "
+            blocks.append({"id": bid, "parent": parent, "start": li + 1, "end": None, "kind": kind, "indent": ind})
+            blk_stack.append(bid)
+        elif st == "}" or (st.startswith("}") and st.endswith(";")):
+            if len(blk_stack) <= 1:
+                return _decline("block_parse_failed")
+            closed = blk_stack.pop()
+            blocks[closed]["end"] = li
+            block_of[li] = blk_stack[-1]
+        elif st.endswith("{"):
+            parent = blk_stack[-1]
+            block_of[li] = parent
+            bid = len(blocks)
+            if st.startswith("if "):
+                kind = "if"
+            elif st.startswith(("while ", "for ", "do ")):
+                kind = "loop"
+            elif st.startswith("switch "):
+                kind = "switch"
+            else:
+                kind = "block"
+            ind = ln[:len(ln) - len(ln.lstrip())] + "    "
+            blocks.append({"id": bid, "parent": parent, "start": li + 1, "end": None, "kind": kind, "indent": ind})
+            blk_stack.append(bid)
+        else:
+            block_of[li] = blk_stack[-1]
+    if len(blk_stack) != 1 or any(b["end"] is None for b in blocks):
+        return _decline("block_parse_failed")
+
+    def is_anc_blk(b_anc, b_desc):
+        cur = b_desc
+        while cur is not None:
+            if cur == b_anc:
+                return True
+            cur = blocks[cur]["parent"]
+        return False
+
+    # Precompute variables assigned inside each block (for loop/branch pointer-alias invalidation)
+    def_re = re.compile(r"^\s*(v\d+)\s*(?:=(?!=)|[+\-*/&|^]=|\+\+|--)")
+    blk_assigned = [set() for _ in range(len(blocks))]
+    for li, ln in enumerate(body_lines):
+        md = def_re.match(ln)
+        if md:
+            cur = block_of[li]
+            while cur is not None:
+                blk_assigned[cur].add(md.group(1))
+                cur = blocks[cur]["parent"]
+
+    # 5. Propagate pointer aliases & extract calls
+    call_re = re.compile(r"^(\s*)(?:(v\d+) = \(([\w ]+)\))?FUN_([0-9a-f]+)\((.*)\);$")
+    ptr_assign_re = re.compile(r"^\s*(v\d+) = \(__int64\)\((.+)\);$")
+    ptr_stack = [{}]
+    all_calls = []
+    eh_loc_keys = {s["loc_key"] for s in st_info}
+    for li, ln in enumerate(body_lines):
+        st = ln.strip()
+        if st.startswith("}") and st.endswith("{"):
+            ptr_stack.pop()
+            ptr_stack.append(dict(ptr_stack[-1]))
+            continue
+        if st == "}" or (st.startswith("}") and st.endswith(";")):
+            ptr_stack.pop()
+            # Invalidate variables assigned inside the closed child block from the parent map
+            closed_b = next((b["id"] for b in blocks if b["end"] == li), None)
+            if closed_b is not None:
+                for v in blk_assigned[closed_b]:
+                    ptr_stack[-1].pop(v, None)
+            continue
+        if st.endswith("{"):
+            nxt_b = next((b["id"] for b in blocks if b["start"] == li + 1), None)
+            child_map = dict(ptr_stack[-1])
+            if nxt_b is not None and blocks[nxt_b]["kind"] == "loop":
+                for v in blk_assigned[nxt_b]:
+                    child_map.pop(v, None)
+            ptr_stack.append(child_map)
+            continue
+
+        cur_ptr = ptr_stack[-1]
+        mc = call_re.match(ln)
+        if mc:
+            ind, rvar, rty, cva_s, args_s = mc.groups()
+            cva = int(cva_s, 16)
+            args = _split_args(args_s)
+            arg_locs = []
+            for a in args:
+                da = _eh_parse_direct_addr(a, fr_lo)
+                if da is not None:
+                    arg_locs.append((da, ()))
+                else:
+                    av = _eh_strip_expr(a)
+                    if av in cur_ptr:
+                        arg_locs.append(cur_ptr[av])
+                    else:
+                        arg_locs.append((None, ()))
+            all_calls.append({
+                "line": li, "indent": ind, "ret_var": rvar, "ret_ty": rty,
+                "callee": cva, "args": args, "arg_locs": arg_locs, "block": block_of[li],
+            })
+            if rvar:
+                cur_ptr.pop(rvar, None)
+            continue
+
+        mp = ptr_assign_re.match(ln)
+        if mp:
+            vk, rhs = mp.group(1), mp.group(2)
+            da = _eh_parse_direct_addr(rhs, fr_lo)
+            if da is not None:
+                cur_ptr[vk] = (da, (li,))
+            else:
+                rv = _eh_strip_expr(rhs)
+                if rv in cur_ptr:
+                    cur_ptr[vk] = (cur_ptr[rv][0], cur_ptr[rv][1] + (li,))
+                else:
+                    cur_ptr.pop(vk, None)
+            continue
+
+        md = def_re.match(ln)
+        if md:
+            cur_ptr.pop(md.group(1), None)
+
+    def var_is_dead(vname, def_line):
+        pat = re.compile(r"\b%s\b" % re.escape(vname))
+        for li, ln in enumerate(body_lines):
+            if li == def_line:
+                continue
+            if pat.search(ln):
+                return False
+        return True
+
+    # Reject switch blocks containing any EH-slot reference
+    def blk_in_switch(bid):
+        cur = bid
+        while cur is not None:
+            if blocks[cur]["kind"] == "switch":
+                return True
+            cur = blocks[cur]["parent"]
+        return False
+
+    # Collect per-loc calls and direct/indirect accesses
+    loc_calls = {lk: [] for lk in eh_loc_keys}
+    loc_extra_uses = {lk: set() for lk in eh_loc_keys}
+    loc_setup_lines = {lk: set() for lk in eh_loc_keys}
+    for c in all_calls:
+        if c["arg_locs"] and c["arg_locs"][0][0] in eh_loc_keys:
+            lk0, sl0 = c["arg_locs"][0]
+            loc_calls[lk0].append(c)
+            loc_setup_lines[lk0].update(sl0)
+        for lk_a, _sl_a in c["arg_locs"][1:]:
+            if lk_a in eh_loc_keys:
+                loc_extra_uses[lk_a].add(c["line"])
+
+    # Direct slot uses in body_lines
+    for lk in eh_loc_keys:
+        if lk[0] == "argval":
+            n = lk[1]
+            pat = re.compile(r"\bv_lh%d(?:_\d+)?\b" % n)
+            for li, ln in enumerate(body_lines):
+                if pat.search(ln) and li not in loc_setup_lines[lk]:
+                    loc_extra_uses[lk].add(li)
+        else:
+            fo = lk[1]
+            sz = next(s["obj_size"] for s in st_info if s["loc_key"] == lk)
+            for li, dfo, _dw, _doff, _dty in lframe_derefs:
+                if fo <= dfo < fo + sz:
+                    loc_extra_uses[lk].add(li)
+            for li, lfo, _loff in lframe_leas:
+                if fo <= lfo < fo + sz and li not in loc_setup_lines[lk]:
+                    loc_extra_uses[lk].add(li)
+
+    for lk in eh_loc_keys:
+        for li in loc_extra_uses[lk] | {c["line"] for c in loc_calls[lk]}:
+            if blk_in_switch(block_of[li]):
+                return _decline("eh_slot_in_switch")
+
+    def is_return_tail_line(ln):
+        st = ln.strip()
+        if st.startswith("return "):
+            return True
+        if st == "return;":
+            return True
+        # Simple register-to-register temp copy before return (no calls, memory, globals, or address-of)
+        if re.match(r"^v\d+ = \([\w ]+\)\((?:\([\w ]+\)\()?v\d+\)?\);$", st):
+            return True
+        return False
+
+    def tail_is_only_return(blk_id, after_line, skip_lines):
+        saw_ret = False
+        for li in range(after_line + 1, blocks[blk_id]["end"]):
+            if block_of[li] != blk_id or li in skip_lines:
+                continue
+            st = body_lines[li].strip()
+            if not st:
+                continue
+            if saw_ret:
+                return False
+            if st.startswith("return"):
+                saw_ret = True
+            elif is_return_tail_line(body_lines[li]):
+                continue
+            else:
+                return False
+        return saw_ret
+
+    # 6. Match ctors & dtors per state (handling both unique and sibling-reused slots)
+    states_by_loc = {}
+    for s in st_info:
+        states_by_loc.setdefault(s["loc_key"], []).append(s["state"])
+
+    matched = {}  # s -> {"ctor": call, "dtors": [call, ...], "scope_end": int, "ctor_block": int, "sub_dtor_by_blk": dict}
+    for lk, s_list in states_by_loc.items():
+        calls = sorted(loc_calls[lk], key=lambda c: c["line"])
+        if not calls:
+            return _decline("ctor_dtor_match_failed")
+        if len(s_list) == 1:
+            s = s_list[0]
+            dtor_va = st_info[s]["dtor_va"]
+            dtors = [c for c in calls if c["callee"] == dtor_va]
+            if not dtors:
+                return _decline("ctor_dtor_match_failed")
+            for dc in dtors:
+                if len(dc["args"]) != 1 or (dc["ret_var"] is not None and not var_is_dead(dc["ret_var"], dc["line"])):
+                    return _decline("ctor_dtor_match_failed")
+            events = set(loc_extra_uses[lk]) | {c["line"] for c in calls}
+            first_li = min(events)
+            ctor = next((c for c in calls if c["line"] == first_li), None)
+            if ctor is None or ctor["callee"] == dtor_va or ctor["callee"] == lf.va:
+                return _decline("ctor_dtor_match_failed")
+            if ctor["ret_var"] is not None and not var_is_dead(ctor["ret_var"], ctor["line"]):
+                return _decline("ctor_dtor_match_failed")
+            cblk = ctor["block"]
+            for dc in dtors:
+                if dc["line"] <= ctor["line"] or not is_anc_blk(cblk, dc["block"]):
+                    return _decline("ctor_dtor_match_failed")
+            same_dtors = [dc for dc in dtors if dc["block"] == cblk]
+            sub_dtors = [dc for dc in dtors if dc["block"] != cblk]
+            if len(same_dtors) > 1:
+                return _decline("ctor_dtor_match_failed")
+            dtor_line_set = {dc["line"] for dc in dtors}
+            for dc in sub_dtors:
+                if not tail_is_only_return(dc["block"], dc["line"], set()):
+                    return _decline("ctor_dtor_match_failed")
+            if same_dtors:
+                scope_end = same_dtors[0]["line"]
+            else:
+                # All dtors are in returning sub-blocks: ensure no fallthrough after last sub-block
+                scope_end = blocks[cblk]["end"] - 1
+                # Verify every line in cblk after last returning branch is empty
+                last_sub = max(blocks[dc["block"]]["end"] for dc in sub_dtors)
+                for li in range(last_sub + 1, blocks[cblk]["end"]):
+                    if body_lines[li].strip():
+                        return _decline("ctor_dtor_match_failed")
+            # Verify all events lie inside [ctor..scope_end] within cblk, and not after a sub_dtor
+            sub_dtor_by_blk = {dc["block"]: dc["line"] for dc in sub_dtors}
+            if len(sub_dtor_by_blk) != len(sub_dtors):
+                return _decline("ctor_dtor_match_failed")
+            for ev in events:
+                if not (ctor["line"] <= ev <= scope_end) or not is_anc_blk(cblk, block_of[ev]):
+                    return _decline("ctor_dtor_match_failed")
+                eb = block_of[ev]
+                if eb in sub_dtor_by_blk and ev > sub_dtor_by_blk[eb]:
+                    return _decline("ctor_dtor_match_failed")
+            # Verify every return in [ctor+1 .. scope_end-1] has a sub_dtor in its block
+            for li in range(ctor["line"] + 1, scope_end + 1):
+                st = body_lines[li].strip()
+                if st.startswith("return") and is_anc_blk(cblk, block_of[li]):
+                    rb = block_of[li]
+                    if rb == cblk:
+                        if not same_dtors or li < same_dtors[0]["line"]:
+                            return _decline("ctor_dtor_match_failed")
+                    else:
+                        if rb not in sub_dtor_by_blk or li < sub_dtor_by_blk[rb]:
+                            return _decline("ctor_dtor_match_failed")
+                if st in ("break;", "continue;") and is_anc_blk(cblk, block_of[li]):
+                    # Fail closed if break/continue escapes cblk (or a loop containing cblk)
+                    cur = block_of[li]
+                    found_inner_loop = False
+                    while cur is not None and cur != cblk:
+                        if blocks[cur]["kind"] == "loop":
+                            found_inner_loop = True
+                            break
+                        cur = blocks[cur]["parent"]
+                    if not found_inner_loop:
+                        return _decline("ctor_dtor_match_failed")
+            matched[s] = {"ctor": ctor, "dtors": dtors, "scope_end": scope_end, "ctor_block": cblk,
+                          "sub_dtor_by_blk": sub_dtor_by_blk}
+        else:
+            # Sibling/sequential slot reuse: partition into len(s_list) disjoint single-block [ctor..dtor] intervals
+            s_sorted = sorted(s_list)
+            dtor_vas = {st_info[s]["dtor_va"] for s in s_sorted}
+            intervals = []
+            cur_ctor = None
+            for c in calls:
+                if cur_ctor is None:
+                    if c["callee"] in dtor_vas or c["callee"] == lf.va:
+                        return _decline("ctor_dtor_match_failed")
+                    if c["ret_var"] is not None and not var_is_dead(c["ret_var"], c["line"]):
+                        return _decline("ctor_dtor_match_failed")
+                    cur_ctor = c
+                elif c["callee"] in dtor_vas:
+                    if len(c["args"]) != 1 or (c["ret_var"] is not None and not var_is_dead(c["ret_var"], c["line"])):
+                        return _decline("ctor_dtor_match_failed")
+                    if c["block"] != cur_ctor["block"] or c["line"] <= cur_ctor["line"]:
+                        return _decline("ctor_dtor_match_failed")
+                    intervals.append((cur_ctor, c))
+                    cur_ctor = None
+                else:
+                    # Member call inside current interval
+                    if not is_anc_blk(cur_ctor["block"], c["block"]):
+                        return _decline("ctor_dtor_match_failed")
+            if cur_ctor is not None or len(intervals) != len(s_sorted):
+                return _decline("ctor_dtor_match_failed")
+            # Verify pairwise disjointness & no internal return/break/continue, and match dtor_va
+            for k, (ctor, dtor) in enumerate(intervals):
+                s = s_sorted[k]
+                if dtor["callee"] != st_info[s]["dtor_va"]:
+                    return _decline("ctor_dtor_match_failed")
+                cblk = ctor["block"]
+                for li in range(ctor["line"] + 1, dtor["line"]):
+                    st = body_lines[li].strip()
+                    if st.startswith("return") or st in ("break;", "continue;"):
+                        return _decline("ctor_dtor_match_failed")
+                if k > 0:
+                    p_ctor, p_dtor = intervals[k - 1]
+                    if p_ctor["block"] == cblk:
+                        if p_dtor["line"] >= ctor["line"]:
+                            return _decline("ctor_dtor_match_failed")
+                    elif is_anc_blk(p_ctor["block"], cblk) or is_anc_blk(cblk, p_ctor["block"]):
+                        return _decline("ctor_dtor_match_failed")
+                matched[s] = {"ctor": ctor, "dtors": [dtor], "scope_end": dtor["line"], "ctor_block": cblk,
+                              "sub_dtor_by_blk": {}}
+            # Verify every extra use of lk falls inside one matched interval
+            for ev in loc_extra_uses[lk]:
+                hits = [s for s in s_sorted if is_anc_blk(matched[s]["ctor_block"], block_of[ev]) and
+                        matched[s]["ctor"]["line"] <= ev <= matched[s]["scope_end"]]
+                if len(hits) != 1:
+                    return _decline("ctor_dtor_match_failed")
+
+    # 7. Verify exact lexical nesting matches info["states"] parent chain
+    def in_state_scope(q, li):
+        m = matched[q]
+        return is_anc_blk(m["ctor_block"], block_of[li]) and m["ctor"]["line"] < li <= m["scope_end"]
+
+    for s in range(n_states):
+        cl = matched[s]["ctor"]["line"]
+        active = {q for q in range(n_states) if q != s and in_state_scope(q, cl)}
+        if active != ancs[s]:
+            return _decline("lexical_nesting_mismatch")
+        for q in ancs[s]:
+            if matched[s]["scope_end"] > matched[q]["scope_end"]:
+                return _decline("lexical_nesting_mismatch")
+            if matched[s]["ctor_block"] == matched[q]["ctor_block"] and matched[s]["scope_end"] == matched[q]["scope_end"]:
+                return _decline("lexical_nesting_mismatch")
+
+    # 8. Reject unstructured goto / label crossing any EH scope boundary
+    labels = {}
+    gotos = []
+    for li, ln in enumerate(body_lines):
+        ml = re.match(r"^\s*([A-Za-z_]\w*):(?:\s*;)?\s*$", ln)
+        if ml and ml.group(1) != "default":
+            labels[ml.group(1)] = li
+        for mg in re.finditer(r"\bgoto\s+([A-Za-z_]\w*)\s*;", ln):
+            gotos.append((li, mg.group(1)))
+    if gotos or labels:
+        def active_at(li):
+            return {q for q in range(n_states) if is_anc_blk(matched[q]["ctor_block"], block_of[li]) and
+                    matched[q]["ctor"]["line"] <= li <= matched[q]["scope_end"]}
+        for gl, lname in gotos:
+            if lname not in labels:
+                return _decline("goto_crosses_eh_scope")
+            ll = labels[lname]
+            if active_at(gl) != active_at(ll):
+                return _decline("goto_crosses_eh_scope")
+            lo_g, hi_g = min(gl, ll), max(gl, ll)
+            for s in range(n_states):
+                cl = matched[s]["ctor"]["line"]
+                dls = [dc["line"] for dc in matched[s]["dtors"]]
+                if any(lo_g <= x <= hi_g for x in [cl] + dls):
+                    return _decline("goto_crosses_eh_scope")
+
+    # 8b. Binary-only EH lifetime gate: verify call-site cleanup equivalence against binary ip2state
+    ip_ok, ip_reason = _eh_validate_ip2state(lf, info, st_info, ancs, matched, all_calls, blocks, block_of)
+    if not ip_ok:
+        return _decline(ip_reason)
+
+    # 9. Resolve constructor parameter types and identify dead pointer-setup lines
+    ctor_extra_tys = {}
+    ctor_lines = {}
+    dtor_lines_all = set()
+    dtor_owner = {}
+    removed_call_lines = set()
+    for s in range(n_states):
+        ctor = matched[s]["ctor"]
+        ctor_lines[ctor["line"]] = s
+        removed_call_lines.add(ctor["line"])
+        n_extra = len(ctor["args"]) - 1
+        sigs = fwd_sigs.get(ctor["callee"], [])
+        cand = [ptys[1:] for _rt, ptys in sigs if len(ptys) == 1 + n_extra]
+        if not cand:
+            return _decline("ctor_sig_or_setup_failed")
+        ctor_extra_tys[s] = cand[0]
+        for dc in matched[s]["dtors"]:
+            dtor_lines_all.add(dc["line"])
+            dtor_owner[dc["line"]] = s
+            removed_call_lines.add(dc["line"])
+
+    # Identify dead pointer-setup lines whose temp is uniquely defined there and only used by removed calls
+    cand_setup = {}  # setup_line -> set of consumer call lines
+    for s in range(n_states):
+        c = matched[s]["ctor"]
+        for sl in c["arg_locs"][0][1]:
+            cand_setup.setdefault(sl, set()).add(c["line"])
+        for dc in matched[s]["dtors"]:
+            for sl in dc["arg_locs"][0][1]:
+                cand_setup.setdefault(sl, set()).add(dc["line"])
+
+    dead_setup_lines = set()
+    setup_owner = {}
+    for sl, consumers in cand_setup.items():
+        mp = ptr_assign_re.match(body_lines[sl])
+        if not mp:
+            continue
+        vk = mp.group(1)
+        pat = re.compile(r"\b%s\b" % re.escape(vk))
+        other_uses = [li for li, ln in enumerate(body_lines)
+                      if li != sl and li not in consumers and pat.search(ln)]
+        if not other_uses:
+            dead_setup_lines.add(sl)
+            # Track which state owns this setup if it's for a dtor
+            owners = {dtor_owner[cl] for cl in consumers if cl in dtor_owner}
+            if len(owners) == 1:
+                setup_owner[sl] = next(iter(owners))
+
+    # Fail closed if a surviving (non-dead) pointer-setup temp for a ctor sits before the ctor declaration
+    for s in range(n_states):
+        c = matched[s]["ctor"]
+        for sl in c["arg_locs"][0][1]:
+            if sl not in dead_setup_lines and sl < c["line"]:
+                return _decline("ctor_sig_or_setup_failed")
+
+    # 10. Determine which states require explicit `{ ... }` sub-block wrapping
+    needs_wrap = [False] * n_states
+    for s in range(n_states):
+        cblk = matched[s]["ctor_block"]
+        se = matched[s]["scope_end"]
+        b_end = blocks[cblk]["end"]
+        # Collect lines in (se, b_end) that are NOT dead/dtor lines of ancestors of s
+        anc_skip = {dl for dl, ow in dtor_owner.items() if ow in ancs[s]}
+        anc_skip |= {sl for sl, ow in setup_owner.items() if ow in ancs[s]}
+        # Check if remaining lines in cblk after se are either empty or pure return-tail
+        rem_lines = [li for li in range(se + 1, b_end) if li not in anc_skip and body_lines[li].strip()]
+        if not rem_lines:
+            needs_wrap[s] = False
+        elif tail_is_only_return(cblk, se, anc_skip):
+            needs_wrap[s] = False
+        else:
+            # Must have a same-block dtor at se to wrap cleanly
+            if se not in dtor_lines_all or block_of[se] != cblk:
+                return _decline("wrap_scope_failed")
+            needs_wrap[s] = True
+
+    # Verify nested wrap scopes never cross each other
+    for s1 in range(n_states):
+        if not needs_wrap[s1]:
+            continue
+        a1, b1 = matched[s1]["ctor"]["line"], matched[s1]["scope_end"]
+        for s2 in range(n_states):
+            if s1 == s2 or not needs_wrap[s2]:
+                continue
+            a2, b2 = matched[s2]["ctor"]["line"], matched[s2]["scope_end"]
+            if a1 < a2 < b1 < b2:
+                return _decline("wrap_scope_failed")
+
+    # 11. Rewrite body lines: replace ctors, remove dtors & dead setups, rewrite slot accesses
+    # Build per-line rewritten strings (None means line deleted)
+    out_body = list(body_lines)
+    for s in range(n_states):
+        c = matched[s]["ctor"]
+        extra = c["args"][1:]
+        cls = "EhObj%d_FUN_%x" % (s, st_info[s]["dtor_va"])
+        if extra:
+            out_body[c["line"]] = "%s%s eh%d(%s);" % (c["indent"], cls, s, ", ".join(extra))
+        else:
+            out_body[c["line"]] = "%s%s eh%d;" % (c["indent"], cls, s)
+
+    for li in dtor_lines_all | dead_setup_lines:
+        out_body[li] = None
+
+    # Rewrite argval & frame slot accesses to eh<s> inside each state's scope
+    for s in range(n_states):
+        cblk = matched[s]["ctor_block"]
+        c_li = matched[s]["ctor"]["line"]
+        se = matched[s]["scope_end"]
+        eh_var = "eh%d" % s
+        if st_info[s]["kind"] == "argval":
+            n = st_info[s]["loc"]
+            parts = argval_parts[n]
+            for li in range(c_li, se + 1):
+                ln = out_body[li]
+                if ln is None or not is_anc_blk(cblk, block_of[li]):
+                    continue
+                if "v_lh%d" % n not in ln:
+                    continue
+                # Rewrite address-of first (&v_lhN_D, &v_lhN)
+                for off, nm, ty, _di in sorted(parts, key=lambda x: -x[0]):
+                    if off > 0:
+                        ln = re.sub(r"&%s\b" % re.escape(nm), "((char*)&%s + %d)" % (eh_var, off), ln)
+                    else:
+                        ln = re.sub(r"&%s\b" % re.escape(nm), "&%s" % eh_var, ln)
+                # Rewrite direct reads/writes
+                for off, nm, ty, _di in sorted(parts, key=lambda x: -x[0]):
+                    if off > 0:
+                        rep = "*(%s*)((char*)((__int64)&%s) + %d)" % (ty, eh_var, off)
+                    else:
+                        rep = "*(%s*)((char*)((__int64)&%s))" % (ty, eh_var)
+                    ln = re.sub(r"\b%s\b" % re.escape(nm), rep, ln)
+                out_body[li] = ln
+        else:
+            fo = st_info[s]["loc_key"][1]
+            rel0 = fo - fr_lo
+            sz = st_info[s]["obj_size"]
+
+            def _rep_frame(m):
+                if m.group("deref"):
+                    doff = int(m.group("doff") or 0)
+                    if rel0 <= doff < rel0 + sz:
+                        d_in = doff - rel0
+                        return "*(%s*)((char*)((__int64)&%s)%s)" % (
+                            m.group("dty").strip(), eh_var, " + %d" % d_in if d_in else "")
+                elif m.group("lea"):
+                    loff = int(m.group("loff") or 0)
+                    if rel0 <= loff < rel0 + sz:
+                        d_in = loff - rel0
+                        return "(__int64)&%s%s" % (eh_var, " + (__int64)%d" % d_in if d_in else "")
+                return m.group(0)
+
+            for li in range(c_li, se + 1):
+                ln = out_body[li]
+                if ln is None or not is_anc_blk(cblk, block_of[li]):
+                    continue
+                if "lframe" not in ln:
+                    continue
+                out_body[li] = _RE_LFRAME_TOK.sub(_rep_frame, ln)
+
+    # Sanity check: no replaced argval vars remain anywhere in out_body
+    replaced_v_decls = set()
+    for n, parts in argval_parts.items():
+        for _off, nm, _ty, di in parts:
+            replaced_v_decls.add(di)
+            pat = re.compile(r"\b%s\b" % re.escape(nm))
+            if any(ln is not None and pat.search(ln) for ln in out_body):
+                return _decline("argval_rewrite_failed")
+
+    # 12. Rebase & size (or drop) remaining non-EH lframe
+    new_lframe_decl = None
+    drop_lframe = False
+    if lframe_decl_rel is not None:
+        rem_rels = []
+        rem_ends = []
+        for ln in out_body:
+            if ln is None or "lframe" not in ln:
+                continue
+            rem_check = _RE_LFRAME_TOK.sub("", ln)
+            if re.search(r"\blframe\b", rem_check):
+                return _decline("lframe_rebase_failed")
+            for m in _RE_LFRAME_TOK.finditer(ln):
+                if m.group("deref"):
+                    doff = int(m.group("doff") or 0)
+                    dw = EH_TSIZE[m.group("dty").strip()]
+                    rem_rels.append(doff)
+                    rem_ends.append(doff + dw)
+                elif m.group("idx"):
+                    mc = re.search(r" \+ (\d+)$", m.group("iexpr"))
+                    boff = int(mc.group(1)) if mc else 0
+                    rem_rels.append(boff)
+                    rem_ends.append(boff + 8)
+                elif m.group("lea"):
+                    loff = int(m.group("loff") or 0)
+                    rem_rels.append(loff)
+                    rem_ends.append(loff + 8)
+        if not rem_rels:
+            drop_lframe = True
+        else:
+            min_rel = min(rem_rels)
+            rem_lo = fr_lo + min_rel
+            # Align rem_lo down to 8 bytes if free space allows without overlapping any EH/saved/cookie slot
+            if rem_lo % 8 != 0:
+                cand_lo = rem_lo - (rem_lo % 8)
+                ok_align = cand_lo >= fr_lo
+                if ok_align:
+                    for s in frame_states:
+                        if _eh_intervals_overlap(cand_lo, rem_lo, s["loc_key"][1], s["loc_key"][1] + s["obj_size"]):
+                            ok_align = False
+                    if eh_help is not None and _eh_intervals_overlap(cand_lo, rem_lo, eh_help, eh_help + 8):
+                        ok_align = False
+                    if gs_cookie_fo is not None and _eh_intervals_overlap(cand_lo, rem_lo, gs_cookie_fo, gs_cookie_fo + 8):
+                        ok_align = False
+                    for sfo, sreg in saves.items():
+                        sw = 16 if str(sreg).startswith("xmm") else 8
+                        if _eh_intervals_overlap(cand_lo, rem_lo, sfo, sfo + sw):
+                            ok_align = False
+                    for l0, l1 in other_local_spans:
+                        if _eh_intervals_overlap(cand_lo, rem_lo, l0, l1):
+                            ok_align = False
+                if ok_align:
+                    rem_lo = cand_lo
+            delta = rem_lo - fr_lo
+            max_end_fo = fr_lo + max(rem_ends)
+            hi_bounds = [f for f in eh_frame_fos if f > rem_lo]
+            hi_bounds += [sfo for sfo in saves if sfo > rem_lo]
+            hi_bounds += [f for f in other_local_fos if f > rem_lo]
+            if eh_help is not None and eh_help > rem_lo:
+                hi_bounds.append(eh_help)
+            if gs_cookie_fo is not None and gs_cookie_fo > rem_lo:
+                hi_bounds.append(gs_cookie_fo)
+            if push_bot > rem_lo:
+                hi_bounds.append(push_bot)
+            elif 0 > rem_lo:
+                hi_bounds.append(0)
+            if not hi_bounds:
+                return _decline("lframe_rebase_failed")
+            rem_hi = min(hi_bounds)
+            if max_end_fo > rem_hi or rem_hi <= rem_lo:
+                return _decline("lframe_rebase_failed")
+            rem_sz = rem_hi - rem_lo
+            new_lframe_decl = "    struct { __int64 q[%d]; } lframe;" % max(1, (rem_sz + 7) // 8)
+            if delta:
+                def _rebase(m):
+                    if m.group("deref"):
+                        nd = int(m.group("doff") or 0) - delta
+                        return "*(%s*)((char*)((__int64)&lframe)%s)" % (
+                            m.group("dty").strip(), " + %d" % nd if nd else "")
+                    if m.group("idx"):
+                        iexpr = m.group("iexpr")
+                        mc = re.search(r" \+ (\d+)$", iexpr)
+                        if mc:
+                            nd = int(mc.group(1)) - delta
+                            base_ie = iexpr[:mc.start()]
+                            return "*(%s*)((char*)((__int64)&lframe) + %s%s)" % (
+                                m.group("ity").strip(), base_ie, " + %d" % nd if nd else "")
+                        return m.group(0)
+                    if m.group("lea"):
+                        nd = int(m.group("loff") or 0) - delta
+                        return "(__int64)&lframe%s" % (" + (__int64)%d" % nd if nd else "")
+                    return m.group(0)
+
+                for li, ln in enumerate(out_body):
+                    if ln is not None and "lframe" in ln:
+                        out_body[li] = _RE_LFRAME_TOK.sub(_rebase, ln)
+
+    # 13. Apply explicit `{ ... }` wrapping for sequential sub-blocks
+    wrap_opens = {}   # line_idx -> list of states opening here (outermost first)
+    wrap_closes = {}  # line_idx -> list of states closing here (innermost first)
+    for s in range(n_states):
+        if needs_wrap[s]:
+            wrap_opens.setdefault(matched[s]["ctor"]["line"], []).append(s)
+            wrap_closes.setdefault(matched[s]["scope_end"], []).append(s)
+    for k in wrap_opens:
+        wrap_opens[k].sort(key=lambda s: -matched[s]["scope_end"])
+    for k in wrap_closes:
+        wrap_closes[k].sort(key=lambda s: -matched[s]["ctor"]["line"])
+
+    final_body = []
+    wrap_depth = 0
+    for li in range(len(body_lines)):
+        if li in wrap_opens:
+            for s in wrap_opens[li]:
+                base_ind = matched[s]["ctor"]["indent"]
+                final_body.append(("    " * wrap_depth) + base_ind + "{")
+                wrap_depth += 1
+        ln = out_body[li]
+        if ln is not None:
+            final_body.append((("    " * wrap_depth) + ln) if (wrap_depth and ln.strip()) else ln)
+        if li in wrap_closes:
+            for s in wrap_closes[li]:
+                wrap_depth -= 1
+                base_ind = matched[s]["ctor"]["indent"]
+                final_body.append(("    " * wrap_depth) + base_ind + "}")
+    if wrap_depth != 0:
+        return _decline("wrap_depth_mismatch")
+
+    # 14. Rebuild declarations, forward declarations, and emit EhObj structs
+    final_decls = []
+    for di, ln in enumerate(decl_lines):
+        if di == lframe_decl_rel:
+            if drop_lframe:
+                continue
+            final_decls.append(new_lframe_decl if new_lframe_decl is not None else ln)
+            continue
+        if di in replaced_v_decls:
+            continue
+        final_decls.append(ln)
+
+    body_joined = "\n".join(final_body)
+    drop_head_idx = set()
+    for s in range(n_states):
+        dva = st_info[s]["dtor_va"]
+        if not re.search(r"\bFUN_%x\b" % dva, body_joined):
+            for hi in fwd_line_idx.get(dva, []):
+                drop_head_idx.add(hi)
+
+    final_head = [ln for hi, ln in enumerate(head_lines) if hi not in drop_head_idx]
+    while final_head and not final_head[-1].strip():
+        final_head.pop()
+
+    dtor_specs = getattr(lf, "eh_raii_dtor_specs", None) or []
+    may_throw_by_state = {sp["state"]: bool(sp.get("emit_may_throw", True)) for sp in dtor_specs}
+    need_may_throw_macro = any(may_throw_by_state.get(s, True) for s in range(n_states))
+    macro_lines = []
+    if need_may_throw_macro:
+        if re.search(r"\bC2_DTOR_MAY_THROW\b", text):
+            return _decline("dtor_macro_name_collision")
+        macro_lines = [
+            "#if defined(_MSC_VER) && _MSC_VER >= 1900",
+            "#define C2_DTOR_MAY_THROW noexcept(false)",
+            "#else",
+            "#define C2_DTOR_MAY_THROW",
+            "#endif",
+        ]
+
+    struct_lines = []
+    for s in range(n_states):
+        cls = "EhObj%d_FUN_%x" % (s, st_info[s]["dtor_va"])
+        fields = _eh_scalar_fields(st_info[s]["obj_size"])
+        ptys = ctor_extra_tys[s]
+        ctor_va = matched[s]["ctor"]["callee"]
+        if ptys:
+            pdecl = ", ".join("%s p%d" % (t, i) for i, t in enumerate(ptys))
+            pargs = ", " + ", ".join("p%d" % i for i in range(len(ptys)))
+        else:
+            pdecl, pargs = "", ""
+        dtor_qual = " C2_DTOR_MAY_THROW" if may_throw_by_state.get(s, True) else ""
+        struct_lines.append("struct %s { %s %s(%s) { FUN_%x((__int64)this%s); } ~%s()%s; };" % (
+            cls, fields, cls, pdecl, ctor_va, pargs, cls, dtor_qual))
+
+    out_lines = (
+        final_head
+        + ([""] if final_head else [])
+        + macro_lines
+        + struct_lines
+        + ["", sig_line, "{"]
+        + final_decls
+        + final_body
+        + ["}"]
+        + trail_lines
+    )
+    lf.eh_raii_reason = "applied"
+    return "\n".join(out_lines), True
+
+
 def unit(img, va, size, opts=None):
     lf = Lifter(img, va, size, opts)
     il = lf.run()
@@ -4776,6 +7280,7 @@ def unit(img, va, size, opts=None):
     _LAYOUT[0] = (opts or {}).get("layout")
     em = make_emitter(il, params, ret)
     body = em.body()
+    lf.eh_call_vas = list(em.call_vas)
     have = lf.opts.get("callsig") or {}
     conflict = {cva: c for cva, c in em.calls.items() if len(c["sigs"]) > 1 and cva not in have}
     if conflict:
@@ -4806,7 +7311,7 @@ def unit(img, va, size, opts=None):
         body = il2c_lift.drop_dead(body)
     except Exception:
         pass
-    if ret != "void":
+    if ret not in ("void", "__m256", "__m256i", "__m256d"):
         body = re.sub(r"\breturn;", "return 0;", body)
     # the register webs (t1001..) are variables, not compiler temporaries: named v1001.. so that tools keying on
     # `t\d+` for cl's own temporaries (ncolsim.named, realize --from-ncol) keep them; after drop_dead, which
@@ -4816,14 +7321,15 @@ def unit(img, va, size, opts=None):
     if lf.opts.get("eh"):
         body = eh_wrap(body, lf.opts["eh"], ret)
     typed = ["%s a%d" % (CT.get(lf.args_read.get(p, "1008"), "__int64"), p) for p in range(nargs)]
-    need_imm = any(k in body for k in ("_mm_fmadd_", "_mm_fmsub_", "_mm_fnmadd_", "_mm_fnmsub_"))
+    need_imm = any(k in body or k in ret for k in ("_mm_fmadd_", "_mm_fmsub_", "_mm_fnmadd_", "_mm_fnmsub_", "_mm256_", "__m256"))
     head = ["#include <immintrin.h>"] if need_imm else (["#include <intrin.h>"] if em.intrin or "__m128" in body else [])
     if getattr(em, "mathh", False):
         head.insert(0, "#include <math.h>")
     if em.prelude:
         head.append("".join(em.prelude))
-    # a char array is 1-aligned: cl moves a vector through it with movups; one used as a vector is 16-aligned
-    head += ["extern %sunsigned char g_%x[];" % ("__declspec(align(16)) " if g in em.gl16 else "", g)
+    # a char array is 1-aligned: cl moves a vector through it with movups; one used as a vector is 16/32-aligned
+    head += ["extern %sunsigned char g_%x[];" % (
+             "__declspec(align(32)) " if g in em.gl32 else ("__declspec(align(16)) " if g in em.gl16 else ""), g)
              for g in sorted(em.gl)]
     head += ["extern __declspec(thread) unsigned char g_%x[];" % g for g in sorted(em.tls)]
     for cva, c in sorted(em.calls.items()):
@@ -4860,8 +7366,10 @@ def unit(img, va, size, opts=None):
         text = slot_structs(text)
     if lf.opts.get("nulljoin"):
         text = null_join_accessors(text, va)
-    if lf.opts.get("fneg"):
+    if lf.opts.get("fneg") or (not lf.opts.get("nofneg") and any(i.mnemonic in VEX_CMP for i in lf.ins)):
         text = float_negs(text)
+    if not lf.opts.get("notailjoin"):
+        text = factor_common_float_tail(text)
     if lf.opts.get("tailblock"):
         text = tail_blocks(text, va)
     if lf.opts.get("joinrel"):
@@ -4870,6 +7378,15 @@ def unit(img, va, size, opts=None):
         text = global_fnptrs(text)
     # INT_MIN: `-2147483648` is unary minus on an unsigned literal (C4146, refused as Q11; +2^31 in an __int64)
     text = re.sub(r"(?<![\w.])-2147483648(?![\w.])", "(-2147483647 - 1)", text)
+    lf.eh_raii_applied = False
+    lf.eh_raii_detail = ""
+    lf.eh_raii_dtor_specs = []
+    if lf.opts.get("noehraii"):
+        lf.eh_raii_reason = "disabled_noehraii"
+    elif lf.opts.get("eh"):
+        lf.eh_raii_reason = "eh_wrap_selected"
+    else:
+        text, lf.eh_raii_applied = rebuild_eh_raii_scopes(text, lf)
     text = drop_unused_decls(text, va)
     if lf.opts.get("bytewebs"):
         for n in lf.byte_webs():
@@ -4949,7 +7466,7 @@ def fp_mode(va, size=None):
         ins = []
     mode = None
     for k, i in enumerate(ins):
-        if i.mnemonic not in ("ucomiss", "comiss", "ucomisd", "comisd"):
+        if i.mnemonic not in ("ucomiss", "comiss", "ucomisd", "comisd") + VEX_CMP:
             continue
         mode = mode or "compare"                   # float compares, no equality evidence (yet): try both modes
         # (`comiss a, b; jb` is a < b under /fp:fast, but also !(a >= b) under /fp:precise: not evidence)
@@ -4971,7 +7488,7 @@ def check(va, size, text, workdir, flags=None, entry=None):
     d = os.path.join(workdir, "%x" % va)
     os.makedirs(d, exist_ok=True)
     sets = flag_sets(va, entry, flags)
-    if not flags and not re.search(r"\b(float|double|__m128\w*)\b", text):   # /fp:fast changes only float code
+    if not flags and not re.search(r"\b(float|double|__m128\w*|__m256\w*)\b", text):   # /fp:fast changes only float code
         sets = [f for f in sets if "/fp:fast" not in f or f in EXTRA_SETS] or sets
     json.dump(dict(address="0x%x" % va, size=size, name="FUN_%x" % va, flags=sets[0], accept_also=sets[1:]),
               open(os.path.join(d, "pack.json"), "w"))
