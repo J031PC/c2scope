@@ -634,7 +634,7 @@ static void symname(DWORD x) {
     if (rd(x + SNAME) && rstr(rd(rd(x + SNAME) + SNSTR), c, sizeof c)) out("%s", c);
     else out("%c%d", k == 3 ? 't' : k == 0xd ? 'k' : 's', rd(x + SNUM));
 }
-static int LEXT = 0x30, LLABT = 0x33, LBRCC = 0x0a, LFC = 0x18, FCDBG = 0;   /* extended dump layout, below */
+static int LEXT = 0x30, LLABT = 0x33, LBRCC = 0x0a, LFC = 0x18, FCDBG = 0, CASEDBG = 0;   /* extended dump layout, below */
 static int SSRN = 4;           /* `set ssrn <off>`: the name pointer in a front-end symbol (CODEADDR leaf, label; the VC6
                                 * back ends 12.00.8966 / 13.00.9044: 0x18) */
 static int FCP = 0;            /* `set fcp 1`: an FCONST leaf holds a pointer to its 80-bit value at `fcoff` (VC6) */
@@ -880,6 +880,12 @@ static void dumpilx(DWORD t, int max, const char *pf) {
             if (k == 18 && kindof(rd(t + LSRC)) == 4) { out(" ->"); }
             xnotes(t, k, op);
             out("\n");
+            if (k == 20 && CASEDBG) { /* raw switch record + first case node (porting a build's casen/casenx) */
+                DWORD n0 = rd(t + LEXT + 4); int q;
+                out("%sD switch %x ext %x head %x words", pf, t, rd(t + LEXT), n0);
+                for (q = 0; q < 12; q++) out(" %x", n0 ? rd(n0 + 4 * q) : 0);
+                out("\n");
+            }
             if (k == 20)
                 for (i = 0, l = rd(t + LEXT + 4); l && i < 4096; i++, l = rd(l + LCASEN)) {
                     out("%sC %x %d %d L%x\n", pf, t, rd(l + LCASE), rd(l + LCASE + 4), rd(l + LCASE + 8));
@@ -7058,6 +7064,7 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "ssrn")) { SSRN = (int)v; out("# ssrn %d\n", SSRN); }     /* marker: this DLL knows it */
     else if (!strcmp(nm, "fcp")) FCP = (int)v;
     else if (!strcmp(nm, "fcdbg")) FCDBG = (int)v;
+    else if (!strcmp(nm, "casedbg")) CASEDBG = (int)v;
     else if (!strcmp(nm, "brcc")) LBRCC = (int)v;
     else if (!strcmp(nm, "extin")) LEXTI = (int)v;
     else if (!strcmp(nm, "labsym")) LLABS = (int)v;
@@ -8419,6 +8426,8 @@ def write_cfg(cfg, img, hooks, maxn=None, exit_all=False, func=None, forced=None
             f.write("set ilview 1\n")
         if os.environ.get("C2TRACE_ILRAW"):          # "T R" raw words after each tuple and leaf (c2ncol.py --il)
             f.write("set ilraw %x\n" % int(os.environ["C2TRACE_ILRAW"]))
+        if os.environ.get("C2TRACE_CASEDBG"):        # raw switch case node words (porting casen/casenx)
+            f.write("set casedbg 1\n")
         if os.environ.get("C2TRACE_PASDUMP"):        # alias data after each IL dump (tools/dagsim.py)
             f.write("set pasdump 1\n")
         if os.environ.get("C2TRACE_ILSYMW"):         # with ilraw: "T S" the words of each leaf's symbol

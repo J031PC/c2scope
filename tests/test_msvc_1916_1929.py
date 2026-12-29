@@ -141,6 +141,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual((dll["mem"], dll["lmd"], dll["lmb"], dll["lmi"], dll["lms"]), ("20", "34", "2c", "30", "18"))
         self.assertEqual((dll["blk"], dll["lline"], dll["len"]), ("24", "1c", "20"))
         self.assertEqual((dll["ext"], dll["brcc"], dll["fcoff"], dll["fc64"]), ("38", "b", "20", "1"))
+        self.assertEqual((dll["casen"], dll["casenx"]), ("c", "0"))  # case node: low/high/label at +0xc, next at +0
         self.assertEqual((dll["ehop"], dll["ulabop"]), ("881", "8a7"))
         self.assertEqual((dll["snum"], dll["sname"], dll["skind"]), ("4", "8", "c"))
         self.assertEqual((dll["cfname"], dll["snstr"], dll["ssrn"]), ("c", "c", "c"))
@@ -148,6 +149,13 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertNotIn(forbidden_hook, t["hooks"])
         self.assertNotIn("force", t)
         self.assertNotIn("probes", t)
+        # internal NCol* helpers from the PDB module streams (S_LPROC32): in the table by name
+        for fn in ("NColProcessCandidate", "NColProcessCandidateRegion", "NColBestCoverage",
+                   "NColDeterminePhysregAvail", "NColSpillAllocatedReg", "NColRewriteCandidate"):
+            self.assertIn("@" + fn + "@4", t["functions"], fn)
+            self.assertNotIn(fn, t["absent_functions"])
+        self.assertEqual(t["opnames"].get("80e"), "OPONERROR")
+        self.assertEqual(t["opnames"].get("810"), "OPLEAVE")
         # the TileAllocator probes used while porting are not hooks of the port
         for probe in ("@TA_Allocate", "@TA_Color", "@TA_GetReg"):
             self.assertNotIn(probe, t["functions"])

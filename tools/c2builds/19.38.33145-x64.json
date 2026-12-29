@@ -51,8 +51,8 @@
   "ssrn": "c",
   "ext": "38",
   "extin": "4c",
-  "casen": "10",
-  "casenx": "4",
+  "casen": "c",
+  "casenx": "0",
   "labtup": "2a",
   "labsym": "2c",
   "brcc": "b",
@@ -1744,6 +1744,216 @@
    2805,
    "pdb",
    "?LateGlobalOptimizePreColor@@YIXPAUtagFUNC@@@Z"
+  ],
+  "@NColAddRegPrefRange@4": [
+   "35ec16",
+   188,
+   "pdb",
+   "NColAddRegPrefRange"
+  ],
+  "@NColAddToPreferences@4": [
+   "226b8b",
+   284,
+   "pdb",
+   "NColAddToPreferences"
+  ],
+  "@NColBenefitOfUsesInRange@4": [
+   "32c772",
+   188,
+   "pdb",
+   "NColBenefitOfUsesInRange"
+  ],
+  "@NColBestCoverage@4": [
+   "2a04c0",
+   4292,
+   "pdb",
+   "NColBestCoverage"
+  ],
+  "@NColBuildInfo@4": [
+   "227460",
+   4677,
+   "pdb",
+   "NColBuildInfo"
+  ],
+  "@NColCanExtendAlreadyProcessed@4": [
+   "32ddfd",
+   257,
+   "pdb",
+   "NColCanExtendAlreadyProcessed"
+  ],
+  "@NColCanRecalc@4": [
+   "22c355",
+   456,
+   "pdb",
+   "NColCanRecalc"
+  ],
+  "@NColCheapRangesToMinTupleRegions@4": [
+   "32e030",
+   217,
+   "pdb",
+   "NColCheapRangesToMinTupleRegions"
+  ],
+  "@NColCheckCanUseLoadedMemOpr@4": [
+   "2237e0",
+   1048,
+   "pdb",
+   "NColCheckCanUseLoadedMemOpr"
+  ],
+  "@NColCombineLifetimes@4": [
+   "16a121",
+   808,
+   "pdb",
+   "NColCombineLifetimes"
+  ],
+  "@NColCopyClusterToRangesArray@4": [
+   "3820c1",
+   452,
+   "pdb",
+   "NColCopyClusterToRangesArray"
+  ],
+  "@NColDetermineCovered@4": [
+   "22641f",
+   289,
+   "pdb",
+   "NColDetermineCovered"
+  ],
+  "@NColDeterminePhysregAvail@4": [
+   "225ffc",
+   1059,
+   "pdb",
+   "NColDeterminePhysregAvail"
+  ],
+  "@NColDeterminePhysregUseable@4": [
+   "226e48",
+   1306,
+   "pdb",
+   "NColDeterminePhysregUseable"
+  ],
+  "@NColFillInRangesAppears@4": [
+   "32dd4e",
+   175,
+   "pdb",
+   "NColFillInRangesAppears"
+  ],
+  "@NColFindFirstOverlappingAvailRegion@4": [
+   "2a17cf",
+   193,
+   "pdb",
+   "NColFindFirstOverlappingAvailRegion"
+  ],
+  "@NColFoldAwayRegion@4": [
+   "146089",
+   290,
+   "pdb",
+   "NColFoldAwayRegion"
+  ],
+  "@NColGetLoopStart@4": [
+   "32dc08",
+   78,
+   "pdb",
+   "NColGetLoopStart"
+  ],
+  "@NColIdentifyExtraPhysAvail@4": [
+   "226ca7",
+   417,
+   "pdb",
+   "NColIdentifyExtraPhysAvail"
+  ],
+  "@NColInitializeSyms@4": [
+   "35c266",
+   348,
+   "pdb",
+   "NColInitializeSyms"
+  ],
+  "@NColInsertUse@4": [
+   "1455c5",
+   673,
+   "pdb",
+   "NColInsertUse"
+  ],
+  "@NColIsNoLoadDef@4": [
+   "2a1890",
+   270,
+   "pdb",
+   "NColIsNoLoadDef"
+  ],
+  "@NColLoadCanBeRecalcd@4": [
+   "32c82e",
+   775,
+   "pdb",
+   "NColLoadCanBeRecalcd"
+  ],
+  "@NColMergeClusters@4": [
+   "36ed6c",
+   260,
+   "pdb",
+   "NColMergeClusters"
+  ],
+  "@NColMinimizeRangeLiveness@4": [
+   "32d3b0",
+   2136,
+   "pdb",
+   "NColMinimizeRangeLiveness"
+  ],
+  "@NColPhysregInOprList@4": [
+   "2a15f3",
+   476,
+   "pdb",
+   "NColPhysregInOprList"
+  ],
+  "@NColProcessCandidate@4": [
+   "224aba",
+   640,
+   "pdb",
+   "NColProcessCandidate"
+  ],
+  "@NColProcessCandidateRegion@4": [
+   "225a4a",
+   1426,
+   "pdb",
+   "NColProcessCandidateRegion"
+  ],
+  "@NColRangesToMinTupleRegions@4": [
+   "32cff3",
+   929,
+   "pdb",
+   "NColRangesToMinTupleRegions"
+  ],
+  "@NColRestoreExtraPhysAvail@4": [
+   "2247a3",
+   255,
+   "pdb",
+   "NColRestoreExtraPhysAvail"
+  ],
+  "@NColRewriteCandidate@4": [
+   "224d3a",
+   1224,
+   "pdb",
+   "NColRewriteCandidate"
+  ],
+  "@NColSeparateProcessedRegion@4": [
+   "32cc6f",
+   512,
+   "pdb",
+   "NColSeparateProcessedRegion"
+  ],
+  "@NColSpillAllocatedReg@4": [
+   "32aabc",
+   353,
+   "pdb",
+   "NColSpillAllocatedReg"
+  ],
+  "@NColSubsumption@4": [
+   "228790",
+   1633,
+   "pdb",
+   "NColSubsumption"
+  ],
+  "@NColUpdatePhysregAvail@4": [
+   "223c20",
+   1861,
+   "pdb",
+   "NColUpdatePhysregAvail"
   ]
  },
  "hooks": {
@@ -2280,44 +2490,9 @@
   "MscProcessPragstat",
   "MscRVO",
   "MscRVOProcessFunc",
-  "NColAddRegPrefRange",
-  "NColAddToPreferences",
-  "NColBenefitOfUsesInRange",
-  "NColBestCoverage",
-  "NColBuildInfo",
-  "NColCanExtendAlreadyProcessed",
-  "NColCanRecalc",
-  "NColCheapRangesToMinTupleRegions",
-  "NColCheckCanUseLoadedMemOpr",
-  "NColCombineLifetimes",
-  "NColCopyClusterToRangesArray",
-  "NColDetermineCovered",
-  "NColDeterminePhysregAvail",
-  "NColDeterminePhysregUseable",
-  "NColFillInRangesAppears",
-  "NColFindFirstOverlappingAvailRegion",
-  "NColFoldAwayRegion",
-  "NColGetLoopStart",
-  "NColIdentifyExtraPhysAvail",
-  "NColInitializeSyms",
-  "NColInsertUse",
-  "NColIsNoLoadDef",
-  "NColLoadCanBeRecalcd",
   "NColMdFixSeg",
   "NColMdGetEquivTypeFromType",
   "NColMdRequiresSingleSuccAirlock",
-  "NColMergeClusters",
-  "NColMinimizeRangeLiveness",
-  "NColPhysregInOprList",
-  "NColProcessCandidate",
-  "NColProcessCandidateRegion",
-  "NColRangesToMinTupleRegions",
-  "NColRestoreExtraPhysAvail",
-  "NColRewriteCandidate",
-  "NColSeparateProcessedRegion",
-  "NColSpillAllocatedReg",
-  "NColSubsumption",
-  "NColUpdatePhysregAvail",
   "NColorInitialize",
   "NewLiveRanges",
   "OrderGlobregs",
@@ -2436,6 +2611,10 @@
   "8a1": "OPBLKSTART",
   "8a2": "OPBLKEND",
   "8a3": "OPINLINE",
-  "8a7": "OPUSERLABEL"
+  "8a7": "OPUSERLABEL",
+  "809": "OPCATCHRET",
+  "80b": "OPFINALLYRET",
+  "80e": "OPONERROR",
+  "810": "OPLEAVE"
  }
 }
