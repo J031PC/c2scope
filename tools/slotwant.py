@@ -399,13 +399,14 @@ def model_edits(s, res, wants, focus):
             C = res["created"][cy]
             csz = max(E[m]["size"] for m in C["members"] if order.index(m) < order.index(X)) if any(
                 order.index(m) < order.index(X) for m in C["members"]) else C["size"]
-            if E[X]["size"] > 2 * csz:
+            size_over_80 = bool((s.get("fn") or {}).get("size_over_80"))
+            if E[X]["size"] > 2 * csz and not (size_over_80 and E[X]["size"] > 0x80 and csz > 0x80):
                 z = max(csz + 1, (E[X]["size"] + 1) // 2)
                 if z <= 2 * csz:
                     z = (z + 3) // 4 * 4
                     conf = {m for m in range(len(order)) if mdl.lod[Y] >> m & 1 or mdl.lod.get(m, 0) >> Y & 1}
                     for C2 in res["created"][cy + 1:]:
-                        if 2 * C2["size"] >= z:
+                        if 2 * C2["size"] >= z or (size_over_80 and z > 0x80 and C2["size"] > 0x80):
                             conf.update(C2["members"])
                     conf = sorted(c for c in conf if c in E and c not in C["members"])
                     cands.append(["add:bridge%d,%d,1,conf=%s" % (z, z, ";".join("#%d" % c for c in conf))])

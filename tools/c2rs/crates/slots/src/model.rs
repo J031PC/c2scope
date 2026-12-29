@@ -520,7 +520,9 @@ impl<'a> Model<'a> {
         let mut c = n as i64 - 1;
         while c >= npar as i64 {
             let cu = c as usize;
-            if x.size > 2 * cols[cu].size {
+            if x.size > 2 * cols[cu].size
+                && !(self.snap.ftrue("size_over_80") && x.size > 0x80 && cols[cu].size > 0x80)
+            {
                 tries.push((cu, Why::Size));
                 c -= 1;
                 continue;
@@ -592,6 +594,141 @@ impl<'a> Model<'a> {
             lo = last + 1;
         }
         Ok(())
+    }
+
+    fn stdsort_less(&self, p: &Col, x: &Col, d: bool) -> R<bool> {
+        if p.gs != x.gs {
+            return Ok(if d { p.gs > x.gs } else { p.gs < x.gs });
+        }
+        Ok(floordiv(1000 * p.uses, p.size)? > floordiv(1000 * x.uses, x.size)?)
+    }
+
+    fn stdsort_med3(&self, arena: &[Col], a: &mut [usize], f: usize, mi: usize, l: usize, d: bool) -> R<()> {
+        if self.stdsort_less(&arena[a[mi]], &arena[a[f]], d)? {
+            a.swap(mi, f);
+        }
+        if self.stdsort_less(&arena[a[l]], &arena[a[mi]], d)? {
+            a.swap(l, mi);
+            if self.stdsort_less(&arena[a[mi]], &arena[a[f]], d)? {
+                a.swap(mi, f);
+            }
+        }
+        Ok(())
+    }
+
+    fn stdsort_part(&self, arena: &[Col], a: &mut [usize], f: usize, l: usize, d: bool) -> R<(usize, usize)> {
+        let mi = f + (l - f) / 2;
+        let e = l - 1;
+        let c = e - f;
+        if c > 40 {
+            let s = (c + 1) >> 3;
+            let t = s * 2;
+            self.stdsort_med3(arena, a, f, f + s, f + t, d)?;
+            self.stdsort_med3(arena, a, mi - s, mi, mi + s, d)?;
+            self.stdsort_med3(arena, a, e - t, e - s, e, d)?;
+            self.stdsort_med3(arena, a, f + s, mi, e - s, d)?;
+        } else {
+            self.stdsort_med3(arena, a, f, mi, e, d)?;
+        }
+        let (mut pf, mut pl) = (mi, mi + 1);
+        while f < pf
+            && !self.stdsort_less(&arena[a[pf - 1]], &arena[a[pf]], d)?
+            && !self.stdsort_less(&arena[a[pf]], &arena[a[pf - 1]], d)?
+        {
+            pf -= 1;
+        }
+        while pl < l
+            && !self.stdsort_less(&arena[a[pl]], &arena[a[pf]], d)?
+            && !self.stdsort_less(&arena[a[pf]], &arena[a[pl]], d)?
+        {
+            pl += 1;
+        }
+        let (mut gf, mut gl) = (pl, pf);
+        loop {
+            while gf < l {
+                if self.stdsort_less(&arena[a[pf]], &arena[a[gf]], d)? {
+                } else if self.stdsort_less(&arena[a[gf]], &arena[a[pf]], d)? {
+                    break;
+                } else {
+                    if pl != gf {
+                        a.swap(pl, gf);
+                    }
+                    pl += 1;
+                }
+                gf += 1;
+            }
+            while f < gl {
+                if self.stdsort_less(&arena[a[gl - 1]], &arena[a[pf]], d)? {
+                } else if self.stdsort_less(&arena[a[pf]], &arena[a[gl - 1]], d)? {
+                    break;
+                } else {
+                    pf -= 1;
+                    if pf != gl - 1 {
+                        a.swap(pf, gl - 1);
+                    }
+                }
+                gl -= 1;
+            }
+            if gl == f && gf == l {
+                return Ok((pf, pl));
+            }
+            if gl == f {
+                if pl != gf {
+                    a.swap(pf, pl);
+                }
+                pl += 1;
+                a.swap(pf, gf);
+                pf += 1;
+                gf += 1;
+            } else if gf == l {
+                gl -= 1;
+                pf -= 1;
+                if gl != pf {
+                    a.swap(gl, pf);
+                }
+                pl -= 1;
+                a.swap(pf, pl);
+            } else {
+                gl -= 1;
+                a.swap(gf, gl);
+                gf += 1;
+            }
+        }
+    }
+
+    fn stdsort_range(&self, arena: &[Col], a: &mut [usize], mut f: usize, mut l: usize, mut ideal: i64, d: bool) -> R<()> {
+        while l - f > 32 {
+            if ideal <= 0 {
+                return Err(Err::Exit("c2slots: std::sort heap fallback not modelled".into()));
+            }
+            let (x, y) = self.stdsort_part(arena, a, f, l, d)?;
+            ideal = (ideal >> 1) + (ideal >> 2);
+            if x - f < l - y {
+                self.stdsort_range(arena, a, f, x, ideal, d)?;
+                f = y;
+            } else {
+                self.stdsort_range(arena, a, y, l, ideal, d)?;
+                l = x;
+            }
+        }
+        for i in (f + 1)..l {
+            let mut j = i;
+            while j > f && self.stdsort_less(&arena[a[j]], &arena[a[j - 1]], d)? {
+                a.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// MSVC STL std::sort matching tools/c2slots.py Model._stdsort (insertion sort <= 32, ninther 3-way above).
+    fn stdsort(&self, arena: &[Col], a: &mut [usize], start: usize, d: bool) -> R<()> {
+        if start >= a.len() {
+            return Ok(());
+        }
+        let slice = &mut a[start..];
+        let n = slice.len();
+        self.stdsort_range(arena, slice, 0, n, n as i64, d)
     }
 
     fn allotemp_up(alloc: i64, size: i64, align: i64) -> (i64, i64) {
@@ -766,7 +903,11 @@ impl<'a> Model<'a> {
         let sort = t > 0x80 || gs || (sn.ftrue("gscopies") && !v13);
         let mut perm: Vec<usize> = (0..cols.len()).collect();
         if sort {
-            self.qsort(&cols, &mut perm, nfixed as i64, cols.len() as i64 - 1, sn.ftrue("ebp"))?;
+            if sn.fget("sort").and_then(|v| v.as_str()) == Some("stdsort") {
+                self.stdsort(&cols, &mut perm, nfixed, sn.ftrue("ebp"))?;
+            } else {
+                self.qsort(&cols, &mut perm, nfixed as i64, cols.len() as i64 - 1, sn.ftrue("ebp"))?;
+            }
         }
         let mut offs: HashMap<i64, Option<i64>> = HashMap::new();
         let mut alloc = sn.fint("alloc").unwrap_or(0);
@@ -976,4 +1117,86 @@ pub fn run_edits(s: &Snap, edits: &[String]) -> R<(Res, Edited)> {
     let nall = (mx + 1).max(s.nstack.unwrap_or(0));
     let res = Model::new(&ed.elems, &ed.lod, s, nall).run(&ed.order, true)?;
     Ok((res, ed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn size_over_80_rule_merges_only_when_enabled() {
+        let mk = |so80: bool| {
+            let v = json!({
+                "fn": { "size_over_80": so80, "up": true, "tround": 8, "cap": 16, "undo": false, "ebp": false },
+                "elems": {
+                    "0": { "idx": 0, "size": 0x90, "uses": 1, "param": false, "align": 3 },
+                    "1": { "idx": 1, "size": 0x200, "uses": 1, "param": false, "align": 3 }
+                },
+                "lod": { "0": [], "1": [] },
+                "order": [0, 1],
+                "listing": {}
+            });
+            Snap::from_value(&v)
+        };
+        let r_off = base_run(&mk(false)).unwrap();
+        let r_on = base_run(&mk(true)).unwrap();
+        assert_eq!(r_off.ncols(), 2);
+        assert_eq!(r_on.ncols(), 1);
+    }
+
+    #[test]
+    fn stdsort_differs_from_qsort_and_preserves_ties_below_32() {
+        // 1) <= 32 colours: insertion sort is stable on equal keys, whereas qsort swaps around mid pivot
+        let mk_small = |sort_kind: &str| {
+            let mut elems = serde_json::Map::new();
+            let mut order = Vec::new();
+            for i in 0..8i64 {
+                let uses = if i == 4 { 9 } else { 1 };
+                let conf: Vec<i64> = (0..8i64).filter(|&j| j != i).collect();
+                elems.insert(i.to_string(), json!({ "idx": i, "size": 4, "uses": uses, "param": false, "align": 3, "lod": conf }));
+                order.push(i);
+            }
+            let v = json!({
+                "fn": { "sort": sort_kind, "up": true, "tround": 8, "cap": 16, "undo": false, "ebp": false, "gs": true },
+                "elems": elems,
+                "_order": order,
+                "listing": {}
+            });
+            Snap::from_value(&v)
+        };
+        let r_q = base_run(&mk_small("qsort")).unwrap();
+        let r_s = base_run(&mk_small("stdsort")).unwrap();
+        assert_eq!(r_s.perm, vec![4, 0, 1, 2, 3, 5, 6, 7]);
+        assert_ne!(r_q.perm, r_s.perm);
+
+        // 2) > 40 colours: ninther three-way partition sorts descending by key and differs from qsort on ties
+        let mk_big = |sort_kind: &str| {
+            let n = 45i64;
+            let mut elems = serde_json::Map::new();
+            let mut order = Vec::new();
+            for i in 0..n {
+                let uses = (i * 7) % 11 + 1;
+                let conf: Vec<i64> = (0..n).filter(|&j| j != i).collect();
+                elems.insert(i.to_string(), json!({ "idx": i, "size": 4, "uses": uses, "param": false, "align": 3, "lod": conf }));
+                order.push(i);
+            }
+            let v = json!({
+                "fn": { "sort": sort_kind, "up": true, "tround": 8, "cap": 16, "undo": false, "ebp": false, "gs": true },
+                "elems": elems,
+                "_order": order,
+                "listing": {}
+            });
+            Snap::from_value(&v)
+        };
+        let b_q = base_run(&mk_big("qsort")).unwrap();
+        let b_s = base_run(&mk_big("stdsort")).unwrap();
+        assert_eq!(b_s.perm.len(), 45);
+        for w in b_s.perm.windows(2) {
+            let kp = 1000 * b_s.arena[w[0]].uses / b_s.arena[w[0]].size;
+            let kx = 1000 * b_s.arena[w[1]].uses / b_s.arena[w[1]].size;
+            assert!(kp >= kx);
+        }
+        assert_ne!(b_q.perm, b_s.perm);
+    }
 }
