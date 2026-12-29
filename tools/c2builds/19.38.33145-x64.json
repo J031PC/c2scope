@@ -1979,7 +1979,22 @@
    "@dop2_EncodeAndRelated@4",
    "@EncEmitFunc@4"
   ],
-  "il_spec": "=td3f0>0>0>0xc$,td3f0>0>8>0>0x1c%"
+  "il_spec": "=td3f0>0>0>0xc$,td3f0>0>8>0>0x1c%",
+  "ncol": [
+   "10224aba=ecx>4>8>0xc$,ecx>4>4,ecx>4>0xc,ecx>0x74,ecx>0x6c,ecx>0x70",
+   "10225b08=eax>4~10082fb0$",
+   "10225bb6=ebp>0x14>4~10082fb0$,esi>0x24,esi>0x28,esi>0x34",
+   "1032aabc=ecx>4~10082fb0$",
+   "10224d3a=ecx>4>8>0xc$,ecx>4>4,ecx>4>0xc,ecx>8>0x1c>4~10082fb0$,ecx>8>0>0x1c>4~10082fb0$,ecx>8>0>0>0x1c>4~10082fb0$"
+  ],
+  "ncol_state": "10207cac=teea8>0,tee8c>0,teeac>0#%(nblk)d,tee60>0#%(ntup)d,tee58>0#%(ninfo)d,td42c>0",
+  "ncol_fn": "@NColor@4=td3f0>0>0>0xc$",
+  "ncol_pref": "10225b03=ebx*16:4:0x38:0x34,edi>4>0x48,eax>0#4",
+  "regs_cand": [
+   "1016ab51=ebx,ebx>0x18,ebx>0x20,ebx>0x20>0xc,ebx>0x20>8>0xc$,ebx>0xc",
+   "1016ab60=ebx,ebx>0x20,ebx>0x20>0xc,ebx>0x20>8>0xc$",
+   "1016ac5b=ebx,ebx>0x20,ebx>0x20>0xc,ebx>0x20>8>0xc$"
+  ]
  },
  "regnames": {
   "1": "rax",

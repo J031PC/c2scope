@@ -145,7 +145,9 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual((dll["ehop"], dll["ulabop"]), ("881", "8a7"))
         self.assertEqual((dll["snum"], dll["sname"], dll["skind"]), ("4", "8", "c"))
         self.assertEqual((dll["cfname"], dll["snstr"], dll["ssrn"]), ("c", "c", "c"))
-        for forbidden_hook in ("ncol", "ncol_state", "ncol_pref", "slots", "symkeys", "constfold"):
+        for required_hook in ("ncol", "ncol_state", "ncol_fn", "ncol_pref", "regs_cand"):
+            self.assertIn(required_hook, t["hooks"])
+        for forbidden_hook in ("slots", "symkeys", "constfold"):
             self.assertNotIn(forbidden_hook, t["hooks"])
         self.assertNotIn("force", t)
         self.assertNotIn("probes", t)
@@ -238,6 +240,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
         ]
         for ver in ("19.16", "19.29", "19.38"):
             for script, args, needle in cases:
+                if ver == "19.38" and script == "c2ncol.py":
+                    continue  # c2ncol is ported on 19.38
                 with self.subTest(ver=ver, script=script, arg=args[0]):
                     p = subprocess.run(
                         [sys.executable, "-B", str(ROOT / "tools" / script), "--c2", ver] + args,
@@ -522,6 +526,42 @@ class Msvc1916And1929Tests(unittest.TestCase):
         for ver, exp in expected.items():
             with mock.patch.dict(os.environ, {"C2_BUILD": ver}):
                 self.assertEqual(c2sched17._opsched_k8_meta(), exp)
+
+    def test_c2ncol_1938_normalization_and_parse(self):
+        import c2ncol
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
+            self.assertTrue(c2ncol.is_1938())
+            self.assertEqual(c2ncol.tls(0xF640), 0xEE50)
+            self.assertEqual(c2ncol.tls(0xF65C), 0xEE6C)
+            self.assertEqual(c2ncol.tls(0xF6A0), 0xEEB0)
+            self.assertEqual(c2ncol._norm_1938_reg(1), 1)
+            self.assertEqual(c2ncol._norm_1938_reg(120), 112)
+            self.assertEqual(c2ncol._norm_1938_reg(152), 112)
+            self.assertEqual(c2ncol._norm_1938_reg(200), 144)
+            self.assertEqual(c2ncol._norm_1938_reg(360), 320)
+            self.assertEqual(c2ncol._norm_1938_reg(392), 336)
+            # SparseBitVector node [next, base, lo, hi]: 19.38 fxmm0l (360 = 320+40) -> 17.00 320
+            self.assertEqual(c2ncol._norm_1938_bv([0, 320, 0, 1 << 8]), [320, 1, 0, 0])
+            # 31-dword blockInfo (depth=2 at +29) packed to 13-dword (depth=2 at +11),
+            # 0x88 lifetime stride, and # c2trace base relocated anti-pref globals
+            blk_words = ["0"] * 31
+            blk_words[29] = "2"
+            avail_empty = " ".join("[]" for _ in c2ncol.avail_regs())
+            pw_empty = " ".join("[]" for _ in c2ncol.prefwin_regs())
+            trace = "\n".join([
+                "# c2trace base 6b1c0000 hooks 8",
+                'E 0 0 6 0 0 0 0 0 0 0 0 | "?f@@YAHH@Z"',
+                f"E 1 0 5 0 0 0 0 0 0 0 0 | 5 10 [0 2] [0 1] [{' '.join(blk_words)}] 1 {avail_empty} {pw_empty}",
+                'E 2 0 0 0 0 0 0 0 0 0 0 | "x$1" 3 4 a 1 4 [1 4] [1 4] 1 4 78 6bc1f410 1088 1000 2000',
+            ])
+            fns = c2ncol.parse_all(trace)
+            self.assertEqual(len(fns), 1)
+            st = fns[0]["state"]
+            self.assertEqual(st["info"][11], 2)
+            self.assertEqual(st["anti"], [0x6B1C0000 + 0xA5F3F8, 0x6B1C0000 + 0xA5F404, 0x6B1C0000 + 0xA5F410])
+            c = fns[0]["cands"][0]
+            self.assertEqual(c["index"], 1)
+            self.assertEqual(c["tied"], 112)
 
 
 if __name__ == "__main__":
