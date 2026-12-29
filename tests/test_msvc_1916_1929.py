@@ -562,6 +562,18 @@ class Msvc1916And1929Tests(unittest.TestCase):
             c = fns[0]["cands"][0]
             self.assertEqual(c["index"], 1)
             self.assertEqual(c["tied"], 112)
+            # --il / --cov / --dpa normalization (REGSET, COVBEST, DPA)
+            trace2 = "\n".join([
+                'E 0 0 6 0 0 0 0 0 0 0 0 | "?g@@YAHH@Z"',
+                'E 1 0 9 0 0 0 0 0 0 0 0 | 82ef1a4 11 [0 2 140 0] [0 0 100 100]',
+                'E 2 0 0 0 0 0 0 0 0 0 0 | "v$1" 3 4 a 1 4',
+                'E 3 0 12 0 0 0 0 0 0 0 0 | 64 168 1 4 64 0',
+                'E 4 0 17 0 0 0 0 0 0 0 0 | 168',
+            ])
+            fns2 = c2ncol.parse_all(trace2)
+            self.assertEqual(fns2[0]["regsets"][0]["regs"], [1, 320])
+            self.assertEqual(fns2[0]["cands"][0]["covbest"][0]["reg"], 320)
+            self.assertEqual(fns2[0]["cands"][0]["dpa"][0], ["cover", 320])
 
 
 if __name__ == "__main__":

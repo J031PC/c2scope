@@ -89,6 +89,19 @@ PREFWIN_REGS_X86 = list(range(1, 9)) + list(range(85, 93))
 # 0x10a5f404 / 0x10a5f410), blockInfo is 0x7c bytes (31 dwords, zone depth at +0x74 = dword 29), and TLS f6xx
 # words sit 0x7f0 lower (eeXX). Register numbers: rax..r15 1..16, zmm0..15 120..135, ymm0..15 152..167,
 # xmm0..15 200..215, fxmm0l..15l 360..375, fxmm0s..15s 392..407.
+# 19.38 x64 (VS 2022 17.8) --il, --cov and --dpa probes (recovered from c2.dll 19.38.33145 disassembly)
+FN_FLAGS_1938 = ",ecx>0xfc"
+PRE_HOOK_1938 = "10228790=td3f0>0>0>0xc$,td3f0>0>8>0>0x1c%"
+REGSET_HOOK_1938 = "10227e4b=ebp>-0x20,ebp>-0x14,edi>0x20>0*16:4:8:0,edi>0x20>0*16:12:12:0"
+PERFUNC_HOOK_1938 = "101dd7c5=ecx>0xfc,ecx>0x100,t115b8>0,tff7c>0"
+COVREG_HOOK_1938 = ("102a0814=ecx,ebp>-0x18>4,ebp>-0x88,ebp>-0x54*%d:16:20,ebp>-0x54*%d:24:28,ebp>-0x54*%d:8:12"
+                    % (NCLU, NCLU, NCLU))
+COVBEST_HOOK_1938 = "102a1336=ecx,ebp>-0x18>4,edx>0x10,edx>0x14,edx>0x18,edx>0x1c"
+SEPARATE_HOOK_1938 = "1032cc6f=s2,edx>0x24,edx>0x28,tee78>0#%d" % (6 * NSEP)
+MINKEPT_HOOK_1938 = "1032cca4=eax*%d" % NSEP
+MINREST_HOOK_1938 = "1032cd4c=esi*%d" % NSEP
+DPA_HOOKS_1938 = ["102260ae=esi", "102261e0=esi>4", "10226360=esi>4,eax", "102263a4=esi>4", "10439d35=esi>4"]
+
 AVAIL_REGS_1938 = list(range(1, 17)) + list(range(360, 376)) + list(range(392, 408))
 PREFWIN_REGS_1938 = list(range(1, 17)) + list(range(120, 136))
 ANTI_1938_RVA = [0xa5f3f8, 0xa5f404, 0xa5f410]
@@ -333,9 +346,11 @@ def parse_all(text, fn_flags=False, absent0=None):
             if kind == COVREG and len(v) >= 6:
                 cl = [dict(begin=b, end=e, benefit=bn, cost=co, blocks=bl) for (b, e), (bn, co), bl in
                       zip(pairs(v[3]), pairs(v[4]), pairs(v[5]))]
-                cur.setdefault("cov", []).append(dict(reg=g(v[1]), score=g(v[0]), best=g(v[2]), clusters=cl))
+                rg_ = _norm_1938_reg(g(v[1])) if is_1938() else g(v[1])
+                cur.setdefault("cov", []).append(dict(reg=rg_, score=g(v[0]), best=g(v[2]), clusters=cl))
             elif kind == COVBEST and len(v) >= 6:
-                cur.setdefault("covbest", []).append(dict(score=g(v[0]), reg=g(v[1]), begin=g(v[2]), end=g(v[3]),
+                rg_ = _norm_1938_reg(g(v[1])) if is_1938() else g(v[1])
+                cur.setdefault("covbest", []).append(dict(score=g(v[0]), reg=rg_, begin=g(v[2]), end=g(v[3]),
                                                           benefit=g(v[4]), cost=g(v[5])))
             elif kind == SEPARATE and len(v) >= 4:
                 n, w = g(v[0]) or 0, arr(v[3]) if v[3].startswith("[") else []
@@ -349,7 +364,10 @@ def parse_all(text, fn_flags=False, absent0=None):
         if DPA_TRY <= kind <= DPA_A and cur is not None:                # --dpa
             g = lambda x: hx(x) if x not in ("?", "") else None
             tag = ("try", "cover", "C", "B", "A")[kind - DPA_TRY]
-            cur.setdefault("dpa", []).append([tag] + [g(x) for x in v])
+            vals = [g(x) for x in v]
+            if is_1938() and vals:
+                vals[0] = _norm_1938_reg(vals[0])
+            cur.setdefault("dpa", []).append([tag] + vals)
             continue
         if kind == REGSET:                 # --il: a REGSET leaf's registers (NColBuildInfo, before il_pre)
             if len(v) >= 4 and v[2].startswith("[") and v[3].startswith("["):
@@ -358,6 +376,8 @@ def parse_all(text, fn_flags=False, absent0=None):
                 for k in range(min(len(lo), len(hi)) // 2):
                     base, m = lo[2 * k], lo[2 * k + 1] | hi[2 * k] << 32
                     regs += [base + i for i in range(64) if m >> i & 1]
+                if is_1938():
+                    regs = [_norm_1938_reg(r) for r in regs]
                 rec.setdefault("regsets", []).append(dict(tup=v[0], n=hx(v[1]), regs=regs))
             continue
         if kind == CAND:
@@ -673,20 +693,27 @@ def main(argv):
             st += "," + ",".join(state_export_specs())     # availability, preference windows, anti sets
             if a.il:          # the whole tuple stream (NColDoLiveness numbers every tuple from 1), raw words
                 st += ",t%s>0>8>0>0x1c%%" % curfunc()
-                os.environ.setdefault("C2TRACE_ILRAW", "12")
+                os.environ.setdefault("C2TRACE_ILRAW", "15" if is_1938() else "12")
                 os.environ.setdefault("C2TRACE_ILSYMW", "11")    # each leaf's symbol: +0xc root, +0x24 / +0x28
                 os.environ.setdefault("C2TRACE_ILPAS", "28")
         hk.append(st)
-        hk.append(c2build.hooks("ncol_fn", None) + (FN_FLAGS if a.export and a.il else ""))
+        hk.append(c2build.hooks("ncol_fn", None) + ((FN_FLAGS_1938 if is_1938() else FN_FLAGS) if a.export and a.il else ""))
         hk.append(c2build.hooks("ncol_pref", None))
-        if a.export and a.il and c2build.name() == "17.00.61030-x64":   # hardcoded 17.00.61030-x64 probes only
-            hk.append(PRE_HOOK)
-            hk.append(REGSET_HOOK)
-            hk.append(PERFUNC_HOOK)
-            if a.cov or a.dpa:
-                hk += [COVREG_HOOK, COVBEST_HOOK, SEPARATE_HOOK, MINKEPT_HOOK, MINREST_HOOK]
-            if a.dpa:
-                hk += DPA_HOOKS
+        if a.export and a.il and c2build.name() in ("17.00.61030-x64", "19.38.33145-x64"):
+            if is_1938():
+                hk += [PRE_HOOK_1938, REGSET_HOOK_1938, PERFUNC_HOOK_1938]
+                if a.cov or a.dpa:
+                    hk += [COVREG_HOOK_1938, COVBEST_HOOK_1938, SEPARATE_HOOK_1938, MINKEPT_HOOK_1938, MINREST_HOOK_1938]
+                if a.dpa:
+                    hk += DPA_HOOKS_1938
+            else:
+                hk.append(PRE_HOOK)
+                hk.append(REGSET_HOOK)
+                hk.append(PERFUNC_HOOK)
+                if a.cov or a.dpa:
+                    hk += [COVREG_HOOK, COVBEST_HOOK, SEPARATE_HOOK, MINKEPT_HOOK, MINREST_HOOK]
+                if a.dpa:
+                    hk += DPA_HOOKS
         if a.absent:                       # T25: the leaf walk, the enregister-test passes, the candidate
             ah = absent_hooks()            # stores, and the pre-GlobalOptimize IL — appended last (after
             if ah is None:                 # the --il/--cov/--dpa hooks, whose kind indexes are constants)
@@ -713,6 +740,14 @@ def main(argv):
         import json
         fns = [f for f in parse_all(text, fn_flags=a.il, absent0=absent0) if f["cands"]]
         if a.il:
+            if is_1938():
+                import ncolil
+                reg_alias = ncolil.canonical_reg_alias((c2build.get("regnames") or {}).values())
+                for f in fns:
+                    for key in ("il", "il_pre"):
+                        if f.get(key):
+                            f[key] = ncolil.normalize_phys_regs(
+                                ncolil.normalize_raw_il(f[key], c2build.name()), reg_alias)
             for f in fns:                     # the REGSET probe ran: a function without an event has no such leaf
                 f.setdefault("regsets", [])
         if a.absent:
