@@ -2,7 +2,7 @@
 """The x64 scheduler of cl 17.00 (x86_amd64 c2.dll), traced: in which order and why each region's instructions
 were issued.  Doc: docs/c2/sched17.md (the map: work/port1700/sched_map.md).
 
-usage: c2sched17.py SRC --func F [--ready] [--check] [--predict] [--il] [--raw] [-- <cl args>]     (--c2 17.00)
+usage: c2sched17.py SRC --func F [--ready] [--check] [--predict] [--il] [--raw] [-- <cl args>]     (--c2 17.00/19.38)
        c2sched17.py diff SRC [--func F] [--verbose] [--json OUT] [--keep DIR] [-- <cl args>]       (--c2 17.00/19.16/19.29/19.38)
        c2sched17.py EXPORT.json [--predict]          (an --export file: no compile)
   --check: replay every region with the model (tools/c2sched17.py simulate) against the traced issue order
@@ -36,15 +36,19 @@ def is_1938():
 
 
 _OPC38 = None
+SYN_BASE = 0x1000              # synthetic model opcode for an unmapped 19.38 opcode: SYN_BASE + its 19.38 index
+_SYN_ROWS = dict(atom={}, k8={})   # synthetic model opcode -> 19.38 OpSchedInfoAtom / OpSchedInfoK8 row
 
 
 def _opc_1938(opc):
-    """19.38 tuple opcode -> a 17.00 opcode with the same scheduler model row: the model tables and callback rules
-    are written in 17.00 opcode numbers. 19.38's name table has duplicates (two movsd / movss / movd / movq,
-    pslld, unpcklps, ...) and renamed entries (17.00 movsdx is 19.38 movsd): after the k-th same-name occurrence,
-    an extra occurrence takes the 17.00 opcode `_name` or the same name whose OpSchedInfoAtom row is equal, and
-    movsd maps to movsdx / _movsd by row. Ambiguous or new opcodes become 0, so prediction disagrees with the trace
-    and the caller falls back to the traced DAG."""
+    """19.38 tuple opcode -> a 17.00 opcode with the same scheduler model row (or a synthetic model opcode
+    SYN_BASE + the 19.38 opcode, with its own 19.38 model rows, when there is none). 19.38's name table has
+    duplicates (two movsd / movss / movd / movq, pslld, unpcklps, ...) and renamed entries (17.00 movsdx is 19.38
+    movsd); after the k-th same-name occurrence an extra occurrence takes the 17.00 opcode `_name` or same-name
+    entry with the same OpSchedInfoAtom + OpSchedInfoK8 row pair; movsd maps to movsdx / _movsd, and a bnd-prefixed
+    branch/call maps to the unprefixed one when the rows match. Everything else (19.38-only instructions) keeps its
+    own 19.38 rows under SYN_BASE + raw index; only raw opcodes outside the name table (the label pseudo-opcode
+    2201) map to 0."""
     global _OPC38
     if _OPC38 is None:
         import struct, pefile, json
@@ -83,17 +87,20 @@ def _opc_1938(opc):
         if p17 is None:
             _OPC38 = {}
         else:
+            k8_38 = int((t38.get("globals") or {}).get("_OpSchedInfoK8", "100fa738"), 16)
             im17, b17 = image(p17)
             n17 = names(im17, b17, int(t17["dll"]["opname"], 16), int(t17["dll"]["opcount"], 16))
             r38 = rows(im38, b38, ATOM38, len(n38))
+            rk38 = rows(im38, b38, k8_38, len(n38))
             r17 = rows(im17, b17, ATOM17, len(n17))
+            rk17 = rows(im17, b17, 0x10012788, len(n17))
             from collections import defaultdict
             occ17 = defaultdict(list)
             for i, nm in enumerate(n17):
                 occ17[nm].append(i)
 
-            def find17(nm, row):
-                c = {j for j in occ17.get(nm, []) if r17[j] == row}
+            def find17(nm, pair):
+                c = {j for j in occ17.get(nm, []) if (r17[j], rk17[j]) == pair}
                 return c.pop() if len(c) == 1 else 0
 
             alias = {"movsd": ("movsdx", "_movsd")}   # 19.38 renamed 17.00's movsdx / _movsd
@@ -102,14 +109,50 @@ def _opc_1938(opc):
             for i, nm in enumerate(n38):
                 k = seen[nm]
                 seen[nm] += 1
+                pair = (r38[i], rk38[i])
                 if nm in alias:
-                    m[i] = find17(alias[nm][k], r38[i]) if k < len(alias[nm]) else 0
+                    m[i] = find17(alias[nm][k], pair) if k < len(alias[nm]) else 0
                 elif k < len(occ17[nm]):
                     m[i] = occ17[nm][k]
                 else:
-                    m[i] = find17(nm, r38[i]) or find17("_" + nm, r38[i])
+                    m[i] = find17(nm, pair) or find17("_" + nm, pair)
+                if not m[i] and nm.startswith("bnd "):
+                    base = nm[4:]
+                    for cand in (base, "_" + base):
+                        c = {j for j in occ17.get(cand, []) if (r17[j], rk17[j]) == pair}
+                        if c:
+                            m[i] = min(c)
+                            break
+                if not m[i] and i > 0:
+                    sid = SYN_BASE + i
+                    m[i] = sid
+                    _SYN_ROWS["atom"][sid] = r38[i] if r38[i] is not None else (0, 0, 0)
+                    _SYN_ROWS["k8"][sid] = rk38[i] if rk38[i] is not None else (0, 0, 0)
             _OPC38 = m
     return _OPC38.get(opc, 0)
+
+
+def _install_oprows(oprows):
+    """Install export JSON `oprows` ({synthetic model opcode: [atom row, k8 row]}) for offline --predict/--check."""
+    for k, v in (oprows or {}).items():
+        sid = int(k)
+        a, b = (v[0], v[1]) if len(v) > 1 else (v[0], (0, 0, 0))
+        _SYN_ROWS["atom"][sid] = tuple(a) if a is not None else (0, 0, 0)
+        _SYN_ROWS["k8"][sid] = tuple(b) if b is not None else (0, 0, 0)
+
+
+def _model_row(kind, opc):
+    if opc is None:
+        return None
+    if 0 < opc < 0x4f5:
+        return _c2_1700()[kind][opc]
+    if opc >= SYN_BASE:
+        return _SYN_ROWS[kind].get(opc)
+    return None
+
+
+def _model_opc_ok(opc):
+    return opc is not None and (0 < opc < 0x4f5 or opc in _SYN_ROWS["atom"] or opc in _SYN_ROWS["k8"])
 
 
 _C2_38 = {}
@@ -682,7 +725,13 @@ def main(argv):
                     if f.get("model") == "atom":
                         v = sel_tuple(x)
                         x["port"], x["thr"] = atom_port(v), atom_throughput(v)
-        json.dump(dict(c2=c2build.name(), src=os.path.basename(a.src), functions=fns), open(a.export, "w"))
+        d = dict(c2=c2build.name(), src=os.path.basename(a.src), functions=fns)
+        used = {s_["opc"] for f in fns for r in f["regions"] for s_ in (r.get("nodes") or []) + (r.get("sel") or [])
+                if (s_.get("opc") or 0) >= SYN_BASE}
+        if used:
+            d["oprows"] = {str(op): [list(_SYN_ROWS["atom"].get(op, (0, 0, 0))),
+                                     list(_SYN_ROWS["k8"].get(op, (0, 0, 0)))] for op in sorted(used)}
+        json.dump(d, open(a.export, "w"))
         print("%d functions -> %s" % (len(fns), a.export))
         return 0
     if a.predict:
@@ -711,6 +760,7 @@ def rust_engine():
 def load_export(path):
     import json
     d = json.load(open(path))
+    _install_oprows(d.get("oprows"))
     fns = d["functions"]
     fusion = str(d.get("c2", "")).startswith("19.38")
     for f in fns:
@@ -984,7 +1034,7 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
         for n in issued:
             u = by[n]["u"] or 0
             if atom:     # cold 0x102d3a92: busy = max(busy, SchmdDagThroughput), real opcodes only
-                if by[n]["opc"] is not None and 0 < by[n]["opc"] < 0x4f5:
+                if _model_opc_ok(by[n]["opc"]):
                     busy[u] = max(busy.get(u, 0), thr[n])
                 continue
             busy[u] = max(busy.get(u, 0), 0) + by[n]["lat"]
@@ -1034,10 +1084,10 @@ def _s8(x):
 
 
 def atom_row(opc):
-    """OpSchedInfoAtom row (latency, throughput, port words); 0, 0, 0 for opcode 0 and >= 0x4f5."""
-    if opc is None or not 0 < opc < 0x4f5:
-        return 0, 0, 0
-    return _c2_1700()["atom"][opc]
+    """OpSchedInfoAtom row (latency, throughput, port words): the 17.00 table for a mapped opcode, the 19.38 row
+    for a synthetic model opcode (SYN_BASE + raw 19.38 index); 0, 0, 0 when there is no row."""
+    r = _model_row("atom", opc)
+    return r if r is not None else (0, 0, 0)
 
 
 def _lf(t, side, i):
@@ -1227,9 +1277,12 @@ def _atom_lat_cb(t):
 
 def atom_unit(t):
     """SchmdInstrFuncUnitID with the Atom masks {2, 1, 4, 0, 0} on the port word."""
-    if t is None or not 0 < (t["opc"] or 0) < 0x4f5:
+    if t is None:
         return 0
-    m = atom_row(t["opc"])[2]
+    r = _model_row("atom", t["opc"])
+    if r is None:
+        return 0
+    m = r[2]
     return next((u for u, b in enumerate(ATOM_MASKS) if m & b), 0)
 
 
@@ -1310,6 +1363,7 @@ def have_c2_1700():
 
 
 _RN = {}
+_REGN = {}
 
 
 def _regnames17():
@@ -1320,6 +1374,32 @@ def _regnames17():
         tab = json.load(open(os.path.join(here, "tools", "c2builds", "17.00.61030-x64.json"))).get("regnames")
         _RN.update({n: int(r) for r, n in tab.items()} if tab else _c2_1700()["regs"])
     return _RN
+
+
+def _regnames_leaf():
+    """Register names the IL reader accepts: the 17.00 table plus 19.38's AVX-512 / mask / bounds names mapped to
+    the model's register families (zmmN/ymmN/xmmN 0..15 -> 112+N, 16..31 -> 600+N; k0..7 -> 500..507; bnd0..3
+    -> 520..523; tmm0..7 -> 560..567)."""
+    if not _REGN:
+        r = _regnames17()
+        _REGN.update(r)
+        for n in range(32):
+            v = 112 + n if n < 16 else 600 + n
+            _REGN.setdefault("zmm%d" % n, v)
+            if n >= 16:
+                _REGN.setdefault("ymm%d" % n, v)
+                _REGN.setdefault("xmm%d" % n, v)
+                for suf in ("h", "l", "s", "W"):
+                    _REGN.setdefault("xmm%d%s" % (n, suf), v)
+        for n in range(8):
+            _REGN.setdefault("k%d" % n, 500 + n)
+            _REGN.setdefault("tmm%d" % n, 560 + n)
+        for n in range(4):
+            _REGN.setdefault("bnd%d" % n, 520 + n)
+        for n in range(16, 32):
+            _REGN.setdefault("fxmm%dl" % n, 800 + n)
+            _REGN.setdefault("fxmm%ds" % n, 832 + n)
+    return _REGN
 
 
 def _c2_1700():
@@ -1404,7 +1484,7 @@ def _split_ops(t):
 
 
 def _leaf(text, kind, flags):
-    regs = _regnames17()
+    regs = _regnames_leaf()
     body, _, ty = text.rpartition(":")
     op = dict(kind=kind, flags=flags, text=text, type=int(ty, 16) if ty and all(
         c in "0123456789abcdef" for c in ty) else 0, reg=None, sym=None)
@@ -1479,10 +1559,10 @@ def _hasmem(t, dst=False, src=False):
 
 def k8_latency(t):
     """SchmdDagLatency (K8): OpSchedInfoK8 +0 (bit 16: SchmdLatencyCallbacks 0x100e4a70), + 1."""
-    opc = t["opc"]
-    if opc >= 0x4f5:
+    r = _model_row("k8", t["opc"])
+    if r is None:
         return 1
-    row = _C2_ROW(opc)[0]
+    row = r[0]
     if row & 0x10000:
         return _lat_callback(t) + 1
     mem = _hasmem(t, True, True)
@@ -1490,7 +1570,8 @@ def k8_latency(t):
 
 
 def _C2_ROW(opc):
-    return _c2_1700()["k8"][opc]
+    r = _model_row("k8", opc)
+    return r if r is not None else (0, 0, 0)
 
 
 def _lat_callback(t):
@@ -1539,9 +1620,12 @@ def _lat_callback(t):
 
 def k8_unit(t):
     """SchmdInstrFuncUnitID: the first unit u with OPSCHEDINFO +8 & M[u], M = {2, 1, 4, 8, 0x10}; else 0."""
-    if t["opc"] >= 0x4f5 or not t["instr"]:
+    if not t["instr"]:
         return 0
-    m = _C2_ROW(t["opc"])[2]
+    r = _model_row("k8", t["opc"])
+    if r is None:
+        return 0
+    m = r[2]
     return next((u for u, b in enumerate((2, 1, 4, 8, 0x10)) if m & b), 0)
 
 
@@ -1550,9 +1634,10 @@ def _kinds(t, side):
 
 
 def k8_dec(t):
-    if t["opc"] >= 0x4f5 or not t["opc"]:
+    r = _model_row("k8", t["opc"])
+    if r is None or not t["opc"]:
         return 1
-    d = _C2_ROW(t["opc"])[1]
+    d = r[1]
     if d & 0x40:
         return None
     sh = 2 if any(k in (5, 6) for k in _kinds(t, "src")) else 4 if any(k in (5, 6) for k in _kinds(t, "dst")) else 0
@@ -1965,7 +2050,7 @@ def predict_dag(region, alias=True, model="k8", info=None):
         if not t.get("widen") or l["reg"] is None:
             return None
         nm = _rvar(l)[0]
-        if nm.startswith(("xmm", "ymm")):
+        if nm.startswith(("xmm", "ymm", "zmm")):
             fam, sz, off = reginfo(l["reg"])
             if 112 <= fam <= 127:
                 return fam

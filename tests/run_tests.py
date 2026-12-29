@@ -2758,15 +2758,19 @@ def sched17_1938_tests():
           [S._kill_reg_1938(r) for r in (1, 120, 126, 135, 136, 151, 152, 183, 184, 199, 200, 231,
                                          104, 111, 424, 427, 439)],
           [1, 112, 118, 127, 616, 631, 112, 631, 112, 127, 112, 631, 500, 507, 520, 523, 439])
+    check("sched17 19.38: AVX-512 / mask / bounds register names -> model register families",
+          [S._leaf(x, 1, 0)["reg"] for x in ("zmm0=t:40", "zmm1=t:40", "zmm20=t:40", "xmm20=t:40", "k3=t:40",
+                                             "bnd2=t:40", "tmm7=t:40")], [112, 113, 620, 620, 503, 522, 567])
     d = tempfile.mkdtemp()
     paths = {}
-    for n in ("c1", "sum", "xmm"):
+    names = ("c1", "sum", "xmm", "avx512")
+    for n in names:
         p = os.path.join(d, n + ".json")
         with open(p, "wb") as f:
             f.write(gzip.open(os.path.join(HERE, "tests", "data", "sched17", "1938", n + ".json.gz")).read())
         paths[n] = p
     fns = []
-    for n in ("c1", "sum", "xmm"):
+    for n in names:
         fns += S.load_export(paths[n])
     xm = {f["func"]: f for f in S.load_export(paths["xmm"])}
     k = xm["f_keep"]["regions"][0]["kill"]
@@ -2779,15 +2783,21 @@ def sched17_1938_tests():
            any(w for _, w in widen), any(not w for _, w in widen), (360, False) in widen, (276, True) in widen,
            all(x in k["13"] for x in (500, 507, 113, 117, 520, 523)),
            not any(x in k["13"] for x in list(range(104, 112)) + list(range(424, 428)))),
-          (13, 57, ["atom"], True, True, True, True, True, True, True, True, True, True))
+          (14, 70, ["atom"], True, True, True, True, True, True, True, True, True, True))
+    syn = [(n.get("raw_opc"), n["opc"]) for f in S.load_export(paths["avx512"]) for r in f["regions"]
+           for n in r["nodes"] if n.get("opc", 0) >= S.SYN_BASE]
+    check("sched17 19.38: 19.38-only AVX-512 opcodes mapped to synthetic model ids with their 19.38 rows",
+          (sorted(set(syn)), sorted(set(S.load_export(paths["avx512"])[0]["regions"][0].keys()) &
+                                    {"fusion"})), (sorted({(1457, 5553), (1458, 5554), (1500, 5596), (1626, 5722)}),
+                                                  ["fusion"]))
     with contextlib.redirect_stdout(io.StringIO()):
         got = S.check(fns, 0)
     check("sched17 19.38: every region issued in the model's order (Atom replay with the macro-fusion hold)", got,
-          (57, 57))
+          (70, 70))
     rb = S.rust_engine()
     if rb:
         same = True
-        for n in ("c1", "sum", "xmm"):
+        for n in names:
             r = subprocess.run([rb, "sched17", "check", paths[n]], capture_output=True, text=True)
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -2808,7 +2818,7 @@ def sched17_1938_tests():
           (c["regions"], c["edges both"], c["edges traced"], c["edges predicted"], c["edges same type+lat"],
            c["dag exact"], c["nodes"], c["lat"], c["unit"], c["height"], c["static"],
            c["order predicted dag"], c["order traced dag"]),
-          (57, 676, 676, 676, 676, 57, 390, 390, 390, 390, 390, 57, 57))
+          (70, 806, 806, 806, 806, 70, 470, 470, 470, 470, 470, 70, 70))
     check("sched17 19.38 predict: no differing region", [(x[0], x[1]) for x in bad], [])
 
 
