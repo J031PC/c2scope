@@ -2745,20 +2745,22 @@ def sched17_alias_il_tests():
 
 
 def sched17_schedwant_tests():
-    """schedwant.py on the x64 scheduler (C2_BUILD=17.00 only; docs/c2/sched.md, sched17.md 6.3): our own compile of
+    """schedwant.py on the x64 scheduler (C2_BUILD=17.00 K8/Atom, 19.38 Atom; docs/c2/sched.md, sched17.md 6.3): our own compile of
     tests/data/sched17/schedwant17b.c is the original, schedwant17.c the same function with q[0] = y above the
     store to s->b. Auto mode finds the region through our listing, the replay is the traced order, and the one
     perturbation that gives the original's order is that statement moved back (move:2>6); with the K8 and the
     Atom model. Against its own listing every region is in the original's order."""
-    if _c2b.get("arch") != "x64" or _c2b.name() != "17.00.61030-x64":
+    if _c2b.get("arch") != "x64" or _c2b.name() not in ("17.00.61030-x64", "19.38.33145-x64"):
         skip("schedwant x64: a moved store found again (K8, Atom)",
-             "17.00 x64 only (schedwant's traced-DAG hooks are not ported to 19.16/19.29/19.38)")
+             "17.00/19.38 x64 only (19.16/19.29 probes are not ported)")
         return
     d = tempfile.mkdtemp()
     a = os.path.join(HERE, "tests", "data", "sched17", "schedwant17.c")
     b = os.path.join(HERE, "tests", "data", "sched17", "schedwant17b.c")
     sw = [sys.executable, os.path.join(HERE, "tools", "schedwant.py")]
-    for model, flags in (("k8", ["/O2"]), ("atom", ["/O2", "/favor:ATOM"])):
+    models = (("atom", ["/O2"]),) if _c2b.name().startswith("19.38") else \
+             (("k8", ["/O2"]), ("atom", ["/O2", "/favor:ATOM"]))
+    for model, flags in models:
         kb, ka = os.path.join(d, "b" + model), os.path.join(d, "a" + model)
         subprocess.run(sw + [b, "--func", "swmove", "--region", "0", "--want-lex", "1", "--keep", kb, "--"] + flags,
                        capture_output=True, text=True, cwd=HERE)

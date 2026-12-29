@@ -31,7 +31,98 @@ FN, REGION, SEL, READY, GRAPH, NODE, PASI, MEMB, KILL = range(9)
 OPNAME = "100226e8"
 
 
+def is_1938():
+    return c2build.name().startswith("19.38")
+
+
+_OPC38 = None
+
+
+def _opc_1938(opc):
+    """19.38 tuple opcode -> the 17.00 opcode with the same name (k-th occurrence in both tables): the scheduler's
+    model tables and the callback rules are written in 17.00 opcode numbers. Unmapped (new) opcodes become 0, so
+    prediction disagrees with the trace and the caller falls back to the traced DAG."""
+    global _OPC38
+    if _OPC38 is None:
+        import struct, pefile, json
+        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        empty_key = "__proto__"
+
+        def names(path, va, count):
+            pe = pefile.PE(path, fast_load=True)
+            img, base = pe.get_memory_mapped_image(), pe.OPTIONAL_HEADER.ImageBase
+            out = []
+            for i in range(count):
+                p = struct.unpack_from("<I", img, va - base + 4 * i)[0]
+                o = p - base
+                if 0 <= o < len(img):
+                    out.append(img[o:img.index(b"\0", o)].decode("latin1"))
+                else:
+                    out.append(empty_key)
+            return out
+        t38 = c2build.table() or {}
+        t17 = json.load(open(os.path.join(here, "tools", "c2builds", "17.00.61030-x64.json")))
+        n38 = names(c2build.orig_c2(), int(t38["dll"]["opname"], 16), int(t38["dll"]["opcount"], 16))
+        c17 = [os.path.join(here, "work", "vs2012", "bin", "c2_x64_1700.dll"),
+               os.path.join(here, "work", "toolchain", "c2-17.00.61030-x64", "VC", "Bin", "c2.dll")]
+        p17 = next((c for c in c17 if os.path.exists(c)), None)
+        if p17 is None:
+            _OPC38 = {}
+        else:
+            n17 = names(p17, int(t17["dll"]["opname"], 16), int(t17["dll"]["opcount"], 16))
+            from collections import defaultdict
+            occ17 = defaultdict(list)
+            for i, nm in enumerate(n17):
+                occ17[nm].append(i)
+            seen = defaultdict(int)
+            m = {}
+            for i, nm in enumerate(n38):
+                k = seen[nm]
+                seen[nm] += 1
+                m[i] = occ17[nm][k] if k < len(occ17[nm]) else 0
+            _OPC38 = m
+    return _OPC38.get(opc, 0)
+
+
 def hooks(ready, il=False):
+    if c2build.name() == "19.38.33145-x64":
+        # cl 19.38 (VS2022 17.8, Hostx86/x64): PE32 x86-hosted c2, tuples/leaves shifted -4 from 17.00,
+        # DAGNODE 0x40 bytes; docs/c2/port-1938.md.  The model flag is TLS+0x118e8/0x11864 (0 K8, 1 Atom; /O2 default
+        # is 1 on this build); the scheduler selects _OpSchedInfoK8/Atom from it in SchmdInitialize.
+        op = (c2build.table().get("dll") or {}).get("opname") or "100f63b0"
+        h = [
+            "@Schedule@8=td3f0>0>0>0xc$,t118e8>0",                 # 0 a function; model index (0 K8, 1 Atom)
+            "102e1899=ecx",                                         # 1 SchSchedGraph: a region (graph)
+            # 2 a node issued (SchSelectInstrs+0x12d: esi = node): name, height|lex, static, dyn, est, cycle,
+            # unit (local), latency, flags, npred, line, node, successors, unit word, opcode, src/dst kinds,
+            # Atom fields (tuple type, src type/value and symbol/form, dst type/value)
+            f"102e1b57=esi>0x1c>4~{op}$,esi>0x32,esi>0x24,esi>0x28,esi>0x2c,ebp>-8,ebp>-0x18,esi>0x3c,"
+            "esi>0x3d,esi>0x36,esi>0x1c>0x1c,esi,esi>0xc*24:0xc:0x14,esi>0x30,esi>0x1c>4,"
+            "esi>0x1c>0x2c*8:0x8:0x8:0,esi>0x1c>0x30*8:0x8:0x8:0,esi>0x1c>0xc,"
+            "esi>0x1c>0x2c*4:0xc:0x20:0,esi>0x1c>0x2c*4:0x28:0x4:0,esi>0x1c>0x30*2:0xc:0x20:0",
+        ]
+        if il:
+            h[2] = h[2].replace("esi>0xc*24:0xc:0x14", "esi>0xc*90:0xc:0x14") + ",esi>0xc*90:0xc:0x10"
+        # 3 the ready list after SchResortReadyList (SchSelectInstrs+0x49, ebx = TLS block): (lex, dyn) per node,
+        # next at +0x10; ready count at +0x10ef0
+        h.append("102e1a73=ebx>0x10ee8*40:0x34:0x28:0x10,ebx>0x10ef0" if ready or il else None)
+        if il:
+            # 4 DagBuildGraph entry: edx = first tuple, s1 = tail tuple
+            h.append("102b28f0=edx,s1")
+            # 5 each tuple node as created (0x102b2ad9: edi = tuple, ebx = node; both instruction and label paths)
+            h.append("102b2ad9=edi>4,edi>8,edi>0xc,ebx,ebx>0x34,"
+                     "edi>0x2c*8:0x8:0x18:0,edi>0x30*8:0x8:0x18:0,edi!,"
+                     "edi>0x2c*8:0x20:0x24:0,edi>0x30*8:0x20:0x24:0,"
+                     "edi>0x2c>0x20#11,edi>0x2c>0>0x20#11,edi>0x2c>0>0>0x20#11,"
+                     "edi>0x30>0x20#11,edi>0x30>0>0x20#11,"
+                     "edi>0x2c*8:0x28:0x4:0,edi>0x30*8:0x28:0x4:0")
+            # 6, 7 alias facts
+            h.append("10191ba0=ecx,edx/xeax")
+            h.append("101914d0=ecx,edx/xeax")
+            # 8 a register-set destination (kind 10) walked by DagBuildGraph (0x102b33d3: esi = leaf, [ebp-8] =
+            # node): lex, sparse bit vector chunks (base, low) and (base, high); node {next, base, lo, hi}
+            h.append("102b33d3=ebp>-8>0x34,esi>0x20>0*16:4:8:0,esi>0x20>0*16:4:0xc:0")
+        return [x for x in h if x]
     if c2build.name() != "17.00.61030-x64":   # the probe VAs below are 17.00's; on another build they land in data
         sys.exit("c2sched17: build %s is not ported (hardcoded 17.00 SchSelectInstrs/DagBuildGraph probes; "
                  "use `c2sched17.py diff --c2 %s` for pass-level scheduling diff, docs/c2/sched17.md)"
@@ -192,7 +283,8 @@ def parse(text):
             hx = lambda x: int(x, 16)
             kd = hx(v[1])
             hq = lambda x: int(x, 16) if x not in ("?", "") else None
-            lastnode[th] = dict(opc=hx(v[0]), kind=kd & 0xff, tflags=kd >> 8 & 0xff, cc=kd >> 24 & 0x1f,
+            lastnode[th] = dict(opc=(_opc_1938(hx(v[0])) if is_1938() else hx(v[0])),
+                                kind=kd & 0xff, tflags=kd >> 8 & 0xff, cc=kd >> 24 & 0x1f,
                                 type=hx(v[2]) & 0xffff, node=hx(v[3]), lex=hx(v[4]) & 0xffff,
                                 src=leafwords(v[5]), dst=leafwords(v[6]), il=None)
             if len(v) > 9:     # leaf +0x24 / +0x28 words; SYM kind / flags of src 0..2, dst 0..1
@@ -200,15 +292,23 @@ def parse(text):
                 lastnode[th]["dst2"] = pairs(v[9])
                 lastnode[th]["symw"] = [[hq(w) for w in x.strip("[]").split()] if x.startswith("[") else None
                                         for x in v[10:15]]
+                if is_1938():  # modern SYM words -> the 17.00 indices the readers use
+                    for i, sw in enumerate(lastnode[th]["symw"]):
+                        if sw and len(sw) >= 11:
+                            w = sw
+                            lastnode[th]["symw"][i] = [w[0], w[2], w[3], w[5], 0, 0, 0, 0, w[1], w[9], w[10]]
             if len(v) > 16 and v[15].startswith("["):     # leaf (+0x2c, +8) words: a memory leaf's form
-                lastnode[th]["src3"] = pairs(v[15])
-                lastnode[th]["dst3"] = pairs(v[16])
+                def _nf(ps):
+                    return [[a, (b - 0x2AF if b >= 0x2AF else b)] for a, b in ps] if is_1938() else ps
+                lastnode[th]["src3"] = _nf(pairs(v[15]))
+                lastnode[th]["dst3"] = _nf(pairs(v[16]))
             graph[th]["nodes"].append(lastnode[th])
             continue
         if kind == FN:
             cur[th] = dict(func=v[0].strip('"'), regions=[])
             if len(v) > 1 and v[1] not in ("?", ""):     # MOD+0x398 bit 6: the Atom model (SchmdInitialize)
-                cur[th]["model"] = "atom" if int(v[1], 16) & 0x40 else "k8"
+                mv = int(v[1], 16)
+                cur[th]["model"] = "atom" if ((mv != 0) if is_1938() else (mv & 0x40)) else "k8"
             fns.append(cur[th])
         elif th in cur and kind == REGION:
             reg[th] = dict(sel=[], ready=[])
@@ -229,7 +329,7 @@ def parse(text):
                                              zip(*[iter(v[12].strip("[]").split())] * 2)] if len(v) > 12 and
                                        v[12].startswith("[") else [],
                                        u=(hx(v[13]) & 0xffff) if len(v) > 13 and hx(v[13]) is not None else None,
-                                       opc=hx(v[14]) if len(v) > 14 else None,
+                                       opc=(_opc_1938(hx(v[14])) if is_1938() else hx(v[14])) if len(v) > 14 else None,
                                        srck=kinds(v[15]) if len(v) > 15 else [], dstk=kinds(v[16]) if len(v) > 16 else []))
             x = reg[th]["sel"][-1]
             if len(v) > 20 and v[18].startswith("["):    # tuple type word, leaf words (the Atom callbacks)
@@ -237,6 +337,10 @@ def parse(text):
                 a, b = pairs(v[18]), pairs(v[19])
                 x["srcw"] = [p + q for p, q in zip(a, b)]          # (+0x10, +0x28, +0x2c, +8) per source
                 x["dstw"] = pairs(v[20])                            # (+0x10, +0x28) per destination
+                if is_1938():
+                    for w in x["srcw"]:
+                        if len(w) >= 4 and w[3] >= 0x2AF:
+                            w[3] -= 0x2AF
             et = 21 if len(v) > 21 else 17
             if len(v) > et and v[et].startswith("[") and et == len(v) - 1:   # --il: successor edge types
                 x["etype"] = [int(b, 16) for a, b in zip(*[iter(v[et].strip("[]").split())] * 2)]
@@ -474,12 +578,12 @@ def main(argv):
         return 0
     if c2build.get("arch") != "x64":
         sys.exit("c2sched17: the x64 scheduler of cl 17.00: run with --c2 17.00 (x86 builds: c2trace.py sched)")
-    if c2build.name() != "17.00.61030-x64":
+    if c2build.name() not in ("17.00.61030-x64", "19.38.33145-x64"):
         sys.exit("c2sched17: build %s is not ported (uses hardcoded 17.00.61030-x64 SchSelectInstrs/DagBuildGraph "
                  "probes; use `c2sched17.py diff --c2 %s` or `c2trace.py il --c2 %s --at @Schedule@8,@Encode@4` for "
                  "pass-level scheduling diff)" % (c2build.name(), c2build.cli_name(), c2build.cli_name()))
     if a.il or a.predict:   # memory leaves print their points-at-set index (leaf +0x28; ItfPasInterf's input)
-        os.environ.setdefault("C2TRACE_ILPAS", "28")
+        os.environ.setdefault("C2TRACE_ILPAS", "1")
     img, hk, rc, out, text = c2trace.run_trace(a.src, hooks(a.ready, a.il or a.predict), cl or ["/O2"], keep=a.keep, func=a.func)
     if rc:
         sys.stdout.write(out)

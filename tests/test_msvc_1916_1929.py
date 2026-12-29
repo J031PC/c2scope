@@ -141,6 +141,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual((dll["lpay"], dll["licon"]), ("20", "20"))
         self.assertEqual((dll["mem"], dll["lmd"], dll["lmb"], dll["lmi"], dll["lms"]), ("20", "34", "2c", "30", "18"))
         self.assertEqual((dll["blk"], dll["lline"], dll["len"]), ("24", "1c", "20"))
+        self.assertEqual(dll["ilpas_off"], "24")  # memory leaf PAS index sits in lpay2 (+0x24)
         self.assertEqual((dll["ext"], dll["brcc"], dll["fcoff"], dll["fc64"]), ("38", "b", "20", "1"))
         self.assertEqual((dll["casen"], dll["casenx"]), ("c", "0"))  # case node: low/high/label at +0xc, next at +0
         self.assertEqual((dll["ehop"], dll["ulabop"]), ("881", "8a7"))
@@ -241,8 +242,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
         ]
         for ver in ("19.16", "19.29", "19.38"):
             for script, args, needle in cases:
-                if ver == "19.38" and script == "c2ncol.py":
-                    continue  # c2ncol is ported on 19.38
+                if ver == "19.38" and script in ("c2ncol.py", "c2sched17.py"):
+                    continue  # c2ncol and c2sched17 are ported on 19.38
                 with self.subTest(ver=ver, script=script, arg=args[0]):
                     p = subprocess.run(
                         [sys.executable, "-B", str(ROOT / "tools" / script), "--c2", ver] + args,

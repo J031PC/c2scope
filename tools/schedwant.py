@@ -1234,7 +1234,7 @@ def main17(a, cl):
     """schedwant on the x64 scheduler (c2sched17)."""
     import tempfile, shutil
     import c2sched17 as S, c2il
-    os.environ.setdefault("C2TRACE_ILPAS", "28")
+    os.environ.setdefault("C2TRACE_ILPAS", "1")
     hooks = S.hooks(False, il=True)
     hk = len(hooks)
     hooks = hooks + ["@Encode@4" + c2il.SPEC]
