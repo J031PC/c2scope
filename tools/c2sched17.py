@@ -32,6 +32,10 @@ OPNAME = "100226e8"
 
 
 def hooks(ready, il=False):
+    if c2build.name() != "17.00.61030-x64":   # the probe VAs below are 17.00's; on another build they land in data
+        sys.exit("c2sched17: build %s is not ported (hardcoded 17.00 SchSelectInstrs/DagBuildGraph probes; "
+                 "use `c2sched17.py diff --c2 %s` for pass-level scheduling diff, docs/c2/sched17.md)"
+                 % (c2build.name(), c2build.cli_name()))
     h = [
         "@Schedule@8=tdccc>0>0>4$,t850>0>0x398",                     # 0 a function; MOD+0x398 (bit 6: Atom)
         "100e5440=ecx",                                              # 1 SchSchedGraph: a region (graph)

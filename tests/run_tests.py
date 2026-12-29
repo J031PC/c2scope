@@ -2750,8 +2750,9 @@ def sched17_schedwant_tests():
     store to s->b. Auto mode finds the region through our listing, the replay is the traced order, and the one
     perturbation that gives the original's order is that statement moved back (move:2>6); with the K8 and the
     Atom model. Against its own listing every region is in the original's order."""
-    if _c2b.get("arch") != "x64":
-        skip("schedwant x64: a moved store found again (K8, Atom)", "x64 builds only (C2_BUILD=17.00)")
+    if _c2b.get("arch") != "x64" or _c2b.name() != "17.00.61030-x64":
+        skip("schedwant x64: a moved store found again (K8, Atom)",
+             "17.00 x64 only (schedwant's traced-DAG hooks are not ported to 19.16/19.29/19.38)")
         return
     d = tempfile.mkdtemp()
     a = os.path.join(HERE, "tests", "data", "sched17", "schedwant17.c")
