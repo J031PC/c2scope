@@ -3162,6 +3162,10 @@ def sched17_1929_tests():
     check("sched17 19.29: register-set kill ids -> the 17.00 model families (bnd0 is 616, not 424)",
           [S._kill_reg_1938(r, m["bnd"]) for r in (120, 152, 184, 200, 104, 616, 619, 424)],
           [112, 112, 112, 112, 500, 520, 523, 424])
+    tab = json.load(open(os.path.join(HERE, "tools", "c2builds", "19.29.30159-x64.json")))["regnames"]
+    check("sched17 19.29: a part of a register in a kill set (xmm0h, xmm5h, xmm0l, xmm3s) goes by its name",
+          [S.reginfo(S._kill_reg_1938(r, m["bnd"], tab)) for r in (296, 301, 392, 491)],
+          [(112, 64, 64), (117, 64, 64), (112, 64, 0), (115, 32, 0)])
     d = tempfile.mkdtemp()
     fns, paths = {}, {}
     for n in ("c1", "sum", "xmm", "newops", "size_o1", "prolog"):
@@ -3218,6 +3222,50 @@ def sched17_1929_tests():
         check("sched17 19.29 predict: %s: edges, DAG and issue order from the IL" % n,
               got + (c["edges predicted"] == c["edges traced"],
                      c["nodes"] == c["lat"] == c["unit"] == c["height"] == c["static"]), want + (True, True))
+    sched17_1929_ltcg_tests(S, d)
+
+
+def sched17_1929_ltcg_tests(S, d):
+    """c2sched_x64 on a /GL + /LTCG build of cl 19.29 (port-1929.md 5.4): tests/data/sched17/1929/ltcg.json.gz is
+    `c2ltcg.py --c2 19.29 sched --il --snap` (/O2) of ltcg_sched_a.cpp + ltcg_sched_b.cpp and of one function each of
+    icount_ipa.cpp, rules/R1250_tag_temps.cpp, flow.cpp and c2f17/al.cpp. Each rule is also switched off once."""
+    import copy, gzip, json
+    p = os.path.join(d, "ltcg.json")
+    with open(p, "wb") as f:
+        f.write(gzip.open(os.path.join(HERE, "tests", "data", "sched17", "1929", "ltcg.json.gz")).read())
+    fns = S.load_export(p)
+    keys = ("regions", "order predicted dag", "edges traced", "edges both", "edges predicted")
+    c, _ = S.compare_dag(fns)
+    check("sched17 19.29 /LTCG: every edge and every issue order from the IL (two modules, private conventions)",
+          tuple(c[k] for k in keys), (36, 36, 490, 490, 490))
+    by = {re.sub(r"^\?|@.*$", "", f["func"]): f for f in fns}
+
+    def exact(name, change):
+        f = copy.deepcopy(by[name])
+        for r in f["regions"]:
+            change(r)
+        c, _ = S.compare_dag([f])
+        return c["order predicted dag"] == c["regions"], c["edges both"] == c["edges traced"]
+    keep = lambda r: None                                                              # noqa: E731
+
+    def raw_kills(r):       # xmm0h..xmm5h as cl 19.29 numbers them (296..301), not translated by name
+        r["kill"] = {k: [x + 104 if 192 <= x <= 197 else x for x in v] for k, v in r["kill"].items()}
+
+    def eight(r):           # the call's destinations after the eighth dropped (its register set is the 13th)
+        for n in r["nodes"]:
+            if (n.get("il") or "").count("ymm") > 8:
+                n["il"] = n["il"].replace(" regset:0 ", " ")
+    check("sched17 19.29 /LTCG: a call kills the callee's own set: xmm0h by name, the register set after eight others",
+          [exact("ipa_read_ours", x) for x in (keep, raw_kills, eight)], [(True, True), (False, False), (False, False)])
+    check("sched17 19.29 /LTCG: a temporary on the stack slot of an address-taken variable is memory",
+          [exact("cat", x) for x in (keep, lambda r: r.pop("slot", None))], [(True, True), (False, False)])
+
+    def marker(r):
+        for n in r["nodes"]:
+            if n["opc"] == 0x59e:
+                n["opc"] = 0
+    check("sched17 19.29 /LTCG: marker tuple 0x7f7 (17.00's 0x59e) is no control point",
+          [exact("cleanup", x) for x in (keep, marker)], [(True, True), (False, False)])
 
 
 def sched17_schedwant_tests():
