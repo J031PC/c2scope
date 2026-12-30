@@ -155,8 +155,10 @@ def find_real(files, qual, nparams):
                 continue
             body = re.sub(r"__declspec\s*\(\s*noinline\s*\)\s*", "", t[m.start():b])
             body = re.sub(r"^(\s*)(?:static\s+)?(?:inline\s+|__inline\s+|__forceinline\s+)?", r"\1", body, 1)
-            out.append(("inline " + body.lstrip(), f, t.count("\n", 0, m.start()) + 1))
-    return out
+            out.append(("inline " + body.lstrip(), f, t.count("\n", 0, m.start()) + 1,
+                        bool(re.search(r"\b(?:inline|__inline|__forceinline)\b", m.group(0)))))
+    # the owner's definition first: one that is not inline (a copy kept in another unit usually is)
+    return [d[:3] for d in sorted(out, key=lambda d: d[3])]
 
 
 def qual_of(dec):
@@ -323,10 +325,13 @@ def main():
         def chain(tag, roots):
             """the unit with the real bodies of roots and of what they call -> a row"""
             got, order, ends, err = {}, [], [], None      # dec -> (text, file, line); order: callers first
+            dropped, tries = {}, [0]
             want = list(roots)
             res_ = None
             while True:
                 for c in want:
+                    if c in dropped:
+                        continue
                     q = qual_of(c)
                     defs = find_real(files, q[0], q[1]) if q else []
                     if not defs:
@@ -351,7 +356,26 @@ def main():
                         order.append("=" + u_)
                         want = []
                         continue
-                    err = res_[1]
+                    # an error inside a pulled body (it names something this unit does not declare): that callee
+                    # stays declared, the rest is tried again
+                    el = re.search(r"\((\d+)\) ?: (?:fatal )?error (C\d+: [^\r\n]*)", raw.get("real_%s_%d" % (tag, len(order)), ""))
+                    ln, hit = text.count("\n", 0, at) + 1, None
+                    for c in reversed(order):
+                        n_ = got[c][0].count("\n") + 1
+                        if el and ln <= int(el.group(1)) < ln + n_:
+                            hit = c
+                        ln += n_
+                    if hit and hit not in roots:
+                        order.remove(hit)
+                        del got[hit]
+                        dropped[hit] = 1
+                        ends.append((hit, "its body does not compile in this unit: %s" % el.group(2).strip()[:90]))
+                        want = []
+                        tries[0] += 1
+                        res_ = None
+                        if tries[0] < 2 * a.real_max:
+                            continue
+                    err = res_[1] if res_ else "too many bodies that do not compile"
                     break
                 want = []
                 for c in order:
@@ -374,7 +398,7 @@ def main():
                     break
             row = dict(label=tag, bodies=[dict(callee=c[1:] + "()" if c[0] == "=" else und.get(c) or il2c.undname([c])[c] or c, file=got[c][1], line=got[c][2],
                                                definitions=got[c][3]) for c in order],
-                       ends=[dict(callee=(il2c.undname([c])[c] if c.startswith("?") else None) or c, why=w_) for c, w_ in ends])
+                       ends=[dict(callee=(il2c.undname([c])[c] if c.startswith("?") else None) or c.lstrip("="), why=w_) for c, w_ in ends])
             if err is not None:
                 row.update(rdiff=None, error=err)
             else:
@@ -399,7 +423,8 @@ def main():
             else:
                 print("  %5d %5d  %6d  %s: %d real bod%s%s" % (
                     r_["rdiff"], r_["bdiff"], r_["others"], what, len(r_["bodies"]), "y" if len(r_["bodies"]) == 1 else "ies",
-                    "" if not sb else "  <- the stand-in's result" if (r_["rdiff"], r_["bdiff"]) <= sb else
+                    "" if not sb else "  <- the stand-in's result" if (r_["rdiff"], r_["bdiff"]) == sb else
+                    "  <- beats the stand-in's %d / %d" % sb if (r_["rdiff"], r_["bdiff"]) < sb else
                     "  <- BETTER, short of the stand-in's %d / %d" % sb if r_["better"] else
                     "  <- the stand-in's %d / %d is NOT reached" % sb))
             for b_ in r_["bodies"]:

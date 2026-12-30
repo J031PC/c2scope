@@ -6256,7 +6256,7 @@ def calleevis_tests():
               int(base.group(1)), int(base.group(2))) if base else None, rows.get("all 2 at once"),
            "callee bodies matter here" in r.stdout), (True, (0, 0), True, (0, 0), True))
     outs = []
-    for sub in ("real_ok", "real_end"):
+    for sub in ("real_ok", "real_end", "real_drop"):
         q = subprocess.run([sys.executable, os.path.join(HERE, "tools", "calleevis.py"), os.path.join(D, "base.cpp"), "--func",
                             "?f@@YAHPAUS@@H@Z", "--asm-vs", os.path.join(d, "orig.s"), "--real", os.path.join(D, sub), "--",
                             "/TP"], capture_output=True, text=True, cwd=HERE)
@@ -6269,6 +6269,11 @@ def calleevis_tests():
            "twice()  [" in outs[0] and "twice.cpp:3]" in outs[0], "stays declared" in outs[0],
            bool(re.search(r"S::get\(int\): 1 real body  <- the stand-in's 0 / 0 is NOT reached", outs[1])),
            "stays declared: ext(int) (no body in --real's sources)" in outs[1]), (True, True, False, True, True))
+    check("calleevis --real: a pulled body that does not compile in this unit is left declared and the row still has a "
+          "result; of two definitions the one that is not inline is taken",
+          (bool(re.search(r"^ +\d+ +\d+ +\d+  S::get\(int\): 1 real body", outs[2], re.M)), "t.cpp:2, first of 2 definitions]" in outs[2],
+           bool(re.search(r"stays declared: S::peek\(void\) const \(its body does not compile in this unit: C2065", outs[2]))),
+          (True, True, True))
 
 
 calleevis_tests()

@@ -62,8 +62,12 @@ pulled in as well.
 - `NOT reached` with `stays declared` lines: the chain ends in a callee without a summary (no body anywhere, a C
   function, an import, an indirect call). Either that callee needs a body too, or the stand-in's result is out of
   reach (a callee that runs a script or calls through a pointer never has a clean summary).
-- A row that does not compile: usually the body names a member this unit's declaration of the class lacks. The
-  message is cl's.
+- `<- beats the stand-in's a / b`: the real bodies do better than the stand-in (a real body can be inlined, and its
+  summary is the true one).
+- `stays declared: X (its body does not compile in this unit: C2065 ..)`: a pulled body named something the unit does
+  not declare (a global, a member the unit's class lacks); X is left declared and the rest is tried again. Only when
+  the callee asked for itself does not compile is the row an error (cl's message).
+- Several definitions of one callee: one that is not `inline` is taken first (`first of N definitions`).
 - A real body is not `noinline`: c2 may inline it, as it would in the original's unit. If the original calls it,
   that is one more fact about the original (it was noinline, or too big).
 
