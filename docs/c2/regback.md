@@ -17,11 +17,14 @@ c2 colours values one at a time (`Color`, regalloc.md). At a value's turn `Choos
 - minus the value's own copies with it.
 
 Neighbours whose benefit is 0 or less do not count. The available register with the lowest weight wins, and a tie goes to
-the earlier one in `eax ecx edx esi edi ebx ebp`.
+the earlier one in the class's `_RegOrders[class]` order: `eax ecx edx esi edi ebx ebp` for integer values (Color class 0),
+`xmm0 xmm1 xmm2 xmm3 xmm4 xmm5 xmm6 xmm7` for XMM values (Color class 6). The choice snapshot holds c2 register numbers;
+`regback` maps them to names per class (the XMM numbers are 66..73 on 13.00/13.10 and 84..91 on 14.00/15.00, read from
+`_RegName` in each c2.dll; 12.00 has no XMM registers).
 
 That can be turned around exactly. The value gets register R **if and only if** R is available and, for every other
-available register r, `weight(r) > weight(R)` when r comes earlier in that order, or `weight(r) >= weight(R)` when it comes
-later. `regback` prints these inequalities for each value, which hold, and how far the others miss.
+available register r of its class, `weight(r) > weight(R)` when r comes earlier in that order, or `weight(r) >= weight(R)`
+when it comes later. `regback` prints these inequalities for each value, which hold, and how far the others miss.
 
 An inequality that fails has few ways to be met, and each is printed:
 
@@ -65,6 +68,10 @@ a kept value is a sign of the second form.
 `(read N pick(s) later)` means that it fits only if the source computes N other values first. Write those into locals
 before it.
 
+This replay is integer-only (Color class 0): `RegAssign`'s rotation is the integer scratch allocator (`eax`, `ecx`, `edx`).
+An XMM value with an unmet inequality is reported with its conditions and ways like an integer one, but is not offered as a
+hidden scratch temporary. XMM webs are marked `Color class 6 (XMM)` in the report.
+
 ## 3. What is proved and what is tested
 
 Proved against the machine code of c2.dll 15.00.30729.1 with an SMT solver (z3), not by running cases:
@@ -88,6 +95,11 @@ They say nothing about the code around those two functions. **Not proved, only t
 (`rasim check --predict`): the priorities, taking the chosen register away from the neighbours, splits and spills, and the
 rotation. How the lives, copies and references come out of C++ is not modelled backwards at all.
 
+XMM values (class 6) use the same `ChoosePhysReg` code with `_RegOrders[6]` (`xmm0 .. xmm7`), so `choose`/`condition` are
+the same inverse with that order. They are not part of the SMT proof above (which is integer-only); `tests/probes/regback.py`
+checks the inverse exhaustively for 1-3 XMM registers and weights -1..1, and checks forward that `choose` reproduces c2's
+register (and `condition` agrees with it) on the XMM pops of traced compiles (14.00, 13.10, 15.00).
+
 The weights wrap at 32 bits. A neighbour needs a benefit above 21 million for that to matter; `rasim` uses wider numbers
 and would differ there.
 
@@ -98,3 +110,11 @@ and would differ there.
   put the reads in two small inline accessors, or in the two operands of one expression.
 - The implied order names which value must come first, not the C++ that makes it so.
 - Only x86 builds that colour with Color (12.00 to 15.00). cl 17.00 has another allocator (ncolor.md).
+- Color classes covered: integer (class 0) and XMM (class 6, on builds with SSE2: 13.10, 14.00 and 15.00; 12.00
+  and the 13.00 builds lack `/arch:SSE2`). MMX (class 5) is not covered.
+- x87 is not covered. On 14.00/15.00 Color's class 1 chooses virtual `GF0..GF7` colours which are mapped to x87 stack
+  positions later by `X87MapGFxToSTx`, while `regmap` reads the final listing's stack positions `ST(i)`; the two are not the
+  same register and a `GF` choice cannot be lined up with `regmap`'s votes. On 13.10 x87 values are coloured by FPColor, a
+  different allocator (x87.md section 11), not Color's `ChoosePhysReg` loop.
+- `--reg` overrides work for XMM names too (`--reg a=xmm0`), and the report's implied order uses `rasim need`'s XMM pass.
+- Hidden-scratch replay (`no web?`, `FITS`) is integer-only; see section 2.

@@ -5,8 +5,8 @@ Doc: docs/c2/regback.md
 usage: regback.py SRC --func F --asm-vs ORIG.s [--c2 BUILD] [--reg VAR=REG ...] [--all] [--keep DIR] [-- <cl args>]
 
 SRC is a draft that has the original's instructions but not all of its registers. The tool compiles it with the traced c2,
-reads the original's register of every value (regmap), and for each value Color would have to give another register
-prints
+reads the original's register of every integer (Color class 0) and XMM (class 6) value (regmap), and for each value Color
+would have to give another register prints
 
   needs     the exact condition at the moment the value is coloured, as inequalities over the weights: the register the
             original has is chosen if and only if they hold (ChoosePhysReg's inverse, proved against the machine code by
@@ -28,41 +28,99 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
 
 ORDER = ["eax", "ecx", "edx", "esi", "edi", "ebx", "ebp"]          # _RegOrders[0]: ties go to the earlier one
+XMM_ORDER = ["xmm%d" % i for i in range(8)]                          # _RegOrders[6] / _XMMXRegOrder: xmm0 .. xmm7
 NUM = {"eax": 1, "ecx": 2, "edx": 3, "ebx": 4, "ebp": 6, "esi": 7, "edi": 8}
 NAME = {v: k for k, v in NUM.items()}
 ROT = ["eax", "ecx", "edx"]                                          # RegAssign's rotation
+SUPPORTED = {0: "int", 6: "XMM"}                                     # Color classes regback can read
+CLASS_NOTE = {1: "x87 (class 1)", 5: "MMX (class 5)"}                # classes read off a snapshot but not inverted
+
+
+def order_of(regs=(), want=None):
+    """ChoosePhysReg's register order for the class of these names (the sets never mix classes)."""
+    if (want or "").startswith("xmm") or any(str(r).startswith("xmm") for r in regs):
+        return XMM_ORDER
+    return ORDER
+
+
+def xmm_numbers(snap=None):
+    """c2's register numbers for xmm0..xmm7 on this build: 66..73 on 13.00/13.10 and 84..91 on 14.00/15.00,
+    from _RegName in each c2.dll (12.00 has no xmm registers). The choice snapshot's avail/prefs/nbrs hold these
+    numbers while pops[].reg holds the name; read the range from the snapshot first, else from the build."""
+    nums = set()
+    if isinstance(snap, dict):
+        for p in snap.get("pops", []):
+            if p.get("cls") == 6:
+                c = p.get("choice") or {}
+                nums.update(c.get("avail") or ())
+                nums.update(r for r, _ in c.get("prefs") or ())
+                for n in c.get("nbrs") or ():
+                    nums.update(n.get("avail") or ())
+                    nums.update(r for r, _ in n.get("prefs") or ())
+    base = 84 if any(84 <= r <= 91 for r in nums) else 66 if any(66 <= r <= 73 for r in nums) else None
+    if base is None:
+        b = snap.get("c2", {}).get("build") if isinstance(snap, dict) and snap.get("c2") else None
+        if not b:
+            try:
+                import c2build
+                b = c2build.name()
+            except ImportError:
+                b = os.environ.get("C2_BUILD") or "14.00"
+        if b.startswith("12.00"):
+            base = None
+        elif b.startswith(("13.00", "13.10")):
+            base = 66
+        else:
+            base = 84
+    return {base + i: "xmm%d" % i for i in range(8)} if base is not None else {}
+
+
+def classes_of(snap=None):
+    """{Color class: (register order, c2 register number -> name)} for the classes regback reads."""
+    out = {0: (ORDER, NAME)}
+    xn = xmm_numbers(snap)
+    if xn:                         # builds without SSE (12.00) have no xmm register numbers
+        out[6] = (XMM_ORDER, xn)
+    return out
 
 
 # ---------------------------------------------------------------- one step, forwards and backwards
 
-def choose(avail, w):
-    """ChoosePhysReg: the available register of least weight, ties to the earlier in ORDER."""
+def choose(avail, w, order=None):
+    """ChoosePhysReg: the available register of least weight, ties to the earlier in order (ORDER by default,
+    or the class's order inferred from the register names)."""
+    if order is None:
+        order = order_of(avail)
     best = None
-    for r in ORDER:
+    for r in order:
         if r in avail and (best is None or w.get(r, 0) < w.get(best, 0)):
             best = r
     return best
 
 
-def condition(avail, w, want):
+def condition(avail, w, want, order=None):
     """choose(avail, w) == want if and only if want is available and every row here has slack >= 0.
-    [(rival, slack)]: slack = weight(rival) - weight(want), less 1 when the rival comes first in ORDER (it wins ties)."""
-    k = ORDER.index(want)
-    return [(r, w.get(r, 0) - w.get(want, 0) - (1 if i < k else 0)) for i, r in enumerate(ORDER) if r in avail and r != want]
+    [(rival, slack)]: slack = weight(rival) - weight(want), less 1 when the rival comes first in order (it wins ties)."""
+    if order is None:
+        order = order_of(avail, want)
+    k = order.index(want)
+    return [(r, w.get(r, 0) - w.get(want, 0) - (1 if i < k else 0)) for i, r in enumerate(order) if r in avail and r != want]
 
 
 # ---------------------------------------------------------------- the values Color coloured
 
 class Web:
-    def __init__(s, p):
+    def __init__(s, p, order, names):
         c = p["choice"]
         s.pop, s.name, s.id, s.prio, s.ours = p["pop"], p["name"], (p["gr"], p["num"]), p["prio"], p["reg"]
+        s.cls = p["cls"]
+        s.order = order
         s.defo, s.ben, s.npass, s.kind = p["defOrd"], p["ben"], p["npass"], p["kind"]
         s.nrefs, s.single = p["x"]["nrefs"], p["x"]["single"]
-        s.avail = {NAME[r] for r in c["avail"] if r in NAME}
-        s.prefs = collections.Counter({NAME[r]: n for r, n in c["prefs"] if r in NAME})
-        s.nbrs = [dict(id=(n["gr"], n["num"]), name=n["name"], ben=n["ben"], avail={NAME[r] for r in n["avail"] if r in NAME},
-                       prefs={NAME[r]: k for r, k in n["prefs"] if r in NAME}) for n in c["nbrs"]]
+        s.avail = {names[r] for r in c["avail"] if r in names}
+        s.prefs = collections.Counter({names[r]: n for r, n in c["prefs"] if r in names})
+        s.nbrs = [dict(id=(n["gr"], n["num"]), name=n["name"], ben=n["ben"], avail={names[r] for r in n["avail"] if r in names},
+                       prefs={names[r]: k for r, k in n["prefs"] if r in names}) for n in c["nbrs"]]
         s.orig, s.took, s.label = None, {}, s.name
 
     def contrib(s):
@@ -85,9 +143,13 @@ class Web:
 
 def webs_of(snap):
     out, npop = [], collections.Counter()
+    classes = classes_of(snap)
     for p in snap["pops"]:
-        if p["cls"] == 0 and p.get("choice") and p.get("reg") in NUM:
-            out.append(Web(p))
+        cls = p.get("cls")
+        if cls in classes:
+            order, names = classes[cls]
+            if p.get("choice") and p.get("reg") in order:
+                out.append(Web(p, order, names))
     # a record is used again for the pieces of a split: a value's life as a neighbour starts at the pass that made it
     for w in out:
         w.born = max([r["npass"] + 1 for r in snap.get("split_rounds") or [] if w.id[0] in r["removed"] and r["npass"] < w.npass], default=0)
@@ -125,7 +187,7 @@ def trace_all(src, func, asm_vs, cl, keep):
     ops = regmap.final_ops(regmap.name_constants(final))
     want, seen = {}, collections.defaultdict(list)
     for key in have:
-        if key[1] != "int":
+        if key[1] not in ("int", "xmm"):
             continue
         by = collections.defaultdict(collections.Counter)                # {our register: votes for the original's}
         for o, _a, _b, mine, theirs in where[key]:
@@ -219,7 +281,7 @@ def misses(scr, webs, seen, want, out, late={}):
 def search(scr, webs, seen, want, hidden, width=6, most=8):
     """The smallest set of values to take out of Color that leaves the fewest registers different from the original's: the
     values with no visible way, and others that agree now only by luck (a short-lived value in eax, ecx or edx)."""
-    can = [w for w in webs if w in hidden or w.ours in ROT and w.orig in ROT and w.single and w.nrefs <= 3 and w.kind == "local"]
+    can = [w for w in webs if w.cls == 0 and (w in hidden or w.ours in ROT and w.orig in ROT and w.single and w.nrefs <= 3 and w.kind == "local")]
     beam, best = [(sum(1 for h in hidden) + misses(scr, webs, seen, want, []), 0, [])], None
     for _ in range(min(most, len(can))):
         nxt = {}
@@ -264,7 +326,7 @@ def analyse(snap, scr, want, seen, only=None):
         for x in adj[v]:
             if x.orig == R:
                 row["clash"].append(("shares", x))
-        for r, slack in condition(init, w, R):
+        for r, slack in condition(init, w, R, v.order):
             blockers = sorted((x for x in adj[v] if x.orig == r), key=lambda x: x.pop)
             if any(x.pop < v.pop for x in blockers):
                 row["kept"].append((r, "taken by " + ", ".join(x.label for x in blockers if x.pop < v.pop)))
@@ -273,7 +335,8 @@ def analyse(snap, scr, want, seen, only=None):
             else:
                 row["unmet"].append((r, slack, blockers))
                 need += [(x, v) for x in blockers[:1]]
-        if row["unmet"] and any(not b for _, _, b in row["unmet"]):
+        # RegAssign's rotation is the integer scratch allocator only: an XMM web cannot be a hidden scratch value.
+        if v.cls == 0 and row["unmet"] and any(not b for _, _, b in row["unmet"]):
             hidden.append(v)
         rows.append(row)
     return webs, rows, need, hidden
@@ -288,13 +351,15 @@ def show(webs, rows, need, hidden, scr, seen, want, func, verbose=False):
         if not (R != v.ours or r["unmet"] or r["clash"] or verbose):
             continue
         w = v.weights(); t = v.contrib()
-        p("\n%s: ours %s, the original's %s   (pop %d, priority %d, benefit %d, %d references%s)" % (
-            v.label, v.ours, R, v.pop, v.prio, v.ben, v.nrefs, ", one block" if v.single else ""))
+        p("\n%s: ours %s, the original's %s   (pop %d, priority %d, benefit %d, %d references%s%s)" % (
+            v.label, v.ours, R, v.pop, v.prio, v.ben, v.nrefs, ", one block" if v.single else "",
+            "" if v.cls == 0 else ", Color class %d (%s)" % (v.cls, SUPPORTED[v.cls])))
         for k, x in r["clash"]:
             p("  must not hold: " + ("%s is overwritten while %s lives (it was never available)" % (R, v.label) if k == "clobbered" else
               "%s and %s live at once; the original has both in %s" % (v.label, x.label, R)))
         p("  needs, at its turn: " + ("; ".join("%s gone or weight(%s) %s weight(%s)" % (
-            a, a, ">" if ORDER.index(a) < ORDER.index(R) else ">=", R) for a, _ in condition(r["init"], w, R)) or "nothing: its only register"))
+            a, a, ">" if v.order.index(a) < v.order.index(R) else ">=", R)
+            for a, _ in condition(r["init"], w, R, v.order)) or "nothing: its only register"))
         for a, how in r["kept"]:
             p("    %s  holds   %s" % (a, how))
         for a, slack, blk in r["unmet"]:
@@ -370,6 +435,10 @@ def main(argv):
     snap, scr, want, seen = trace_all(os.path.abspath(a.src), a.func, os.path.abspath(a.asm_vs), cl, keep)
     webs, rows, need, hidden = analyse(snap, scr, want, seen, dict(x.split("=") for x in a.reg))
     show(webs, rows, need, hidden, scr, seen, want, snap["func"], a.all)
+    skipped = sorted({p.get("cls") for p in snap.get("pops", []) if p.get("cls") not in (None, 0, 6)})
+    if skipped:
+        print("# skipped Color classes not covered by regback: %s (see docs/c2/regback.md section 4)" % ", ".join(
+            CLASS_NOTE.get(c, "class %s" % c) for c in skipped))
     print("# snapshots: %s" % keep)
 
 
