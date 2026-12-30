@@ -141,7 +141,8 @@ def build_info():
     hooks = _add_adj_hooks(c2build.name(), hooks, roles)
     return dict(name=c2build.name(), hooks=hooks, roles=roles, sbv=s["sbv"], v13=s.get("v13", False),
                 sym=s.get("sym", SYM9), sorted=s.get("sorted"), gsbit=s.get("gsbit"), gs_join_probe=s.get("gs_join_probe"),
-                besp=s.get("besp", False), dbl8=s.get("dbl8", "0"), rules={k: s.get(k, v) for k, v in RULES.items()})
+                besp=s.get("besp", False), dbl8=s.get("dbl8", "0"), symsize=s.get("symsize", 0x64),
+                pushed_scale=s.get("pushed_scale", 1), rules={k: s.get(k, v) for k, v in RULES.items()})
 
 
 def expand(h, sbv, sym=SYM9):
@@ -170,11 +171,15 @@ def s32(x):
 def lod_bits(nodes, sbv):
     """(set of element indices, False or the last element index covered when the set has more than 12 nodes)."""
     out, trunc, last = set(), False, -1
+    next0 = sbv.get("next") == 0
     for k, n in enumerate(nodes):
-        if not isinstance(n, list) or n[0] is None:
+        if not isinstance(n, list) or n[1 if next0 else 0] is None:
             break
         if sbv["bits"] == 64:
-            base, lo, hi, nxt = n
+            if next0:
+                nxt, base, lo, hi = n
+            else:
+                base, lo, hi, nxt = n
             bits = (lo or 0) | (hi or 0) << 32
         else:
             base, nxt, bits = n
@@ -232,9 +237,12 @@ def parse(log, info):
             continue
         if role == "frame":
             if v[0] == F["name"] and F["frame"] is None:
-                F["frame"] = dict(A=s32(v[1]), F=s32(v[2]), pushed=s32(v[3]), B=s32(v[4]))
+                ps = info.get("pushed_scale") or 1
+                F["frame"] = dict(A=s32(v[1]), F=s32(v[2]), pushed=(s32(v[3]) * ps if v[3] is not None else None),
+                                  B=s32(v[4]))
                 if len(v) >= 12:     # + FUNC+0x74 / +0x78 (frame registers of locals / params), RegSym[5] = rsp, the
-                    rsp = (v[7] + 5 * 0x64) & 0xffffffff        # dynamic-alignment bit and cap, FUNC+0xe4 / +0xe8
+                    ssz = info.get("symsize") or 0x64
+                    rsp = (v[7] + 5 * ssz) & 0xffffffff        # dynamic-alignment bit and cap, FUNC+0xe4 / +0xe8
                     F["frame"].update(lrsp=v[5] == rsp, prsp=v[6] == rsp, dyn=v[8] & 1, cap=v[9],
                                       alloca=bool(v[10] & 0x1000 or v[11] & 0x100))
             continue
