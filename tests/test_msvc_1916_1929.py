@@ -151,7 +151,9 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertIn(required_hook, t["hooks"])
         for forbidden_hook in ("slots", "symkeys", "constfold"):
             self.assertNotIn(forbidden_hook, t["hooks"])
-        self.assertNotIn("force", t)
+        self.assertIn("force", t)
+        for fk in ("onethread", "reg", "order", "sched", "swap", "speed"):
+            self.assertIn(fk, t["force"])
         self.assertNotIn("probes", t)
         # internal NCol* helpers from the PDB module streams (S_LPROC32): in the table by name
         for fn in ("NColProcessCandidate", "NColProcessCandidateRegion", "NColBestCoverage",
@@ -242,8 +244,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
         ]
         for ver in ("19.16", "19.29", "19.38"):
             for script, args, needle in cases:
-                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py"):
-                    continue  # c2ncol and c2sched_x64 are ported on 19.38
+                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py", "c2force.py"):
+                    continue  # c2ncol, c2sched_x64, and c2force core are ported on 19.38
                 with self.subTest(ver=ver, script=script, arg=args[0]):
                     p = subprocess.run(
                         [sys.executable, "-B", str(ROOT / "tools" / script), "--c2", ver] + args,
