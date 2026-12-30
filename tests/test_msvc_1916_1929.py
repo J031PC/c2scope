@@ -158,9 +158,9 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual((dll["ehop"], dll["ulabop"]), ("881", "8a7"))
         self.assertEqual((dll["snum"], dll["sname"], dll["skind"]), ("4", "8", "c"))
         self.assertEqual((dll["cfname"], dll["snstr"], dll["ssrn"]), ("c", "c", "c"))
-        for required_hook in ("ncol", "ncol_state", "ncol_fn", "ncol_pref", "regs_cand"):
+        for required_hook in ("ncol", "ncol_state", "ncol_fn", "ncol_pref", "regs_cand", "symkeys"):
             self.assertIn(required_hook, t["hooks"])
-        for forbidden_hook in ("slots", "symkeys", "constfold"):
+        for forbidden_hook in ("slots", "constfold"):
             self.assertNotIn(forbidden_hook, t["hooks"])
         self.assertNotIn("force", t)
         self.assertNotIn("probes", t)
@@ -253,8 +253,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
         ]
         for ver in ("19.16", "19.29", "19.38"):
             for script, args, needle in cases:
-                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py"):
-                    continue  # c2ncol and c2sched_x64 are ported on 19.38
+                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py", "symkeys.py"):
+                    continue  # c2ncol, c2sched_x64 and symkeys are ported on 19.38
                 if ver == "19.29" and script in ("c2slots.py", "c2ncol.py"):
                     continue  # c2slots and c2ncol are ported on 19.29
                 if ver == "19.29" and script == "c2trace.py" and args[0] in ("regs", "scratch"):

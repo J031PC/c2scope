@@ -451,15 +451,15 @@ def _parse(lines, img):
         elif hk == "sort":
             def num(x):
                 return int(x, 16) if x != "?" else None
-            if ent:
+            if ent and SORT_RET:
                 # optional entry fields (13.10; the exit has no room, MAXSPEC 12): 1-8 weight, kind, base leaf key,
                 # displacement of the first two list members, so that a memory-leaf operand gets its base; 9-10 the
                 # base leaf key of each one's second source (used when sortx says that source is a memory operand)
                 pre = [[num(x) for x in v[j:j + 4]] + [num(v[9 + k]) if len(v) > 9 + k else None]
                        for k, j in enumerate((1, 5)) if len(v) >= j + 4]
                 sorts.append(((int(v[0], 16) - delta[0]) & 0xffffffff if v[0] != "?" else 0, pre))
-            elif sorts and sorts[-1][0] == SORT_RET:
-                pre = sorts.pop()[1]
+            elif (ent and not SORT_RET) or (not ent and sorts and sorts[-1][0] == SORT_RET):
+                pre = [] if (ent and not SORT_RET) else sorts.pop()[1]
                 ops = []
                 for j in (2, 7):
                     kind, w, key, skind, skey = (num(x) for x in v[j:j + 5])
