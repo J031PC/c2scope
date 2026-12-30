@@ -1152,13 +1152,14 @@ static int fregnum(const char *s) {
     return -1;
 }
 static int floc(const char *t, FLoc *l) {
-    int i; char *e;
+    int i, addr = 0; char *e;
     memset(l, 0, sizeof *l);
+    if (t[0] == '&') { addr = 1; t++; }
     if (t[0] == 's' && isdigit((unsigned char)t[1])) { l->kind = 1; l->off = (int)strtol(t + 1, &e, 0); return 1; }
     for (i = 0; i < 8; i++) if (!strncmp(t, regn[i], 3)) break;
     if (i == 8) return 0;
     l->reg = i;
-    if (t[3] == '+' || t[3] == '-') { l->kind = 2; l->off = (int)strtol(t + 3, &e, 16); }
+    if (t[3] == '+' || t[3] == '-') { l->kind = addr ? 3 : 2; l->off = (int)strtol(t + 3, &e, 16); }
     return 1;
 }
 static DWORD *flocp(FLoc *l, Regs *r, DWORD *stk) {
@@ -1419,6 +1420,9 @@ static int FX64;
 static int FX86;             /* `set fx86 1`: the x86 compiler of the same source (VC/bin/c2.dll): registers in families
                               * of 8 (_RegName there: eax.. 1, ax.. 9, al cl dl bl ah ch dh bh 17, mm0.. 76, then the
                               * SSE / AVX views from ymm0 = 85 to fxmm7s = 204) */
+static int FX1938;           /* `set fx1938 1`: 19.38 x64 register family table (zmm/ymm/xmm stride 32) */
+static int FXSYMSZ = 0x64;   /* `set fxsymsz 60`: sizeof(SYM) in RegSym[] (17.00: 0x64, 19.38: 0x60) */
+static int FXSBV0 = 0;       /* `set fxsbv0 1`: 19.38 SparseBitVectorBase nodes {next, base, lo, hi} */
 static DWORD FXWEBS = 0xf640; static int FXWEBSZ = 0x5c;   /* `set fxwebs` / `fxwebsz`: the lifetime array (TLS), its stride */
 static FLoc fxl[8];          /* P, full, L, R, use, first, last, fullmem */
 static DWORD FXFFO, FXCOV, FXATTR, FXPHYS, FXINIT, FXBEST; static FLoc fxnr;   /* FXBEST: NColBestCoverage; fxnr:
@@ -1457,11 +1461,16 @@ static void fxrn(int n, char *t, int max) {   /* c2's name of register number n 
     if (!p || !rstr(p, t, max)) _snprintf(t, max, "r#%d", n);
     t[max - 1] = 0;
 }
-static int fxsbv(DWORD bv, int n) {   /* bit n of a sparse BV {head, pool}; nodes {base, low, high, next} */
+static int fxsbv(DWORD bv, int n) {   /* bit n of a sparse BV {head, pool}; nodes {base, low, high, next} or 19.38 {next, base, low, high} */
     DWORD x = bv ? rd(bv) : 0; int k = 0;
     while (x && k++ < 4096) {
-        if (rd(x) == (DWORD)(n & ~63)) return (int)(((n & 63) < 32 ? rd(x + 4) : rd(x + 8)) >> (n & 31) & 1);
-        x = rd(x + 0xc);
+        if (FXSBV0) {
+            if (rd(x + 4) == (DWORD)(n & ~63)) return (int)(((n & 63) < 32 ? rd(x + 8) : rd(x + 0xc)) >> (n & 31) & 1);
+            x = rd(x);
+        } else {
+            if (rd(x) == (DWORD)(n & ~63)) return (int)(((n & 63) < 32 ? rd(x + 4) : rd(x + 8)) >> (n & 31) & 1);
+            x = rd(x + 0xc);
+        }
     }
     return 0;
 }
@@ -1471,10 +1480,17 @@ static int fxfam(int n) {           /* the first register of n's family, 0: none
         if (n >= 76 && n <= 83) return 76;
         return n >= 85 && n <= 204 ? 85 + ((n - 85) & ~7) : 0;
     }
+    if (FX1938) {
+        if (n >= 1 && n <= 64) return ((n - 1) & ~15) + 1;
+        if (n >= 120 && n <= 183) return 120 + ((n - 120) & ~31);
+        if (n >= 184 && n <= 199) return 184;
+        return n >= 200 && n <= 423 ? 200 + ((n - 200) & ~31) : 0;
+    }
     return n >= 1 && n <= 64 ? ((n - 1) & ~15) + 1 : n >= 112 && n <= 351 ? 112 + ((n - 112) & ~15) : 0;
 }
 static int fxcls(int fam) {         /* 0 integer, 0x100 xmm, 0x300 mm */
-    return FX86 ? (fam < 25 ? 0 : fam == 76 ? 0x300 : 0x100) : fam >= 112 ? 0x100 : 0;
+    if (FX86) return fam < 25 ? 0 : fam == 76 ? 0x300 : 0x100;
+    return fam >= (FX1938 ? 120 : 112) ? 0x100 : 0;
 }
 static void fxavail(DWORD use, int fam, char *t, int max) {   /* the useable registers of the pick's family */
     int k, m = 0; char nm[16];
@@ -1497,10 +1513,10 @@ static void fxavail(DWORD use, int fam, char *t, int max) {   /* the useable reg
 static int FXBEN = -1; static FLoc fxben;   /* `fpben <loc>`: where the region's benefit is at the point */
 static int FXOHOOKID = -1, FXOHOOK = -1; static FLoc fxoarr; static DWORD FXNFP;   /* `fporder <id> <array> <count tls>` */
 static void fxvar(DWORD L, char *var, char *base) {   /* a lifetime's c2ncol row name, and the stem before $N */
-    DWORD sym = rd(L + 4), x = sym ? rd(sym + 4) : 0, np = x ? rd(x + 4) : 0; int n;
+    DWORD sym = rd(L + 4), x = sym ? rd(sym + SNAME) : 0, np = x ? rd(x + SNSTR) : 0; int n;
     var[0] = 0;
     if (np) rstr(np, var, VNMAX);
-    if (!var[0] || !strcmp(var, "?")) _snprintf(var, VNMAX, rb(sym + 8) == 3 ? "t%lu" : "s%lu", rd(sym + 0x20));
+    if (!var[0] || !strcmp(var, "?")) _snprintf(var, VNMAX, rb(sym + SKIND) == 3 ? "t%lu" : "s%lu", rd(sym + SNUM));
     var[VNMAX - 1] = 0;
     strcpy(base, var);
     n = (int)strlen(base);
@@ -1555,11 +1571,12 @@ static void force_ncol(Regs *r, DWORD *stk) {
     force_nspill(r, stk, *flocp(&fxl[2], r, stk), fn);
     if (!nfreg) return;
     P = *flocp(&fxl[0], r, stk); L = *flocp(&fxl[2], r, stk); R = *flocp(&fxl[3], r, stk);
-    use = *flocp(&fxl[4], r, stk); first = *flocp(&fxl[5], r, stk); last = *flocp(&fxl[6], r, stk);
-    sym = rd(L + 4); x = sym ? rd(sym + 4) : 0; np = x ? rd(x + 4) : 0;
+    use = fxl[4].kind == 3 ? ((DWORD *)r)[fxl[4].reg] + fxl[4].off : *flocp(&fxl[4], r, stk);
+    first = *flocp(&fxl[5], r, stk); last = *flocp(&fxl[6], r, stk);
+    sym = rd(L + 4); x = sym ? rd(sym + SNAME) : 0; np = x ? rd(x + SNSTR) : 0;
     var[0] = 0;
     if (np) rstr(np, var, sizeof var);
-    if (!var[0] || !strcmp(var, "?")) _snprintf(var, sizeof var, rb(sym + 8) == 3 ? "t%lu" : "s%lu", rd(sym + 0x20));
+    if (!var[0] || !strcmp(var, "?")) _snprintf(var, sizeof var, rb(sym + SKIND) == 3 ? "t%lu" : "s%lu", rd(sym + SNUM));
     var[sizeof var - 1] = 0;
     strcpy(base, var);                 /* c2ncol's basename: p$1 -> p */
     n = (int)strlen(base);
@@ -1567,7 +1584,7 @@ static void force_ncol(Regs *r, DWORD *stk) {
     if (n > 0 && n < (int)strlen(base) && base[n - 1] == '$') base[n - 1] = 0;
     tls = tlsblock();
     web = tls && rd(tls + FXWEBS) ? (L - rd(tls + FXWEBS)) / FXWEBSZ : 0;
-    pick = P ? (int)rd(P + 0x20) : 0;
+    pick = P ? (int)rd(P + SNUM) : 0;
     fam = fxfam(pick);
     for (pass = 0; pass < 2 && !done; pass++)   /* FPICKS: a line's own #k first, then a plain line */
     for (i = 0; i < nfreg; i++) {
@@ -1586,7 +1603,7 @@ static void force_ncol(Regs *r, DWORD *stk) {
         if (idx < 0) w = FX86 ? "unknown-register (want eax..edi, ah..bh, xmm0..xmm7 or mm0..mm7)" :
                               "unknown-register (want rax..r15 or xmm0..xmm15)";
         else if (!P) w = "noreg (NColDeterminePhysregAvail found no register for this region: nothing to replace)";
-        else if (!tls || !FXPHYS || P != rd(tls + FXPHYS) + (DWORD)pick * 0x64 || !fxsbv(use, pick))
+        else if (!tls || !FXPHYS || P != rd(tls + FXPHYS) + (DWORD)pick * FXSYMSZ || !fxsbv(use, pick))
             w = "layout (c2's pick does not read as a physreg of the region's useable set: wrong build offsets?)";
         else if (!fam) w = "class (c2's pick is in no register family c2force knows)";
         else if ((idx & 0x100) + (idx >= 0x300 ? 0x200 : 0) != fxcls(fam)) w = "class (another register class than the candidate's)";
@@ -1610,8 +1627,8 @@ static void force_ncol(Regs *r, DWORD *stk) {
                 w = "trimmed (not in the region's useable set: one of its instructions cannot take it, e.g. r13 in a funclet)";
             else if (!tls || !FXFFO || !FXCOV || !FXPHYS) w = "layout (no TLS block or no coverage functions)";
             else {
-                pf = rd(tls + FXPHYS) + (DWORD)fnum * 0x64;
-                if (rd(pf + 0x20) != (DWORD)fnum) w = "layout (the physreg table does not read as such: wrong build offsets?)";
+                pf = rd(tls + FXPHYS) + (DWORD)fnum * FXSYMSZ;
+                if (rd(pf + SNUM) != (DWORD)fnum) w = "layout (the physreg table does not read as such: wrong build offsets?)";
                 else {
                     rr = ((FxFfo)(FXFFO + delta))(pf, first, last);
                     if (!rr || !((FxCov)(FXCOV + delta))(rd(R + 0x10), rr, L, pf)) {
@@ -1625,10 +1642,16 @@ static void force_ncol(Regs *r, DWORD *stk) {
                             /* c2's own pick is a partial cover (NColBestCoverage: no register covers the whole region),
                              * so the choice is among partial covers: BestCoverage again, its useable set REG alone,
                              * fills the covered ranges (TLS f668) and their count for REG, as if REG had scored best */
-                            static DWORD node[4], bv[2]; DWORD nr = 0, got;
-                            node[0] = (DWORD)fnum & ~63u; node[1] = node[2] = node[3] = 0;
-                            node[(fnum & 63) < 32 ? 1 : 2] = 1u << (fnum & 31);
-                            bv[0] = (DWORD)node; bv[1] = rd(use + 4);
+                            static DWORD node[4], bv[4]; DWORD nr = 0, got;
+                            if (FXSBV0) {
+                                node[0] = 0; node[1] = (DWORD)fnum & ~63u; node[2] = node[3] = 0;
+                                node[(fnum & 63) < 32 ? 2 : 3] = 1u << (fnum & 31);
+                                bv[0] = (DWORD)node; bv[1] = (DWORD)node; bv[2] = 0; bv[3] = rd(use + 0xc);
+                            } else {
+                                node[0] = (DWORD)fnum & ~63u; node[1] = node[2] = node[3] = 0;
+                                node[(fnum & 63) < 32 ? 1 : 2] = 1u << (fnum & 31);
+                                bv[0] = (DWORD)node; bv[1] = rd(use + 4);
+                            }
                             got = ((FxBest)(FXBEST + delta))(L, R, (DWORD)bv, first, last, (DWORD)&nr);
                             if (got == pf && nr > 0) {
                                 *flocp(&fxl[0], r, stk) = pf;            /* fullCover stays 0: PCR's partial path */
@@ -2814,10 +2837,11 @@ static void force_swap(Regs *r, DWORD *stk) {
         if (d->k != fwcount || !(!strcmp(d->func, fn) || (fn[0] == '_' && !strcmp(d->func, fn + 1)))) continue;
         tup = *flocp(&fwtup, r, stk);
         op = rd(tup + LOP) & 0xffff;
-        if (!FW17) r->eax = rd(tup + FWLIST);                  /* the sorted list, as stored */
+        a = FW17 == 1 ? r->eax : rd(tup + FWLIST);             /* the sorted list */
+        if (!FW17) r->eax = a;                                 /* (the x86 builds: as it has always been) */
         fp = FW17 ? (rd(tup + LTYW) & 0x1f000) == FWFPCLS || (rd(tup + LTYW) & 0x1f000) >= 0xc000 : (rd(tup + 8) >> 16 & 0xf000) == FWFPCLS;     /* the node's type (+0xa): x87 class (13.10 0x4000, else 0x5000) */
-        for (x = r->eax; x && nops < 1000; x = rd(x + FWNEXT)) nops++;
-        a = r->eax; b = a ? rd(a + FWNEXT) : 0; c = b ? rd(b + FWNEXT) : 0;
+        for (x = a; x && nops < 1000; x = rd(x + FWNEXT)) nops++;
+        b = a ? rd(a + FWNEXT) : 0; c = b ? rd(b + FWNEXT) : 0;
         if (nops < 2) {
             out("# c2force %d refused %s swap %d op %x n %d: single (one operand)\n", d->n, fn, d->k, op, nops);
         } else if (fp && nops > 2) {
@@ -2827,7 +2851,7 @@ static void force_swap(Regs *r, DWORD *stk) {
             out("# c2force %d applied %s swap %d op %x n %d w %x %x%s\n", d->n, fn, d->k, op, nops, rd(a + FWW),
                 rd(b + FWW), fp ? " x87" : "");
             *(DWORD *)(b + FWNEXT) = a; *(DWORD *)(a + FWNEXT) = c;
-            if (FW17) r->eax = b; else *(DWORD *)(tup + FWLIST) = b;   /* (a b c..) -> (b a c..) */
+            if (FW17 == 1) r->eax = b; else *(DWORD *)(tup + FWLIST) = b;   /* (a b c..) -> (b a c..) */
             if (nops > 2) {   /* a chain (an address `base + index + d`): the list stays sorted by weight, as c2's
                                * later passes take it (without this M&B 0x5094a0's `[esi+eax+0xa4]` lost its +0xa4) */
                 DWORD w = rd(a + FWW); *(DWORD *)(a + FWW) = rd(b + FWW); *(DWORD *)(b + FWW) = w;
@@ -3307,7 +3331,7 @@ static void force_nspill(Regs *r, DWORD *stk, DWORD L, const char *fn) {   /* NC
     fxvar(L, var, base);
     isk = fxkname(L, kn, sizeof kn);
     _snprintf(kshow, sizeof kshow, isk ? " (%s)" : "", kn); kshow[sizeof kshow - 1] = 0;
-    P = *flocp(&fxl[0], r, stk); pick = P ? (int)rd(P + 0x20) : 0;
+    P = *flocp(&fxl[0], r, stk); pick = P ? (int)rd(P + SNUM) : 0;
     first = *flocp(&fxl[5], r, stk); last = *flocp(&fxl[6], r, stk);
     be = FXBEN >= 0 ? (int)stk[FXBEN] : 0; rc = FXBEN >= 0 ? (int)stk[FXBEN + 4] : 0;
     fxrn(pick, had, sizeof had);
@@ -6917,9 +6941,10 @@ static void __cdecl on_entry_(int i, Regs *r) {
     }
     if (i == FQREG) { force_region(); return; }        /* c2force schedule (T32 M4) */
     if (i == FCHOOK) { force_scratch(r, stk); return; }  /* c2force scratch picks */
-    if (i == FQPICK) {                                 /* 17.00 keeps the node in [ebp-0x14] too ("last issued" after) */
+    if (i == FQPICK) {                                 /* 17.00 keeps the node in [ebp-0x14], 19.38 in [ebp-0xc] */
         force_pick(r, stk);
-        if (FQ_TLS) *(DWORD *)(r->ebp - 0x14) = r->edi;
+        if (FQ_TLS == 1) *(DWORD *)(r->ebp - 0x14) = r->edi;
+        else if (FQ_TLS == 2) *(DWORD *)(r->ebp - 0xc) = r->esi;
         return;
     }
     if (i == FWHOOK) { force_swap(r, stk); return; }   /* c2force operand swaps (T35 M3a) */
@@ -7125,7 +7150,7 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "lmi")) LMI = (int)v;
     else if (!strcmp(nm, "lms")) LMS = (int)v;
     else if (!strcmp(nm, "tlsidx")) TLSIDX = v;
-    else if (!strcmp(nm, "fwl17")) { FW17 = (int)v; FWLIST = 0x30; FWNEXT = 4; FWW = 0x18; }   /* operand swaps on 17.00 */
+    else if (!strcmp(nm, "fwl17")) { FW17 = (int)v; if (FW17 == 2) { FWLIST = 0x2c; FWNEXT = 0; FWW = 0x14; } else { FWLIST = 0x30; FWNEXT = 4; FWW = 0x18; } }   /* operand swaps on 17.00 / 19.38 */
     else if (!strcmp(nm, "fw_list")) FWLIST = (int)v;
     else if (!strcmp(nm, "fw_weight")) FWW = (int)v;
     else if (!strcmp(nm, "grben")) GR_BEN = (int)v;
@@ -7145,6 +7170,9 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "flim")) FLIM = (int)v;
     else if (!strcmp(nm, "fqtls")) FQ_TLS = (int)v;       /* c2force schedule on 17.00 */
     else if (!strcmp(nm, "fx86")) FX86 = (int)v;
+    else if (!strcmp(nm, "fx1938")) FX1938 = (int)v;
+    else if (!strcmp(nm, "fxsymsz")) FXSYMSZ = (int)v;
+    else if (!strcmp(nm, "fxsbv0")) FXSBV0 = (int)v;
     else if (!strcmp(nm, "fxtups")) FXTUPS = v;             /* NColor: the tuples by number (TLS): constants' k<value> */          /* c2force on 17.00 x86: force_ncol's register families */
     else if (!strcmp(nm, "fxgraph")) FXGRAPH = v;           /* c2force ncolsteps */
     else if (!strcmp(nm, "fxblks")) FXBLKS = v;

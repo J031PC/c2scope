@@ -61,7 +61,17 @@
   "ehop": "881",
   "ulabop": "8a7",
   "fename": "1",
-  "qcc": "b"
+  "qcc": "b",
+  "fqtls": "2",
+  "fq_pickreg": "1",
+  "flim": "1",
+  "fwl17": "2",
+  "fxwebs": "ee50",
+  "fxwebsz": "88",
+  "fxsymsz": "60",
+  "fxsbv0": "1",
+  "fx1938": "1",
+  "fxtups": "ee64"
  },
  "globals": {
   "_TupOpcodeName": "100f63b0",
@@ -2079,6 +2089,63 @@
   "argarea": true,
   "symsize": 96,
   "pushed_scale": 8
+ },
+ "force": {
+  "onethread": [
+   "102a96e5",
+   "79ebc084"
+  ],
+  "reg": {
+   "kind": "ncol",
+   "at": "10225b16",
+   "dpa": "10225ffc",
+   "func": [
+    "10225a4a",
+    "10225fe0"
+   ],
+   "locs": [
+    "edx",
+    "eax",
+    "edi",
+    "esi",
+    "&ebp-44",
+    "ebp-28",
+    "ebp-2c",
+    "ebp-24"
+   ],
+   "ffo": "102a17cf",
+   "covered": "1022641f",
+   "regattrib": "0",
+   "phys": "10ea8",
+   "init": "0",
+   "best": "102a04c0",
+   "nranges": "ebp-c"
+  },
+  "order": {
+   "at": "10207cac",
+   "array": "edi",
+   "nfp": "eef4"
+  },
+  "sched": {
+   "pick": "102e1b4e",
+   "region": "102e18d5",
+   "ready": "10ee8",
+   "entry": "10f04",
+   "exit": "10f08",
+   "lex": "34",
+   "unit": "30",
+   "fl": "3d"
+  },
+  "swap": {
+   "at": "10188e80",
+   "tup": "edi",
+   "fpcls": "5000"
+  },
+  "speed": [
+   "10384b48",
+   "d42c",
+   "ebp-4"
+  ]
  },
  "regnames": {
   "1": "rax",

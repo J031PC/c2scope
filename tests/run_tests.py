@@ -6158,6 +6158,24 @@ def x64_merges_tests():
 x64_merges_tests()
 
 
+def c2force_x64_1938_tests():
+    """c2force's core kinds on cl 19.38 x64 (docs/c2/port-1938.md): each applied on tests/data/c2force/f1938.cpp."""
+    if not BUILD.startswith("19.38"):
+        return
+    src = os.path.join(HERE, "tests", "data", "c2force", "f1938.cpp")
+    got = []
+    for fn_, d in (("?f@@YAHPEAHHH@Z", "reg:x=r14"), ("?g@@YANPEANH@Z", "reg:x=xmm8"), ("?f@@YAHPEAHHH@Z", "prio:x=first"),
+                   ("?f@@YAHPEAHHH@Z", "spill:x"), ("?f@@YAHPEAHHH@Z", "swap:0"), ("?f@@YAHPEAHHH@Z", "speed:off")):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2force.py"), src, "--func", fn_, "--force", d,
+                            "--", "/O2"], capture_output=True, text=True, cwd=HERE)
+        got.append((d, bool(re.search(r"^# (SUMMARY: )?1 applied", r.stdout, re.M)), "refused" in r.stdout.lower()))
+    check("c2force 19.38: reg (integer, xmm), prio, spill, swap, speed each applied",
+          got, [(d, True, False) for d in ("reg:x=r14", "reg:x=xmm8", "prio:x=first", "spill:x", "swap:0", "speed:off")])
+
+
+c2force_x64_1938_tests()
+
+
 def addrwhy17_tests():
     """addrwhy.py on cl 17.00 x64 (docs/c2/symkeys.md 14): tests/data/addr17/scaled.cpp (`[rax+rcx*8]`: NColor's local
     priority gives the loaded base rax first) and unscaled.cpp (`[rdi+rdx+0x10]`: the folded OPADD's sort, K25), each
