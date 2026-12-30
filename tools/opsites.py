@@ -1533,6 +1533,11 @@ def trace_bundle(src, cl, keep=None, func=None, trim=False):
     (symkeys.byfunc: the rest of a big unit is neither logged nor parsed nor exported). trim: symkeys --trim (the unit
     without the definitions func does not reach)."""
     import symkeys, c2il, tsweep
+    if not isinstance(symkeys.HOOKS, dict) or "sort" not in symkeys.HOOKS:
+        b = c2trace.c2build.name()
+        sys.exit("symkeys: build %s has no ported symkeys hooks in tools/c2builds/%s.json (mid-function "
+                 "SymFree/OptLeftWeightTree probes and SYM/Symbol offsets are not ported; use `--from EXPORT.json` "
+                 "or `--asm-ours BUNDLE.json` for offline analysis)" % (b, b))
     roles = [r for r in symkeys.HOOKS if r not in symkeys.IMM_ROLES]
     specs = [symkeys.HOOKS[r] for r in roles]
     si = roles.index("sort")

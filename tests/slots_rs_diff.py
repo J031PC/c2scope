@@ -18,7 +18,7 @@ Cases:
   commands    a few whole `c2slots.py what` / `c2slots.py search` runs with and without C2SCOPE_PY=1
 --quick: at most 25 snapshots and 6 edit sets each, the wantsearch depths 1 and 2; --smoke (run_tests): about 8
 snapshots, 3 with wants, 3 edit sets each. Exit 1 on any difference."""
-import contextlib, glob, io, json, os, re, subprocess, sys, tempfile, time
+import contextlib, glob, io, json, os, re, shutil, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(HERE, "tools"))
@@ -110,9 +110,28 @@ SNAP_DIRS = ["tests/data", "work/scratch/slots", "work/scratch/homes", "work/scr
 
 def snapshots_on_disk():
     dirs = ["tests", "work"] if "--scan" in sys.argv else [d for d in SNAP_DIRS if os.path.isdir(os.path.join(HERE, d))]
-    r = subprocess.run(["rg", "-l", "--no-ignore", "-g", "*.json", '"obs"'] + dirs, capture_output=True, text=True, cwd=HERE)
+    if shutil.which("rg"):
+        r = subprocess.run(["rg", "-l", "--no-ignore", "-g", "*.json", '"obs"'] + dirs, capture_output=True, text=True, cwd=HERE)
+        found = r.stdout.split()
+    else:
+        found = []
+        for d in dirs:
+            base = os.path.join(HERE, d)
+            if not os.path.isdir(base):
+                continue
+            for dirpath, _dirnames, filenames in os.walk(base):
+                for fn in filenames:
+                    if not fn.endswith(".json"):
+                        continue
+                    fp = os.path.join(dirpath, fn)
+                    try:
+                        with open(fp, encoding="utf-8", errors="ignore") as fh:
+                            if '"obs"' in fh.read():
+                                found.append(os.path.relpath(fp, HERE).replace(os.sep, "/"))
+                    except OSError:
+                        continue
     out = []
-    for p in sorted(os.path.join(HERE, x) for x in r.stdout.split()):
+    for p in sorted(os.path.join(HERE, x) for x in found):
         try:
             s = json.load(open(p))
         except Exception:

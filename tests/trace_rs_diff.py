@@ -151,9 +151,22 @@ def main():
                 break
             logs += sorted(glob.glob(os.path.join(p, "**", "c2trace.log"), recursive=True)) if os.path.isdir(p) else [p]
     else:
-        r = subprocess.run(["rg", "--files", "--no-ignore", "-g", "c2trace.log", "-g", "!work/cache/**", "work"],
-                           capture_output=True, text=True, cwd=HERE)
-        logs = [os.path.join(HERE, x) for x in r.stdout.split()]
+        if shutil.which("rg"):
+            r = subprocess.run(["rg", "--files", "--no-ignore", "-g", "c2trace.log", "-g", "!work/cache/**", "work"],
+                               capture_output=True, text=True, cwd=HERE)
+            logs = [os.path.join(HERE, x) for x in r.stdout.split()]
+        else:
+            logs = []
+            work = os.path.join(HERE, "work")
+            if os.path.isdir(work):
+                cache = os.path.normpath(os.path.join(work, "cache"))
+                for dirpath, dirnames, filenames in os.walk(work):
+                    if os.path.normpath(dirpath) == cache:
+                        dirnames[:] = []
+                        continue
+                    dirnames[:] = [d for d in dirnames if os.path.normpath(os.path.join(dirpath, d)) != cache]
+                    if "c2trace.log" in filenames:
+                        logs.append(os.path.join(dirpath, "c2trace.log"))
     maxb = float(arg("--max-mb", "40")) * 1e6
     minb = float(arg("--min-mb", "0")) * 1e6
     logs = sorted((p for p in logs if minb <= os.path.getsize(p) <= maxb), key=os.path.getsize)
