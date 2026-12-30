@@ -242,8 +242,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
         ]
         for ver in ("19.16", "19.29", "19.38"):
             for script, args, needle in cases:
-                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py"):
-                    continue  # c2ncol and c2sched_x64 are ported on 19.38
+                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py", "c2merges.py"):
+                    continue  # c2ncol, c2sched_x64, and c2merges are ported on 19.38
                 with self.subTest(ver=ver, script=script, arg=args[0]):
                     p = subprocess.run(
                         [sys.executable, "-B", str(ROOT / "tools" / script), "--c2", ver] + args,
@@ -253,6 +253,16 @@ class Msvc1916And1929Tests(unittest.TestCase):
                     self.assertNotEqual(p.returncode, 0, combined)
                     self.assertNotIn("Traceback", combined)
                     self.assertIn(needle, combined)
+
+    def test_c2merges_1938_build_entry(self):
+        import c2merges
+        b = c2merges.BUILDS.get("19.38.33145-x64")
+        self.assertIsNotNone(b)
+        for k in ("late", "once", "trytail", "dotail", "walk", "size", "match", "ftail", "cross",
+                  "tryhead", "dohead", "jcchead"):
+            self.assertIn(k, b)
+        self.assertEqual(b["walk"], "101c1948=ebp>-8,esi,edi,ebp>-0x34,ebp>-0x38")
+        self.assertEqual(b["size"], "101c1b9d=edx,eax")
 
     def test_c2ltcg_sanitizes_question_mark_on_windows(self):
         src = (ROOT / "tools" / "c2ltcg.py").read_text(encoding="utf-8")

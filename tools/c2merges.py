@@ -30,7 +30,7 @@ the function, listing offset in the final code or `gone`), how many instructions
 call/register stop, which are the ones a source edit can change); --off keeps the pairs and merges that involve an
 instruction at one of these listing offsets (a jump, or a compared instruction: what to pass for one case of a big
 switch); --all also prints FgDoLateFlowOpts runs other than mode 2.
-Builds: 14.00 (default), 13.10.3077, 13.10.3052, 13.00.9466, 15.00, 17.00 x64.
+Builds: 14.00 (default), 13.10.3077, 13.10.3052, 13.00.9466, 15.00, 17.00 x64, 19.38 x64.
 """
 import argparse, os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -96,6 +96,23 @@ BUILDS["17.00.61030-x64"] = dict(
     tryhead=_F17 % ("FgTryCommonHeadMerge", "HPAUtagFUNC@@PAVTuple@@@") + "=edx/xeax",
     dohead=_F17 % ("FgDoCommonHeadMerge", "HPAUtagFUNC@@PAVTuple@@1@") + "=edx,s1/xeax",
     jcchead=_F17 % ("FgTryHeadMerge", "HPAVTuple@@PAUtagFGDAGGRAPH@@1PAH@") + "=ecx/xeax")
+# 19.38 x64 (same fastcall signatures as 17.00; tuples shifted -4: +0 next, +0x14 prev, +4 opcode, +8 kind, +0x2c lsrc;
+# leaf +0x20 lpay, SSR +0xc name; _Speed = TLS +0xd42c). FgDoCommonTailMerge (0x101c1798): backward walk ends at
+# 0x101c1948 ([ebp-8] matches, esi / edi, [ebp-0x34] / [ebp-0x38] whole-block points); size rule at 0x101c1b9d (edx
+# total + max credit, eax = _Speed).
+BUILDS["19.38.33145-x64"] = dict(
+    late="@FgDoLateFlowOpts@8=edx,ecx>0>0xc$",
+    once="@FgDoLateFlowOptsOnce@20",
+    trytail="@FgTryCommonTailMerge@8=edx/xeax",
+    dotail="@FgDoCommonTailMerge@20=edx,s1,s2/xeax,a3>0",
+    walk="101c1948=ebp>-8,esi,edi,ebp>-0x34,ebp>-0x38",
+    size="101c1b9d=edx,eax",
+    match="@FgMdInstrsMatch@8=ecx,edx,ecx>0x2c>0x20>0xc$,edx>0x2c>0x20>0xc$/xeax",
+    ftail="@FgTryTailMerge@16=ecx/xeax",
+    cross="@FgCrossJumpRemove@4=ecx/xeax",
+    tryhead="@FgTryCommonHeadMerge@4=edx/xeax",
+    dohead="@FgDoCommonHeadMerge@8=edx,s1/xeax",
+    jcchead="@FgTryHeadMerge@16=ecx/xeax")
 KEYS = ["late", "once", "trytail", "dotail", "walk", "size", "match", "ftail", "cross", "tryhead", "dohead",
         "jcchead", "final"]
 REGS = {"eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "al", "cl", "dl", "bl", "ah", "ch", "dh", "bh",
@@ -111,7 +128,7 @@ def hooks_for(build):
     b = BUILDS.get(build)
     if not b:
         sys.exit("merges: c2 build %s is not ported (FgDoCommonTailMerge mid-function walk/size probes are only "
-                 "ported to 14.00, 13.10.3077, 13.10.3052, 13.00.9466, 15.00.30729.1, 17.00.61030-x64; use "
+                 "ported to 14.00, 13.10.3077, 13.10.3052, 13.00.9466, 15.00.30729.1, 17.00.61030-x64, 19.38.33145-x64; use "
                  "`c2trace.py il --at @FgDoLateFlowOpts@8,@Encode@4` for pass-level IL)" % build)
     h = dict(b)
     h["once"] = b["once"] + c2il.SPEC                 # name + IL dump at each FgDoLateFlowOptsOnce

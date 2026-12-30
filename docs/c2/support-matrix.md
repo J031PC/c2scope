@@ -172,3 +172,4 @@ has no table: every tool was written for it first.
 - 2026-12-29: 19.38 opcode mapping completed: 19.38-only instructions get synthetic model opcodes with their own 19.38 `OpSchedInfoAtom`/`OpSchedInfoK8` rows (stored in export `oprows`), `bnd` control aliases and AVX-512/mask/bounds register names handled; AVX-512 probe fixture `tests/data/sched17/1938/avx512.json.gz` exact 13/13.
 - 2026-12-29: port-1938.md: corrected the unmapped-opcode example (raw 2201 is the label pseudo-opcode, not a new instruction) and named actual 19.38-only instructions with no 17.00 model row.
 - 2026-12-29: renamed `tools/c2sched17.py` to `tools/c2sched_x64.py` (the x64 scheduler tool for both 17.00 and 19.38); imports, CLI hints, tests, probes and docs updated.
+- 2026-12-30: 19.38 `c2merges` (`c2trace.py merges`) ported (`FgDoCommonTailMerge` walk `0x101c1948` and size `0x101c1b9d`, `FgMdInstrsMatch` call-target names `+0x2c>+0x20>+0xc$`); live-verified on `/O2` and `/O1` switches.
