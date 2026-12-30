@@ -430,7 +430,8 @@ def main():
             if err is not None:
                 row.update(rdiff=None, error=err)
             else:
-                row.update(rdiff=res_[0], bdiff=res_[1], better=res_[:2] < base[:2],
+                row.update(rdiff=res_[0], bdiff=res_[1], better=res_[:2] < base[:2], worse=res_[:2] > base[:2],
+                           stand_in=list(single[roots[0]]) if len(roots) == 1 and roots[0] in single else None,
                            others=sum(1 for n, ls in ref.items() if n != name and n in res_[2] and res_[2][n] != ls))
             return row
         good = [r_["_cs"][0] for r_ in sorted(rows, key=lambda r_: (r_["rdiff"], r_["bdiff"])) if r_["kind"] == "alone" and r_["better"]]
@@ -454,7 +455,9 @@ def main():
                     "" if not sb else "  <- the stand-in's result" if (r_["rdiff"], r_["bdiff"]) == sb else
                     "  <- beats the stand-in's %d / %d" % sb if (r_["rdiff"], r_["bdiff"]) < sb else
                     "  <- BETTER, short of the stand-in's %d / %d" % sb if r_["better"] else
-                    "  <- the stand-in's %d / %d is NOT reached" % sb))
+                    "  <- the stand-in's %d / %d is NOT reached" % sb if not r_["worse"] or r_["ends"] else
+                    "  <- WORSE than the source as it is (%d / %d): the original did not see this body, or saw another; "
+                    "the stand-in's gain has another cause" % base[:2]))
             for b_ in r_["bodies"]:
                 print("%24s%s  [%s:%d%s]" % ("", re.sub(r"^.*? (\S+\(.*)$", r"\1", b_["callee"]), os.path.relpath(b_["file"]), b_["line"],
                                            ", first of %d definitions" % b_["definitions"] if b_["definitions"] > 1 else ""))
@@ -463,6 +466,8 @@ def main():
             for e_ in r_["ends"]:
                 print("%24sstays declared: %s (%s)" % ("", re.sub(r"^.*? (\S+\(.*)$", r"\1", e_["callee"]), e_["why"]))
             if r_["rdiff"] is not None and sb and (r_["rdiff"], r_["bdiff"]) > sb and r_["ends"]:
+                if r_["worse"]:
+                    print("%24sworse than the source as it is (%d / %d)" % (("",) + base[:2]))
                 print("%24sthe chain ends in callees without a summary: the stand-in's result needs bodies for them too, "
                       "or is out of reach (a script call, a virtual)" % "")
     if a.json:

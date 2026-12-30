@@ -62,6 +62,13 @@ pulled in as well.
 - `NOT reached` with `stays declared` lines: the chain ends in a callee without a summary (no body anywhere, a C
   function, an import, an indirect call). Either that callee needs a body too, or the stand-in's result is out of
   reach (a callee that runs a script or calls through a pointer never has a clean summary).
+- `<- WORSE than the source as it is` (every body found, the score above the base's): the original did not see
+  this body, or saw a different one; the stand-in's gain has another cause (a register the stand-in's summary frees
+  over the call, for one). `NOT reached` says look further down the chain; this says stop.
+- The declarations a pulled body needs (a global it names that the unit does not declare) are taken from the body's
+  own file or a header it includes by `"..."`: `declared for them (from the body's file): extern ..;`.
+- JSON, per `real` row: `rdiff`, `bdiff`, `better`, `worse`, `stand_in` [rdiff, bdiff], `bodies` (callee, file,
+  line), `ends` (callee, why), `declared`.
 - `<- beats the stand-in's a / b`: the real bodies do better than the stand-in (a real body can be inlined, and its
   summary is the true one).
 - `stays declared: X (its body does not compile in this unit: C2065 ..)`: a pulled body named something the unit does
