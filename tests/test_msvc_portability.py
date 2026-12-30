@@ -81,12 +81,53 @@ class MsvcPortabilityTests(unittest.TestCase):
                     mock.patch.object(msvc, "KEEP", True), mock.patch.dict(os.environ, {"MSVC_ENSURE_WINE": "1"}), \
                     mock.patch.object(msvc, "server_alive", side_effect=[before, after]), \
                     mock.patch.object(msvc, "keeper_pid", return_value=keeper), \
+                    mock.patch.object(msvc, "keeper_old", return_value=False), \
                     mock.patch.object(msvc, "server_answers", return_value=True), \
-                    mock.patch.object(msvc, "stop_keeper"), \
+                    mock.patch.object(msvc, "stop_keeper"), mock.patch.object(msvc, "end_lost_servers"), \
                     mock.patch.object(msvc.subprocess, "run"), mock.patch.object(msvc, "start_keeper") as start:
                 msvc.ensure_wine({})
                 self.assertEqual(start.call_count, want)
                 os.unlink(td + ".lock")
+
+    @unittest.skipIf(os.name == "nt", "no wineserver on Windows")
+    def test_keeper_ends_by_itself_and_a_compile_renews_an_old_one(self):
+        with tempfile.TemporaryDirectory() as td:
+            prefix, keeper = Path(td) / "wineprefix", Path(td) / "wineprefix.keeper"
+            prefix.mkdir()
+            with mock.patch.object(msvc, "PREFIX", prefix), mock.patch.object(msvc, "KEEPER", keeper), \
+                 mock.patch.object(msvc, "NATIVE", False), mock.patch.object(msvc, "KEEP", True), \
+                 mock.patch.dict(os.environ, {"MSVC_ENSURE_WINE": "1"}), \
+                 mock.patch.object(msvc, "server_alive", return_value=True), \
+                 mock.patch.object(msvc.subprocess, "Popen", return_value=mock.Mock(pid=os.getpid())) as popen:
+                msvc.ensure_wine({})
+                self.assertEqual(popen.call_args[0][0][-2], str(msvc.KEEP_SECS))
+                self.assertLessEqual(msvc.KEEP_SECS, 3600)
+                msvc.ensure_wine({})                              # a young keeper stays
+                self.assertEqual(popen.call_count, 1)
+                old = os.stat(keeper).st_mtime - msvc.KEEP_SECS / 2
+                os.utime(keeper, (old, old))
+                msvc.ensure_wine({})
+                self.assertEqual(popen.call_count, 2)
+
+    @unittest.skipIf(os.name == "nt", "no wineserver on Windows")
+    def test_end_lost_servers_ends_only_this_prefix_server(self):
+        with tempfile.TemporaryDirectory() as td:
+            mine, other = Path(td) / "server-mine", Path(td) / "server-other"
+            mine.mkdir(), other.mkdir()
+            ps = [subprocess.Popen(["sleep", "60"], cwd=d) for d in (mine, other)]
+            real = subprocess.run
+            fake = lambda cmd, **k: mock.Mock(stdout="%d\n%d\n" % (ps[0].pid, ps[1].pid)) if cmd[0] == "pgrep" \
+                else real(cmd, **k)
+            try:
+                with mock.patch.object(msvc, "server_sockets", return_value=[str(mine / "socket")]), \
+                     mock.patch.object(msvc.subprocess, "run", side_effect=fake):
+                    msvc.end_lost_servers()
+                self.assertEqual(ps[0].wait(10), -15)
+                self.assertIsNone(ps[1].poll())
+            finally:
+                for p in ps:
+                    p.kill()
+                    p.wait()
 
     def test_run_no_uac_virt_fallback_executes_command(self):
         with tempfile.TemporaryFile() as out, mock.patch.object(msvc, "_get_win_token_apis", return_value=False):

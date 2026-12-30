@@ -496,6 +496,14 @@ def _resolve_modern_vc(src, arch):
     return tcpath(src, "bin"), tcpath(src, "include"), tcpath(src, "lib")
 
 
+def drop_telemetry(bin_dir):
+    """Remove vctip.exe, Microsoft's telemetry uploader, from one of our toolchain copies. cl starts it after a compile;
+    under Wine it hangs and takes CPU for hours (2026-12-30: ten of them, two cores). cl compiles without it."""
+    for f in os.listdir(bin_dir) if os.path.isdir(bin_dir) else []:
+        if f.lower() in ("vctip.exe", "vctip.exe.config"):
+            os.remove(os.path.join(bin_dir, f))
+
+
 def setup(argv):
     import argparse
     ap = argparse.ArgumentParser(prog="c2build.py setup")
@@ -550,6 +558,8 @@ def setup(argv):
         shutil.copytree(os.path.join(tc, "VC", "Bin"), os.path.join(tr, "VC", "Bin"))
         for rel in ("VC/INCLUDE", "VC/LIB", "SDK"):
             link_dir(os.path.join(tc, rel), os.path.join(tr, rel))
+    for d in (tc, tr):
+        drop_telemetry(os.path.join(d, "VC", "Bin"))
     import c2trace
     c2trace.install()
     # every c2 function a shipped tool hooks must come from the table itself: a fresh setup has no full index

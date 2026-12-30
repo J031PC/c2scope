@@ -13,7 +13,7 @@ with another project's; see mountandblade-decomp tools/matching/cl.sh). Override
 Output goes through a temp file, never the caller's pipe: wine's services inherit cl's stdio and would hold the
 caller's pipe open until the wine session ends.
 """
-import os, subprocess, sys, tempfile, threading
+import os, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -263,6 +263,41 @@ def server_sockets():
     return ["%s/server-%x-%x/socket" % (d, st.st_dev, st.st_ino) for d in dirs]
 
 
+def touch_server():
+    """Give the server's socket and lock files today's date. macOS deletes files in /tmp untouched for 3 days (every
+    night), and a server whose files are gone cannot be reached while it still holds the prefix's name: every later
+    client fails (`Can't check in server_mach_port`) until that server is ended (2026-12-30)."""
+    for path in server_sockets():
+        for p in (path, os.path.join(os.path.dirname(path), "lock")):
+            try:
+                os.utime(p)
+            except OSError:
+                pass
+
+
+def end_lost_servers():
+    """End this prefix's wineservers that no client can reach (touch_server says how that happens): `wineserver -k`
+    finds a server by the same files. A wineserver's working directory is its prefix's server directory, so another
+    prefix's server is never touched."""
+    dirs = {os.path.realpath(os.path.dirname(p)) for p in server_sockets()}
+    try:
+        pids = subprocess.run(["pgrep", "-U", str(os.getuid()), "wineserver"], capture_output=True,
+                              text=True).stdout.split()
+    except OSError:
+        return
+    for pid in pids:
+        try:
+            if os.path.isdir("/proc/" + pid):
+                cwd = os.readlink("/proc/%s/cwd" % pid)
+            else:
+                out = subprocess.run(["lsof", "-a", "-p", pid, "-d", "cwd", "-Fn"], capture_output=True, text=True).stdout
+                cwd = next((ln[1:] for ln in out.splitlines() if ln.startswith("n")), "")
+            if cwd and os.path.realpath(cwd) in dirs:
+                os.kill(int(pid), 15)
+        except OSError:
+            pass
+
+
 def server_alive():
     """True if the prefix's wineserver accepts connections on one of server_sockets()."""
     import socket
@@ -278,6 +313,8 @@ def server_alive():
 
 KEEPER = PREFIX.parent / (PREFIX.name + ".keeper")
 KEEP = os.environ.get("WINE_KEEP", "1") != "0"
+_KEEP = os.environ.get("WINE_KEEP", "1")
+KEEP_SECS = int(_KEEP) if _KEEP.isdigit() and int(_KEEP) > 1 else 900    # a keeper's life; compiles renew it
 
 
 def keeper_pid():
@@ -293,6 +330,14 @@ def keeper_pid():
     return pid
 
 
+def keeper_old():
+    """Is the keeper past a third of its life? The next compile then starts its successor, and it ends by itself."""
+    try:
+        return time.time() - KEEPER.stat().st_mtime > KEEP_SECS / 3
+    except OSError:
+        return True
+
+
 def start_keeper(e):
     """Hold a resident Wine process in the prefix so the wineserver does not exit between compiles.
 
@@ -304,10 +349,12 @@ def start_keeper(e):
     `cmd /c ping` has no visible window and is enough for the server to stay up. `regedit /dev/null` was used
     before, but on some Wine builds (Wine Stable 11.0 on macOS) it shows a modal "file not found" dialog.
 
-    The keeper is detached and writes its pid file; it dies on its own when the prefix is reset (`wineserver -k`).
-    WINE_KEEP=0 disables it."""
+    The keeper is detached and writes its pid file. It ends by itself after KEEP_SECS (15 minutes; one ping a second),
+    and the prefix's other Wine processes with it; a compile renews it (keeper_old), so it lasts while the prefix is in
+    use. It used to stay for good: every checkout and scratch copy left 5 to 11 processes behind (270 on one Mac,
+    2026-12-30). WINE_KEEP=0 disables it, WINE_KEEP=N (N > 1) sets another life in seconds."""
     quiet = dict(env=e, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    p = subprocess.Popen(["wine", "cmd", "/c", "ping", "-n", "2147483647", "127.0.0.1"], start_new_session=True, **quiet)
+    p = subprocess.Popen(["wine", "cmd", "/c", "ping", "-n", str(KEEP_SECS), "127.0.0.1"], start_new_session=True, **quiet)
     KEEPER.write_text(str(p.pid))
 
 
@@ -363,6 +410,7 @@ def recover_wine(e):
         subprocess.run(["wineserver", "-k"], timeout=30, **quiet)
     except (OSError, subprocess.TimeoutExpired):
         pass
+    end_lost_servers()
     start()
 
 
@@ -398,8 +446,10 @@ def ensure_wine(e, reset=False):
             recover_wine(e)
             if KEEP:
                 start_keeper(e)
-        elif KEEP and not keeper_pid():
-            start_keeper(e)
+        else:
+            touch_server()
+            if KEEP and (not keeper_pid() or keeper_old()):
+                start_keeper(e)
 
 
 def server_answers(e):

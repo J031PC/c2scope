@@ -1389,6 +1389,45 @@ def ncolspill_tests():
           "candidates 8: 8 whole, 0 split, 0 unallocated; 8 regions")
 
 
+def lift64_flags_tests():
+    """lift2il64 without a compiler: the flags at a label are those of the jumps to it, two different compares that
+    meet at one jcc are refused, and bsr_select moves a scan only when nothing between changes its argument."""
+    import capstone
+    import lift2il64 as L
+
+    class Img:
+        base = 0x180000000
+
+        def __init__(self, raw):
+            self.raw, self.md = raw, capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+            self.md.detail = True
+
+        def insns(self, va, size):
+            return list(self.md.disasm(self.raw[:size], va))
+
+        def read(self, va, n):
+            return b"\0" * n
+
+    def unit(h):
+        raw = bytes.fromhex(h)
+        try:
+            return L.unit(Img(raw), 0x180001000, len(raw))[0]
+        except L.Unsupported as e:
+            return "refused: %s" % e
+    # test ecx, ecx; jle L; lea eax, [rcx+1]; ret; L: jns M; mov eax, 5; ret; M: xor eax, eax; ret
+    c = unit("85c9 7e04 8d4101 c3 7906 b805000000 c3 33c0 c3")
+    check("lift x64: a jcc at a label reads the compare of the jump that came there", c.count("a0"), 4)
+    # test ecx, ecx; je A; test edx, edx; jmp L; A: test r8d, r8d; L: jne M; ..
+    check("lift x64: two compares that meet at one jcc are refused, not read as the last one",
+          unit("85c9 7404 85d2 eb03 4585c0 7506 b805000000 c3 33c0 c3"), "refused: jne with unknown flags")
+    t = "    v1 = _c2_bsr32(%s, v2);\n%s    v3 = (%s != 0 ? v1 : v2);"
+    moved = [L.bsr_select(t % x) != t % x for x in (
+        ("v5", "", "v5"), ("v5", "    v6 = v7;\n", "v5"), ("v5", "", "v55"), ("v5", "    v5 = v7;\n", "v5"),
+        ("v5", "    v5 += 1;\n", "v5"), ("v5", "    f(&v5);\n", "v5"), ("v5", "    L10:;\n", "v5"),
+        ("*(int*)(a0)", "    *(int*)(a1) = 0;\n", "*(int*)(a0)"), ("*(int*)(a0)", "    v6 = f(1);\n", "*(int*)(a0)"))]
+    check("lift x64 bsr_select: only for the same value, unchanged on the way", moved, [True, True] + [False] * 7)
+
+
 def lift1938_x64_tests():
     """tools/lift2il64.py on cl 19.38 x64 (docs/c2/lift2il64.md "cl 19.38 x64"):
     tests/data/lift1938/*.dll.gz are small 19.38-built PE32+ probes (source + make_fixture.py beside them).
@@ -2724,6 +2763,45 @@ def ncolsim_walk_tests():
           (59, 60))
 
 
+def ncolsim_foldcopy_tests():
+    """docs/c2/ncolor.md 12.8, offline (tests/data/ncol/foldcopy, exports of 17.00 and 19.38): a load folded into a
+    register copy keeps its address alive; a value c2 can make again skips the improvement step; a function with more
+    than 80 free ranges per register is exported whole. Each fix switched off must lose picks."""
+    import gzip, json, ncolsim as N
+    d = os.path.join(HERE, "tests", "data", "ncol", "foldcopy")
+
+    def run(fs):
+        ok = n = 0
+        for f in fs:
+            f.pop("_folds", None)
+            f["walk"] = N.WALK_FULL
+            g = N.simulate(f, watch={"name": ""})
+            for c in f["cands"]:
+                if len(c["regions"]) == 1 and g.get(c["name"]) and N.klass(c) == "int":
+                    n += 1
+                    ok += N.ALIAS.get(c["regions"][0]["reg"]) == g[c["name"]]
+        return ok, n
+    for b, want in WANT_FOLDCOPY:
+        fs = json.loads(gzip.open(os.path.join(d, "foldcopy.%s.json.gz" % b)).read())["functions"]
+        got = [run(fs)]
+        rec = N._recomputable
+        try:
+            N.MOV_FOLD = False
+            got.append(run(fs))
+            N.MOV_FOLD, N._recomputable = True, lambda f, c: False
+            got.append(run(fs))
+        finally:
+            N.MOV_FOLD, N._recomputable = True, rec
+        check("ncolsim foldcopy %s: sim (right, all); without the copy fold; without the recomputable test" % b, got, want)
+        big = [f for f in fs if "manycalls" in f["func"]][0]
+        av = big["state"]["avail"]["1"]
+        check("c2ncol --export %s: rax's free ranges reach the end of a function with 95 calls" % b,
+              (len(av) > 80, av[-1][1]), (True, big["state"]["ntup"]))
+
+
+WANT_FOLDCOPY = (("17.00", [(146, 146), (145, 146), (144, 146)]), ("19.38", [(145, 147), (144, 147), (144, 147)]))
+
+
 def ncolsim_split_tests():
     """ncolsim's split regions and the rest of IL_SIM (docs/c2/ncolor.md 4.9, 12.6), offline, on our own sources
     tests/data/ncol/split (vm.c, tok.c, sortx.c, lz.c, fmt.c, hmap.c: switch loops, two switches in one loop, recursion,
@@ -3422,6 +3500,7 @@ ncolspill_tests()
 callform_tests()
 neartriage_tests()
 x64_table_tests()
+lift64_flags_tests()
 lift1938_x64_tests()
 xdata_tests()
 odslots_tests()
@@ -3441,6 +3520,7 @@ ncolsim_ilmodel_tests()
 ncolsim_ilread_tests()
 ncolsim_fold_tests()
 ncolsim_walk_tests()
+ncolsim_foldcopy_tests()
 ncolsim_split_tests()
 symkeys17_tests()
 
@@ -4607,7 +4687,7 @@ def cheapunit_tests():
           "compiles", (bool(re.search(r"^unit: pch\+trim .*reproduces the full unit's \d+ instructions", o, re.M)),
                        m and int(m.group(1)) >= 4, m and m.group(2)), (True, True, "0"))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "rwsweep.py"), tu, "--func", "target",
-                        "--families", "split,swap", "--jobs", "1", "--verify", "0", "--cheap", "full", "--budget", "1",
+                        "--families", "split,swap", "--jobs", "1", "--verify", "0", "--cheap", "full", "--budget", "0.01",
                         "--", "/TP"], capture_output=True, text=True, cwd=HERE)
     o = r.stdout + r.stderr
     check("rwsweep --budget: past the deadline no variant starts; the cut-off is reported with how far it got",

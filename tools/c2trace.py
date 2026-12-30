@@ -8114,7 +8114,7 @@ def run_pch(args, remote=True):
         r = msvc.run_remote(args) if hasattr(msvc, "run_remote") else None     # (not in a release copy)
         if r is not None and r[0] == 0:
             return r
-    return run_tool(args)
+    return run_tool(args, extra_env={"MSVC_REMOTE": "0"})     # (msvc.py would send it to a server that is up)
 
 
 # Compile servers on a Windows machine, used for every traced compile when one is reachable. The clients come from
@@ -8166,11 +8166,17 @@ def run_remote(args, cfg, log):
         return None
     if any(a in ("/Zi", "/ZI", "/Z7") for a in args) or any(a[:3].upper() == "/GL" for a in args):
         return None                                    # /GL objects belong to the local link (c2ltcg)
+    pch = next((a for a in args if a[:3] in ("/Fp", "-Fp")), None) if any(a[:3] in ("/Yu", "-Yu") for a in args) else None
+    if pch in _PCH_LOCAL:
+        return None
     clients = [(os.environ["C2TRACE_REMOTE"], [])] if os.environ.get("C2TRACE_REMOTE") else REMOTE_CLIENTS
     for client, builds in clients:
         if not os.path.isfile(client) or (builds and not any(c2build.name().startswith(b) for b in builds)):
             continue
         r = _run_remote_client(client, args, cfg, log)
+        if pch and r is not None and r[0] and PCH_REFUSED.search(r[1]):
+            _PCH_LOCAL.add(pch)                        # a header made here that the cl there cannot map: compile here
+            return None
         if r is not None:
             return r
     return None
@@ -8215,6 +8221,8 @@ def _run_remote_client(client, args, cfg, log):
 
 
 _REMOTE_SAID = []
+_PCH_LOCAL = set()         # /Fp options a compile server refused: their /Yu compiles stay here
+PCH_REFUSED = re.compile(r"error C(1023\b|1083: Cannot open (precompiled header|source) file|1852\b|1853\b|2859\b|3859\b)")
 _FPDUMP_SAID = []
 # traced compiles run_trace started in this process: "compiles" (cl ran), "cached" (a ccache hit), "seconds" (both):
 # a long-running tool's progress line (c2force's derive) reads them
@@ -8942,11 +8950,15 @@ def atomic_pch(cl, src):
 _BYFUNC_SAID = []
 
 
+def _byfunc_ran(cfg_text, log_text):
+    return "\nbegin " not in "\n" + cfg_text or "\n# byfunc " in "\n" + log_text[:4096]
+
+
 def byfunc_said(cfg_text, log_text):
     """False (and one line on stderr per process) when the config asked for one function's events from its start
     (`begin`) and the c2trace.dll that ran does not know that: its log holds every function (the readers select the
     function from it, so results are the same, only slower)."""
-    if "\nbegin " not in "\n" + cfg_text or "\n# byfunc " in "\n" + log_text[:4096]:
+    if _byfunc_ran(cfg_text, log_text):
         return True
     if not _BYFUNC_SAID:
         _BYFUNC_SAID.append(1)
@@ -9012,6 +9024,10 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                                ccache.file_sha(os.path.join(TBIN, "c2trace.dll")), "trace"] +
                    (["force", open(ff, errors="replace").read()] if ff else []))
     hit = ccache.get(k)
+    # a full log an older c2trace.dll (a compile server's) wrote for a one-function trace: not a result to reuse
+    whole = lambda p: bool(byfunc) and not _byfunc_ran(open(cfg).read(), open(p, encoding="latin-1").read(4096))
+    if hit and whole(os.path.join(hit, "log")):
+        hit = None
     ccache.disk_guard(d)            # a full disk truncates logs, listings and objects without an error: stop first
     t0 = time.time()
     STATS["cached" if hit else "compiles"] += 1
@@ -9053,7 +9069,7 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
                 os.remove(log)
             rc, out = run_tool([a for a in args if a not in yu],
                                extra_env={"C2TRACE_CFG": msvc.winpath(cfg), "C2TRACE_LOG": msvc.winpath(log)})
-        if os.path.exists(log) and rc >= 0 and _log_ended(log):
+        if os.path.exists(log) and rc >= 0 and _log_ended(log) and not whole(log):
             # a compile killed by a signal (rc < 0) left a partial log: not a result; nor a log without the DLL's
             # closing `# end seq` line (its process killed with the caller's: a truncated 5 MB of 100 MB was cached
             # and replayed as a trace without the function, M&B 0x4caa40)
