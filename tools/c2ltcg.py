@@ -208,6 +208,8 @@ def main(argv):
             rest.append(tok)
             k += 1
             continue
+        if not val:
+            sys.exit("c2ltcg: %s requires a value" % flag)
         if flag in ("--with", "--obj", "--nongl", "--export"):
             vals = [x for x in val.split(",") if x]
             if flag == "--with":

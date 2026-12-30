@@ -1854,7 +1854,6 @@ class Lifter:
         if n < 3:
             return
         guard_loads = set()
-        guard_calls = set()
         # All jump targets pointing strictly inside an instruction index
         addr_to_idx = {x.address: q for q, x in enumerate(ins)}
         # Map each (k, r) def -> instruction indices reading it
@@ -1885,6 +1884,8 @@ class Lifter:
             else:
                 continue
             # Identify the preceding cmp or test instruction
+            if k == 0:
+                continue
             prev = ins[k - 1]
             if prev.mnemonic == "cmp" and len(prev.operands) == 2 and prev.operands[0].type == X.X86_OP_MEM and \
                     prev.operands[0].size == 1 and prev.operands[1].type == X.X86_OP_IMM and \
@@ -1896,7 +1897,6 @@ class Lifter:
                     cand_guard_slots.add(slot)
                 skip_set.add(k - 1)
                 self.tls_guard_insns |= skip_set
-                guard_calls.add(k + 1)
                 continue
             if prev.mnemonic == "test" and len(prev.operands) == 2 and \
                     prev.operands[0].type == X.X86_OP_REG and prev.operands[1].type == X.X86_OP_REG and \
@@ -1929,7 +1929,6 @@ class Lifter:
                 skip_set.add(k - 1)
                 guard_loads |= {d[0] for d in ds}
                 self.tls_guard_insns |= skip_set
-                guard_calls.add(k + 1)
         if not self.tls_guard_insns:
             return
         # Reject any jump that targets inside a skipped block (other than its own jne skipped target)
@@ -1966,19 +1965,15 @@ class Lifter:
                 us = _users_of(k, dr)
                 if us and all(u in self.tls_guard_insns for u in us):
                     self.tls_guard_insns.add(k)
-        # Do not skip a call if a non-skipped jump lands on it
+        # Do not skip any instruction if a non-skipped jump lands inside a skipped guard block.
         for k, i in enumerate(ins):
             if k in self.tls_guard_insns:
                 continue
             if i.mnemonic.startswith("j") and i.operands and i.operands[0].type == X.X86_OP_IMM:
                 ti = addr_to_idx.get(i.operands[0].imm)
-                if ti in guard_calls:
-                    # Abort stripping that call's guard to be safe
-                    self.tls_guard_insns.discard(ti)
-                    if ti - 1 in self.tls_guard_insns and ins[ti - 1].mnemonic == "jne":
-                        self.tls_guard_insns.discard(ti - 1)
-                        if ti - 2 in self.tls_guard_insns:
-                            self.tls_guard_insns.discard(ti - 2)
+                if ti in self.tls_guard_insns:
+                    self.tls_guard_insns.clear()
+                    break
         self.tls_skip |= self.tls_guard_insns
 
     def find_tls(self):

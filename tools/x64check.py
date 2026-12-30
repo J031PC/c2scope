@@ -124,7 +124,8 @@ def load_names(path):
     """Load an external {symbol_name: va_int} map from JSON ({name: addr} or {symbols: {name: addr}})
     or two-column text lines (`NAME 0xADDR`)."""
     import json
-    raw = open(path, encoding="utf-8").read()
+    with open(path, encoding="utf-8") as f:
+        raw = f.read()
     out = {}
     if raw.lstrip().startswith("{"):
         data = json.loads(raw)

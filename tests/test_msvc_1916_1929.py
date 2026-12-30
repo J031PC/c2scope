@@ -297,6 +297,13 @@ class Msvc1916And1929Tests(unittest.TestCase):
                 self.assertNotIn("symkeys.py", h_ord)
                 h_slot = neartriage.next_step({"class": "slots", "sub": "layout"}, ctx)
                 self.assertIn("c2slots.py", h_slot)
+                h_io = neartriage.next_step({"class": "issue-order"}, ctx)
+                self.assertIn("c2trace.py", h_io)
+                self.assertIn("c2sched_x64", h_io)
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
+                h38_io = neartriage.next_step({"class": "issue-order"}, ctx)
+                self.assertIn("c2sched_x64.py", h38_io)
+                self.assertNotIn("not ported", h38_io)
             with mock.patch.dict(os.environ, {"C2_BUILD": "19.16"}):
                 h16_reg = neartriage.next_step({"class": "registers", "sub": "scratch"}, ctx)
                 self.assertIn("--c2 19.16", h16_reg)
@@ -3713,7 +3720,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
                     ])
             self.assertEqual(rc_snap, 0)
             self.assertIn("--export", captured["argv"])
-            self.assertIn(str(snap_path.resolve()), captured["argv"])
+            self.assertIn(os.path.abspath(str(snap_path)), captured["argv"])
             self.assertNotIn("dll_sym", captured["argv"])
 
             # --snap=... and --obj=... equals-form parsing, plus missing-value refusal
@@ -3726,7 +3733,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
                     ])
             self.assertEqual(rc_eq, 0)
             self.assertIn("--export", captured["argv"])
-            self.assertIn(str(snap_path.resolve()), captured["argv"])
+            self.assertIn(os.path.abspath(str(snap_path)), captured["argv"])
             with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
                 with self.assertRaises(SystemExit) as cm_val:
                     c2ltcg.main(["slots", str(main_c), "--obj"])
