@@ -6300,6 +6300,26 @@ def schedwant_cuts_tests():
 schedwant_cuts_tests()
 
 
+def schedwant_local_store_tests():
+    """schedwant on a store to a local pinned before pointer loads (sched.md "How to move an instruction"): the points-at
+    sets count scopes. tests/data/schedlocal: angle in the function's scope beside an escaped local, against angle in a
+    block of its own (cl 13.10: the store's edge to the first load is gone)."""
+    if X64 or ARCH or not BUILD.startswith("13.10"):
+        return
+    D = os.path.join(HERE, "tests", "data", "schedlocal")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), os.path.join(D, "same_scope.cpp"),
+                        "--func", "?f@@YAXH@Z", "--want-src", os.path.join(D, "own_block.cpp"), "--", "/O2", "/TP"],
+                       capture_output=True, text=True, cwd=HERE)
+    if VERBOSE:
+        print(r.stdout[-1500:], r.stderr[-500:])
+    check("schedwant: unalias of a load that a local's store pins names the store and the scope rule",
+          (bool(re.search(r"WANTED unalias:11\s*$", r.stdout, re.M)), "node 8 is a store to a local" in r.stdout,
+           "inline wrapper" in r.stdout), (True, True, True))
+
+
+schedwant_local_store_tests()
+
+
 def neartriage_hint_tests():
     """neartriage.py count class: two shapes that are a declaration, not an edit of the body (tests/data/neartriage_hints)."""
     D = os.path.join(HERE, "tests", "data", "neartriage_hints")

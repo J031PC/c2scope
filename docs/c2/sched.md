@@ -221,7 +221,17 @@ answer, and the copy from the parameters (`k2.instanceID = a0; ..; row = k2`, no
 byte match. A memory edge between a local's store and a load through a global can come from the local's address going
 to calls: give **every** callee that takes the address a visible body in the unit (`__declspec(noinline)`); one of two
 changed nothing (M&B 0x482240, 13.10.3052: 8 such edges gone, that region's order exact; reported by that project, not
-re-run here). When no perturbation helps, the pre-schedule order differs (an operand sort, statement order, or for
+re-run here). **A store to a local pinned before pointer loads, where the local's address is the next
+call's argument**: the points-at sets hold one symbol per *scope* with an address-taken variable (below, "Points-at
+sets"), so the store aliases every pointer that may hold an escaped address of that scope. The original's order
+(`lea ecx, [a]; push ecx; mov ecx, [eax]; add ecx, 0xcc; mov [a], K; call`) comes from an inline wrapper that takes the
+value by value, `inline void f(float v) { real_f(&v); }` called as `f(K)`: the store is the wrapper's parameter, in the
+wrapper's scope. The literal bound to a `const float&` parameter keeps the temporary in the caller (store stays
+early), and so does a block of its own in the caller on 13.10.3052 (on 13.10.3077 a block was enough in
+scratch probes: `float h; g(&h); ... { float angle = K; p->rot(&angle); }`, the edge `8 > 11 mem-true` to the first load gone, the one to the load through the loaded pointer kept). The inlined
+parameter can also land in a dead parameter's home slot of the caller, which is the same signature seen from the frame.
+schedwant prints this under a WANTED `unalias:X` whose X is such a store or a load it pins. **[C: traced edges on a probe
+(13.10.3077); two Mount & Blade functions on 13.10.3052, 0x49bbb0 and 0x49bea0, reported by that project]** When no perturbation helps, the pre-schedule order differs (an operand sort, statement order, or for
 reloads the allocator's insertion order; equal priorities fall back to it), or the region has another instruction
 count than the original's: before the search schedwant prints `region has N fewer/more instructions than the
 original's window (ours A, the original's B, between the aligned instructions at its ends; check icount)` when the

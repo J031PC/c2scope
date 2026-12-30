@@ -850,6 +850,28 @@ def rust_request(reg, want, a):
     return req
 
 
+def local_store_note(reg, lexes):
+    """Under the answers: a WANTED unalias:X whose X is a store to a local, or a load such a store pins."""
+    if not hasattr(reg, "bylex"):
+        return
+    st_ = lambda t: bool(re.match(r"_?(?:mov|fstp?)\s+(?:s\d+|_\w+)[:+ ]", c2sched.short(reg.txt[t]) if reg.txt.get(t) else ""))
+    loc = []
+    for x in lexes:
+        t_ = reg.bylex.get(x)
+        if t_ is None:
+            continue
+        for u in [t_] if st_(t_) else [e[0] for e in reg.edges if e[1] == t_ and e[3] & MEM and e[0] in reg.N and st_(e[0])]:
+            if reg.N[u]["lex"] not in loc:
+                loc.append(reg.N[u]["lex"])
+    if loc:
+        print("   node %s is a store to a local with memory edges to loads through pointers because the local's scope "
+              "holds an address-taken variable that escaped (points-at sets count scopes, not variables: sched.md). If "
+              "the local's address is the next call's argument, the original most likely called an inline wrapper that "
+              "takes the value by value: `f(K)` with `inline void f(T v) { real_f(&v); }` (the store then belongs to the "
+              "wrapper's scope; M&B 0x49bbb0). A `const T&` parameter or a block in the caller does not do it." % (
+                  ", ".join(map(str, loc))))
+
+
 def analyse_rust(reg, want, a):
     """analyse() in `c2scope sched want`; False when the engine is not there or failed before printing."""
     import json, subprocess
@@ -869,6 +891,8 @@ def analyse_rust(reg, want, a):
     if r.returncode:
         sys.stderr.write(r.stderr)
         sys.exit(r.returncode)
+    local_store_note(reg, [int(x) for l in r.stdout.splitlines() if l.startswith("   WANTED")
+                           for x in re.findall(r"\bunalias:(\d+)", l)])
     return True
 
 
@@ -1016,6 +1040,8 @@ def analyse(reg, want, a):
         for e in reg.edges:
             if e[0] in reg.N:
                 print("     %s > %s: %s, %d" % (reg.name(e[0]), reg.name(e[1]) if e[1] in reg.N else "exit", etype(e[3]), e[2]))
+    local_store_note(reg, [int(m_.group(1)) for ok, pf, _, c, o in res[:shown] if ok for x in c
+                           for m_ in [re.match(r"unalias:(\d+)$", x[0])] if m_])
 
 
 def dagdiff(reg, want, name=None, region=None, say=print):
