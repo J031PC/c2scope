@@ -67,7 +67,7 @@ MINREST_HOOK = "100c7acb=esi*%d" % NSEP
 # (0x100699fb); the result is the FIRST event (0x10068751; the common exit 0x1006988e displaces the ret)
 DPA_HOOKS = ["10069635=esi", "10069750=esi>0x20", "100699d0=esi>0x20,ecx", "10069a35=esi>0x20", "100699fb=esi>0x20"]
 FN_FLAGS = ",ecx>0xe4"   # NColor's entry (ecx = FUNC): FUNC+0xe4, whose bit 0x80 stops NColMdAdjustPriority
-NAVAIL = 80          # nodes of each register's initial availability list (--export)
+NAVAIL = 400         # nodes of each register's initial availability list (--export)
 # register numbers of _RegName whose lists are exported: rax..r15; fxmm0l..15l (doubles), fxmm0s..15s (floats);
 # preference windows are kept per master: rax..r15 and ymm0..15 (the xmm family's master, docs/c2/ncolor.md 9)
 AVAIL_REGS = list(range(1, 17)) + list(range(320, 352))
@@ -510,6 +510,10 @@ def parse_all(text, fn_flags=False, absent0=None, prio_kind=None):
                     kr = _norm_reg(r)
                     if kr is not None:
                         st["avail"][kr] = [(x[2 * k], x[2 * k + 1]) for k in range(len(x) // 2)]
+                        if len(st["avail"][kr]) >= NAVAIL:      # a list cut short gives ncolsim a wrong start
+                            sys.stderr.write("c2ncol: register %s's availability list has %d or more nodes, only %d "
+                                             "are exported (NAVAIL): ncolsim replays this function wrongly\n" % (
+                                                 kr, NAVAIL, NAVAIL))
                 np_ = 6 + len(ar)
                 for r, t in zip(pr, v[np_:np_ + len(pr)]):
                     x = arr(t) if t.startswith("[") else []

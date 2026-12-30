@@ -938,6 +938,11 @@ pub fn can_mem(u: &Tup, tk: &Key) -> R<bool> {
         let other = if pos < 2 && u.src.len() > 1 { u.src[1 - pos].as_str() } else { "[" };
         return Ok(!other.starts_with('['));
     }
+    if u.op == "mov" {
+        // `mov r <- T`: the load folds into the copy (NColMdCanReplaceCandWithMem, MOV)
+        return Ok(pos == 0 && u.dstk.first() == Some(&Some(1)) && u.srck.first() == Some(&Some(1))
+            && !tk.is(u.dstr.first().cloned().flatten()));
+    }
     Ok(false)
 }
 
@@ -1048,6 +1053,41 @@ fn can_recalc(d: &Tup, tk: &Key, lives: &Inputs, by: &[Tup]) -> R<bool> {
                     }
                 }
             }
+        }
+    }
+    Ok(true)
+}
+
+const CONST_ALU: [&str; 10] = ["add", "sub", "and", "or", "xor", "adc", "sbb", "cmp", "test", "imul"];
+
+/// ncolsim._recomputable: one definition c2 can make again, and every use takes it (a finite fold benefit)
+pub fn recomputable(tups: &[Tup], x: &Inputs, sym: i64, ds: &[i64], us: &[i64]) -> R<bool> {
+    let tk = Key::Int(sym);
+    let tup = |n: i64| -> Option<&Tup> { if n >= 1 { tups.get(n as usize - 1) } else { None } };
+    let us: Vec<i64> = us.iter().cloned().filter(|u| !ds.contains(u)).collect();
+    if ds.len() != 1 || us.is_empty() {
+        return Ok(false);
+    }
+    let d = match tup(ds[0]) {
+        Some(d) => d,
+        None => return Ok(false),
+    };
+    if !foldable_def(d) || !can_recalc(d, &tk, x, tups)? {
+        return Ok(false);
+    }
+    for n in us {
+        let u = match tup(n) {
+            Some(u) if u.kind == "I" => u,
+            _ => return Ok(false),
+        };
+        if d.srck.first() == Some(&Some(7)) {
+            let pos = u.srcr.iter().position(|r| tk.is(*r));
+            if count_t(&u.srcr, &tk) != 1
+                || !(CONST_ALU.contains(&u.op.as_str()) && pos == Some(1) || u.op == "mov" && pos == Some(0)) {
+                return Ok(false);
+            }
+        } else if matches!(nofold_benefit(u, d, &tk)?, None | Some(INF)) {
+            return Ok(false);
         }
     }
     Ok(true)

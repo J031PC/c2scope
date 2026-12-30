@@ -1738,9 +1738,30 @@ fn region_ranges(c: &Cand, r: &crate::data::Region) -> Vec<Rg> {
     best.map(|b| b.1).unwrap_or(rr)
 }
 
+/// ncolsim._clip_region
+fn clip_region(f: &Rec, r: &crate::data::Region, rr: &[Rg]) -> Vec<Rg> {
+    let (ctx, st) = (f.bc(), f.st());
+    let sp = block_spans(st);
+    let span = |t: i64| -> (i64, i64) {
+        let b = if t >= 0 { st.blk.get(t as usize).cloned() } else { None };
+        let ls: Vec<(i64, i64)> = ctx.loop_.iter().flatten().map(|x| (x.0 as i64, x.1 as i64))
+            .filter(|x| b.map(|b| x.0 <= b && b <= x.1).unwrap_or(false)).collect();
+        match (ls.iter().map(|x| x.0).min(), ls.iter().map(|x| x.1).max()) {
+            (Some(lo), Some(hi)) => (bspan(&sp, Some(lo)).0.unwrap_or(t), bspan(&sp, Some(hi)).1.unwrap_or(t)),
+            _ => (t, t),
+        }
+    };
+    let (first, last) = (span(r.first).0, span(r.last).1);
+    rr.iter().filter(|x| x.1 >= first && x.0 <= last).map(|x| (x.0.max(first), x.1.min(last))).collect()
+}
+
 fn region_ranges_min(f: &Rec, c: &mut Cand, r: &crate::data::Region) -> Vec<Rg> {
-    if c.separate.is_empty() || f.tm().is_none() {
+    if f.tm().is_none() {
         return region_ranges(c, r);
+    }
+    if c.separate.is_empty() {
+        let rr = region_ranges(c, r);
+        return if c.regions.len() > 1 { clip_region(f, r, &rr) } else { rr };
     }
     if c.minreg.is_none() {
         let mut sets = vec![];
@@ -2402,6 +2423,17 @@ fn adjust_window(st: &State, begin: i64, end: i64, gap_b: i64, gap_e: i64, ctx: 
     (lo, hi)
 }
 
+/// ncolsim._recomputable
+fn recomputable(f: &Rec, c: &Cand) -> bool {
+    let (text, sym) = match (&f.il, c.sym) {
+        (Some(t), Some(s)) => (t, s),
+        _ => return false,
+    };
+    let (ds, us) = defs_uses(f, c);
+    let r = (|| -> il::R<bool> { il::recomputable(&il::il_parse(text)?, &il::il_inputs(text)?, sym, &ds, &us) })();
+    r.unwrap_or(false)
+}
+
 /// ncolsim._try_improve (NColTryToImproveAllocation)
 fn try_improve(f: &Rec, c: &mut Cand, st: &State, av: &mut Avail, done: &mut Done,
                cmap: &HashMap<i64, SearchCand>) -> Option<&'static str> {
@@ -2411,6 +2443,7 @@ fn try_improve(f: &Rec, c: &mut Cand, st: &State, av: &mut Avail, done: &mut Don
     let sp = block_spans(st);
     let cp = c.covered_p.clone()?;
     let (begin, end) = lousy_coverage(f, c, &cp, ctx, &sp)?;
+    if recomputable(f, c) { return None; }
     let u = useable(c).unwrap_or_else(|| INT_ORDER.iter().cloned().collect());
     let gap = search_gap(f, st, done, begin, end, &u, ctx, &sp, cmap)?;
     let (nb, ne) = adjust_window(st, begin, end, gap.b, gap.e, ctx, &sp);

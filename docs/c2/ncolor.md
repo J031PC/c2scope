@@ -1620,6 +1620,35 @@ What closed the IL-only gap (all conditional on 19.38 exports where 17.00 differ
 Not closed here: 19.29 live verification (no local 19.29 toolchain and PR #39's private 23-fixture dataset is not
 committed); NColMakePhysregAvail, the PGO weights and the constants' fold path remain as listed in 4.9 / 4.8.
 
+### 12.8 Measured on code the model was not tuned on (2026-12-30)
+
+12.7's 100% is on the sources the model was fitted to. On other code, with `c2ncol.py --export --il` and /O2:
+
+| code | build | `prio` | `replay` | `sim` |
+|---|---|---|---|---|
+| 8 / 6 files of lifted C++ (the first look; its misses gave the fixes below) | 17.00 | 505 / 505 | 467 -> 468 / 468 | 466 -> 468 / 468 |
+| | 19.38 | 400 / 400 | 369 -> 371 / 371 | 369 -> 371 / 371 |
+| 22 / 17 other files of the same kind | 17.00 | 1581 / 1582 | 1491 / 1491 | 1491 / 1491 |
+| | 19.38 | 1190 / 1190 | 1126 / 1126 | 1126 / 1126 |
+| 300 / 300 generated functions, dense with calls, loops and zeros | 17.00 | 6441 / 6441 | 6121 / 6140 | 6119 / 6140 |
+| | 19.38 | 6974 / 6974 | 6484 / 6513 | 6485 / 6513 (99.6%) |
+
+(19.38 has fewer files: some need headers its toolchain copy lacks.) The one priority miss is a use a fold added after the
+priorities were set (`prio_input` records that on 19.38, not on 17.00). What the misses gave:
+
+- **A load folds into a register copy too** [C, NColMdCanReplaceCandWithMem's MOV case]: `t <- [p+16]` with the one use
+  `edx <- t` is folded, and `p` stays alive in its register up to that copy. `_can_mem` left copies out.
+- **The improvement step is not for values c2 can make again** [C, NColProcessCandidateRegion]: NColIsLousyCoverage is only
+  asked when the region has no finite fold benefit. A constant 0 used in and around a loop keeps the register its best
+  coverage chose (`_recomputable`).
+- **A cut lifetime exported without --cov**: its regions end at their first and last appearance, or with the loop those are
+  in (`_clip_region`) [I].
+- **The export was cut short**: c2ncol kept 80 free ranges per register, so in a function with more than about 78 calls
+  every register looked busy after the 80th. Now 400, with a warning when that is reached.
+
+The generated functions' misses that are left (0.4%) are open: in the ones looked at, the model finds a register that is
+free over the whole range and c2 takes another. Fixture `tests/data/ncol/foldcopy`, `ncolsim_foldcopy_tests`.
+
 ## 13. The split/spill report and the original's frame, side by side (tools/ncolspill.py, 2026-11-23)
 
 `tools/ncolspill.py [EXPORT.json] [--func F] [--asm FILE ...] [--top K]` answers the question a "why is my
@@ -1756,6 +1785,8 @@ corpus' set), 95 functions, 2484 candidates):
 | zlib 1.2.1 /O2, x64 tables and walk as they were (order eax ecx edx ebx ebp esi edi) | 2454 / 2484 | 1825 / 2132 (85.6%) | | |
 | zlib, x86 order walk (ebx / ebp last resort, no gap rule) | 2454 / 2484 | **2069 / 2132 (97.0%)** | | **2102 / 2132 (98.6%)** |
 | tests/data/ncol_x86 (c1, c2, fp, sum: the x64 fixtures compiled for x86) | 228 / 229 | 90 / 90 | 108 / 111 | 198 / 201 |
+
+With 12.8's fixes (2026-12-30) the x86 rows' replay is 2077 / 2132 (97.4%) on zlib and 111 / 111 xmm on the fixtures.
 
 For comparison, x64 (sections 9, 12): replay 2669 / 2669, sim 2670 / 2690 on zlib. Reordering alone (esi edi ebx ebp
 after the scratch registers, the x64 walk otherwise) gives 2028 / 2132: ebx / ebp are a fallback, not a place in the

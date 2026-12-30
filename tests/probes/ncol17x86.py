@@ -37,7 +37,7 @@ def ncol17x86_offline_tests():
             (c["prio"] - (1 << 32) if c["prio"] & 0x80000000 else c["prio"]))
     check("ncol17x86: NColor priorities of the fixtures as traced (the x64 formula)", n, 228)
     _N.set_arch("x64")
-    check("ncol17x86: order walk = traced register, fixtures (int, xmm)", _counts("replay", fx), ["90 of 90", "108 of 111"])
+    check("ncol17x86: order walk = traced register, fixtures (int, xmm)", _counts("replay", fx), ["90 of 90", "111 of 111"])
     check("ncol17x86: the whole run from the traced start, fixtures", _counts("sim", fx), ["198 of 201"])
     # the walk on made-up availability: ebx / ebp only when nothing else covers; a byte candidate takes bl in order
     _N.set_arch("x86")
@@ -53,7 +53,7 @@ def ncol17x86_offline_tests():
         skip("ncol17x86: zlib 1.2.1", "work/port1700/corpus_x86 not exported (docs/c2/ncolor.md 15)")
     else:
         check("ncol17x86: zlib 1.2.1 /O2 x86, order walk = traced register (int, single region)", _counts("replay", zl)[:1],
-              ["2069 of 2132"])
+              ["2077 of 2132"])
         check("ncol17x86: zlib 1.2.1 /O2 x86, the whole run from the traced start", _counts("sim", zl), ["2102 of 2132"])
     x64 = sorted(_glob.glob(os.path.join(HERE, "tests", "data", "ncol", "*.json")))
     _N.load(fx)

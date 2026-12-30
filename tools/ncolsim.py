@@ -1433,13 +1433,31 @@ def region_ranges(c, r):
     return best[1] if best else rr
 
 
+def _clip_region(f, r, rr):
+    """A region of a cut lifetime whose cut the export does not record (no --cov): minimized, it starts at its first
+    and ends at its last appearance, except that in a loop it stays live over the whole loop [I]."""
+    ctx, sp, blk = _bc_ctx(f), _block_spans(f), f["state"].get("blk") or []
+
+    def loop_span(t):
+        b = blk[t] if 0 <= t < len(blk) else None
+        ls = [x for x in ctx["loop"] if x and b is not None and x[0] <= b <= x[1]]
+        if not ls:
+            return t, t
+        return (_bspan(sp, min(x[0] for x in ls))[0] or t), (_bspan(sp, max(x[1] for x in ls))[1] or t)
+    first, last = loop_span(r["first"])[0], loop_span(r["last"])[1]
+    return [(max(lo, first), min(hi, last)) for lo, hi in rr if hi >= first and lo <= last]
+
+
 def region_ranges_min(f, c, r):
     """region_ranges with NColSeparateProcessedRegion as read (`minreg`): the traced separations in order, each
     region keeping min_regions(its pieces, 1) and passing the minimized rest on (separate); a traced region holds the
     smallest of those sets that contains its first and last appearance (else region_ranges)."""
     seps = c.get("separate") or []
-    if not seps or il_tupmap(f) is None:
+    if il_tupmap(f) is None:
         return region_ranges(c, r)
+    if not seps:
+        rr = region_ranges(c, r)
+        return _clip_region(f, r, rr) if len(c["regions"]) > 1 else rr
     if "_minreg" not in c:
         sets, cur = [], [tuple(x) for x in c["ranges"]]
         for s in seps:
@@ -2224,6 +2242,32 @@ def _adjust_window(f, begin, end, gap_b, gap_e, ctx, sp):
     return lo, hi
 
 
+def _recomputable(f, c):
+    """Does NColProcessCandidateRegion hold a finite fold benefit for the candidate (R+0x24, c2ncol's `benefit`, not
+    0x7fffffff)? One definition NColMdIsFoldableDef and NColCanRecalc accept, and every use takes it: a constant as an
+    immediate, an lea or a load by il_nofold_benefit. NColIsLousyCoverage is asked only for the other regions
+    [C; NColRecalcUsesExtraReg not modelled]."""
+    tm, T = il_tupmap(f), c.get("sym")
+    ds, us = _defs_uses(f, c)
+    us = [u for u in us if u not in ds]
+    if len(ds) != 1 or not us or not f.get("il"):
+        return False
+    d = tm.get(ds[0])
+    if d is None or not _foldable_def(d) or not _can_recalc(d, T, il_inputs(f)["cands"], tm):
+        return False
+    for n in us:
+        u = tm.get(n)
+        if u is None or u["kind"] != "I":
+            return False
+        if d["srck"][:1] == [7]:
+            sr = u.get("srcr") or []
+            if sr.count(T) != 1 or not (u["op"] in CONST_ALU and sr.index(T) == 1 or u["op"] == "mov" and sr.index(T) == 0):
+                return False
+        elif il_nofold_benefit(u, d, T, 0) in (None, INF):
+            return False
+    return True
+
+
 def _try_improve(f, c, st, av, done, covp, ctx, sp):
     """NColTryToImproveAllocation 0x1032c049 for a partial BestCoverage region with a lousy loop: search a victim
     gap, adjust the window, check the loop-depth/uses tests, steal the victim's register over the window and fill
@@ -2233,7 +2277,7 @@ def _try_improve(f, c, st, av, done, covp, ctx, sp):
     if il_tupmap(f) is None:
         return None
     lz = _lousy_coverage(f, c, covp, ctx, sp)
-    if lz is None:
+    if lz is None or _recomputable(f, c):
         return None
     begin, end = lz
     u = useable(c)
@@ -5494,9 +5538,12 @@ def _can_mem(u, T):
     if u["op"] == "cmp" and CMP_FOLD:          # cmp r/m, r / imm (T first) or cmp r, r/m (T second), the other
         other = u["src"][1 - pos] if pos < 2 and len(u["src"]) > 1 else "["     # operand not memory
         return not other.startswith("[")
+    if u["op"] == "mov" and MOV_FOLD:          # `mov r <- T`, r not T itself (NColMdCanReplaceCandWithMem, MOV)
+        return pos == 0 and u["dstk"][:1] == [1] and u["srck"][:1] == [1] and (u.get("dstr") or [None])[0] != T
     return False
 
 
+MOV_FOLD = True     # _can_mem: a register copy of T takes the memory operand (the load folds into the copy)
 MEM_MODIFIED = True  # _can_recalc: a load's memory counts as modified by a call or store inside the lifetime
 CMP_FOLD = True     # _can_mem: a cmp reading T first takes the memory operand (zlib: 5 of 5 such loads folded)
 
