@@ -44,7 +44,8 @@ def shift_count(b):
     closer, 14 further); 1,198 solved first versions 5 changed, none gained or lost (4 closer, 1 further)."""
     if os.environ.get("L2C_SHIFTCAST") == "1":
         return b
-    return b[len("(unsigned char)"):] if b.startswith("(unsigned char)(") else b
+    b = b[len("(unsigned char)"):] if b.startswith("(unsigned char)(") else b
+    return "(int)(self)" if b == "(self)" else b      # (`self` is a char*: a count that arrives in ecx, C2297 as it is)
 
 class Unsupported(Exception):
     pass

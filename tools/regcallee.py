@@ -168,6 +168,30 @@ def _calls(text, va):
         k = o
 
 
+def _float_bits(x):
+    """An int-typed argument for a float parameter, as the float it is: the same memory read as a float, or (a value
+    in a register) its bits through il2c_fbits. None: x is no integer expression (a float already)."""
+    m = re.match(r"^\((?:unsigned )?int\)\((.*)\)$", x)
+    if not m:
+        return None
+    e = m.group(1)
+    while re.match(r"^\(.*\)$", e) and _balanced(e[1:-1]):
+        e = e[1:-1]
+    q = re.match(r"^\(int\)\(\*\(int\*\)(\(.*\))\)$", e)
+    if q and _balanced(q.group(1)):
+        return "*(float*)%s" % q.group(1)
+    return "il2c_fbits(%s)" % x
+
+
+def _balanced(e):
+    d = 0
+    for ch in e:
+        d += (ch == "(") - (ch == ")")
+        if d < 0:
+            return False
+    return d == 0
+
+
 def attach(text, last=False, c=False):
     """The declaration of each such callee in the caller's unit replaced by the callee itself (last: its register
     parameters after its others). Where the two do not agree (another number of arguments, a result the lifted callee
@@ -191,8 +215,18 @@ def attach(text, last=False, c=False):
             import c89
             body = None if re.search(r"::|->\w+\([^()]*\)->|\nstruct \w+ \{[^\n]*\w\(", "\n" + body) else c89.unit(body)
             fits = fits and bool(body)
-        for o, e, ps in reversed(cs if not fits or last else []):
-            text = text[:o + 1] + ", ".join(ps[n:] + ps[:n] if fits else ps[n:]) + text[e:]
+        bits = False
+        for o, e, ps in reversed(cs):
+            if fits:                    # an integer the caller loaded for a float parameter is the float's bits
+                fl = [_float_bits(x.strip()) if re.match(r"\s*float\b", q) else None for q, x in zip(sig, ps)]
+                if any(fl):
+                    bits = bits or any(x and x.startswith("il2c_fbits(") for x in fl)
+                    ps = [y or x for x, y in zip(ps, fl)]
+                elif not last:
+                    continue
+            text = text[:o + 1] + ", ".join(ps[n:] + ps[:n] if fits and last else ps if fits else ps[n:]) + text[e:]
+        if bits and "il2c_fbits(unsigned" not in text:
+            body = "static __forceinline float il2c_fbits(unsigned int v) { return *(float*)&v; }\n" + body
         src = body
         if fits and last:
             m = re.search(r"FUN_%08x\(([^)]*)\)\n" % va, src)
