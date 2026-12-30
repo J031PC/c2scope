@@ -256,8 +256,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
         ]
         for ver in ("19.16", "19.29", "19.38"):
             for script, args, needle in cases:
-                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py", "symkeys.py", "c2slots.py"):
-                    continue  # c2ncol, c2sched_x64, symkeys and c2slots are ported on 19.38
+                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py", "symkeys.py", "c2slots.py", "c2merges.py"):
+                    continue  # c2ncol, c2sched_x64, symkeys, c2slots and c2merges are ported on 19.38
                 if ver == "19.29" and script in ("c2slots.py", "c2ncol.py"):
                     continue  # c2slots and c2ncol are ported on 19.29
                 if ver == "19.29" and script == "c2trace.py" and args[0] in ("regs", "scratch"):
@@ -279,6 +279,16 @@ class Msvc1916And1929Tests(unittest.TestCase):
                                        {"bits": 64, "next": 0, "words": 4})
         self.assertEqual(bits, {0, 2, 32, 65})
         self.assertFalse(trunc)
+
+    def test_c2merges_1938_build_entry(self):
+        import c2merges
+        b = c2merges.BUILDS.get("19.38.33145-x64")
+        self.assertIsNotNone(b)
+        for k in ("late", "once", "trytail", "dotail", "walk", "size", "match", "ftail", "cross",
+                  "tryhead", "dohead", "jcchead"):
+            self.assertIn(k, b)
+        self.assertEqual(b["walk"], "101c1948=ebp>-8,esi,edi,ebp>-0x34,ebp>-0x38")
+        self.assertEqual(b["size"], "101c1b9d=edx,eax")
 
     def test_c2ltcg_sanitizes_question_mark_on_windows(self):
         src = (ROOT / "tools" / "c2ltcg.py").read_text(encoding="utf-8")
