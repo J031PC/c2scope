@@ -222,6 +222,17 @@ def derive_wants(s, res, om, min_size=8, cap=24):
     return out[:cap]
 
 
+def derive_auto(s, res, om, min_size=8, cap=24):
+    """derive_wants, and when no pair of min_size bytes differs, once more for every size: a frame whose 4-byte
+    temporaries (a `this` spill, a float) are paired another way has only those. -> (wants, the size used)."""
+    out = derive_wants(s, res, om, min_size, cap)
+    if not out and min_size > 1:
+        out = derive_wants(s, res, om, 1, cap)
+        if out:
+            return out, 1
+    return out, min_size
+
+
 # ================================================================ wants
 def ncols(offs, sizes):
     """{colour size: number of colours} from element offsets (a colour = the elements at one offset; its size the
@@ -1026,7 +1037,12 @@ def main(argv=None):
     if not wants and om:
         if ofr is not None and ofr != frame0:
             wants.append(Want("frame", val=ofr, w=4))
-        wants += [Want(k, x, y, w=wt) for k, x, y, wt in derive_wants(s, res, om, a.min_size)]
+        dw, used = derive_auto(s, res, om, a.min_size)
+        if used != a.min_size:
+            print("# no element of %d bytes or more is paired differently: the wants below are those of the small ones "
+                  "(--min-size %d)" % (a.min_size, used))
+            a.min_size = used
+        wants += [Want(k, x, y, w=wt) for k, x, y, wt in dw]
     if a.diag or not wants:
         print("\n## wants derived from the original (name the ones that matter with --want)")
         for w in ([Want("frame", val=ofr)] if ofr else []) + \

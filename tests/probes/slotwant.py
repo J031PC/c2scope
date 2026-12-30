@@ -44,6 +44,11 @@ def slotwant_offline_tests():
         {"_q$100": sy(-140), "_q$200": sy(-112), "_q$300": sy(-140)})
     check("c2slots: several locals of one name are paired with the listing's names by number (the element's tnum), "
           "not by order", {i: L["lname"] for i, L in got.items()}, {1: "_q$300", 2: "_q$100", 3: "_q$200"})
+    fs = dict(elems={i: dict(size=4, param=False) for i in (1, 2, 3, 4)})
+    fo = {1: (20, 3, 3), 2: (20, 2, 2), 3: (16, 2, 2), 4: (16, 2, 2)}
+    check("slotwant: no 8-byte element paired differently: the 4-byte ones' pairs are derived instead (min size 1)",
+          SW.derive_auto(fs, dict(offs={1: 16, 2: 24, 3: 24, 4: 16}), fo, 8),
+          ([("with", 1, 2, 4), ("apart", 1, 4, 4), ("apart", 2, 3, 4), ("with", 3, 4, 4)], 1))
     src2 = SW.Source(os.path.join(D, "size.cpp"))
     b2 = src2.body(9)
     dh = SW.find_decl(src2, b2, "h", 13)
