@@ -4032,10 +4032,25 @@ class Lifter:
         sw_skip = set()
         for sw in self.switches.values():
             sw_skip |= sw["skip"] | {sw["ja"]}
+        # the flags at a label are its predecessors' (`jle L; ..; jmp X; L: jns Y` tests jle's compare), known when
+        # every jump there came before it with the same ones; `flags` alone is only the instruction above
+        jumps, edges = {}, {}                       # address -> jumps to it in the function; the flags of those passed
+        for i in self.ins:
+            if i.mnemonic.startswith("j") and i.operands and i.operands[0].type == X.X86_OP_IMM:
+                jumps[i.operands[0].imm] = jumps.get(i.operands[0].imm, 0) + 1
+        for sw in self.switches.values():
+            for t in [t for _v, t in sw["cases"]] + [sw["default"]]:
+                jumps[t] = jumps.get(t, 0) + 1
         for bn, b in enumerate(self.bl):
             a0 = self.ins[b[0]].address
             if a0 in labels:
                 self.lines.append("L %x" % a0)
+            if a0 in jumps:
+                came = list(edges.get(a0, []))
+                if b[0] and self.ins[b[0] - 1].mnemonic not in ("jmp", "ret", "int3"):
+                    came.append(flags)
+                flags = came[0] if came and len(edges.get(a0, [])) == jumps[a0] and \
+                    all(x == came[0] for x in came) else None
             pending_lea = None
             self._lea_disp_adj = None
             for bi, k in enumerate(b):
@@ -4046,6 +4061,8 @@ class Lifter:
                     self.lea(pk, pops)
                 i = self.ins[k]
                 m, ops = i.mnemonic, i.operands
+                if m.startswith("j") and ops and ops[0].type == X.X86_OP_IMM:
+                    edges.setdefault(ops[0].imm, []).append(flags)
                 if k in self.pro or k in self.arg_store or k in self.tls_skip or k in self.div_skip:
                     continue
                 nc = self.nullcast_at(k)
@@ -6126,9 +6143,19 @@ def bsr_select(text):
         xarg = args.rsplit(",", 1)[0].strip()
         if " != " not in cond or not re.search(r"!=\s*(?:\([^()]*\))?\s*0\b", cond):
             continue
-        if norm(xarg) not in norm(cond):
-            continue
+        if not re.search(r"(?<![\w.>])%s(?![\w.\[(-])" % re.escape(norm(xarg)), norm(cond)):
+            continue                           # x itself, not a longer name or expression it begins (v1 in v12)
         if tail.strip(" )"):
+            continue
+        # the scan moves down to its use: nothing in between may change what x reads, or the flow
+        lo, hi = min(idx, use), max(idx, use)
+        between = lines[lo + 1:hi]
+        names = set(re.findall(r"\b[A-Za-z_]\w*\b", xarg))
+        if use < idx or any(re.match(r"\s*(L[0-9a-f]+:|[{}]|(if|goto|return|switch|while|for|do|else|case)\b)", ln) or
+                            any(re.search(r"\b%s\b\s*([-+*/%%&|^]|<<|>>)?=(?!=)|(\+\+|--)\s*%s\b|\b%s\s*(\+\+|--)|&\s*%s\b"
+                                          % (n, n, n, n), ln) for n in names) or
+                            ("*" in xarg or "[" in xarg or "->" in xarg) and re.search(r"[\])]\s*=(?!=)|\w\(", ln)
+                            for ln in between):
             continue
         lines[use] = "%s%s%s(%s, %s);" % (lhs, cast or "", helper, xarg, other)
         removed.add(idx)
@@ -8521,7 +8548,7 @@ def unit(img, va, size, opts=None):
         "_mm_min_epi16", "_mm_max_epi16", "_mm_abs_epi", "_mm_cvtepi", "_mm_cvtepu", "_mm_testz_",
         "_mm_mul_epi32", "_mm_mul_epu32", "_mm_permute_"))
     head = ["#include <immintrin.h>"] if need_imm else (["#include <intrin.h>"] if em.intrin or "__m128" in body else [])
-    if any(k in body or k in ret for k in ("__lzcnt", "_rotr", "_rotl", "_BitScan")) and "#include <intrin.h>" not in head:
+    if (em.intrin or any(k in body or k in ret for k in ("__lzcnt", "_rotr", "_rotl", "_BitScan"))) and "#include <intrin.h>" not in head:
         head.append("#include <intrin.h>")
     if getattr(em, "mathh", False):
         head.insert(0, "#include <math.h>")
