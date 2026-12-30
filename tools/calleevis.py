@@ -432,7 +432,9 @@ def main():
             else:
                 row.update(rdiff=res_[0], bdiff=res_[1], better=res_[:2] < base[:2], worse=res_[:2] > base[:2],
                            stand_in=list(single[roots[0]]) if len(roots) == 1 and roots[0] in single else None,
-                           others=sum(1 for n, ls in ref.items() if n != name and n in res_[2] and res_[2][n] != ls))
+                           others_changed=[il2c.undname([n])[n] or n for n, ls in ref.items()
+                                           if n != name and n in res_[2] and res_[2][n] != ls and n not in got])
+                row["others"] = len(row["others_changed"])
             return row
         good = [r_["_cs"][0] for r_ in sorted(rows, key=lambda r_: (r_["rdiff"], r_["bdiff"])) if r_["kind"] == "alone" and r_["better"]]
         if a.only:                               # the callees were named: each is tried, better or not
@@ -461,6 +463,11 @@ def main():
             for b_ in r_["bodies"]:
                 print("%24s%s  [%s:%d%s]" % ("", re.sub(r"^.*? (\S+\(.*)$", r"\1", b_["callee"]), os.path.relpath(b_["file"]), b_["line"],
                                            ", first of %d definitions" % b_["definitions"] if b_["definitions"] > 1 else ""))
+            oc = r_.get("others_changed") or []
+            if oc:
+                print("%24s%d other function(s) of the unit change with these bodies (a body visible to one function is "
+                      "visible to all; check each against its original): %s%s" % (
+                          "", len(oc), ", ".join(re.sub(r"^.*? (\S+)\(.*$", r"\1", x) for x in oc[:8]), " .." if len(oc) > 8 else ""))
             for x in r_.get("declared") or []:
                 print("%24sdeclared for them (from the body's file): %s" % ("", x))
             for e_ in r_["ends"]:
