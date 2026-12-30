@@ -3881,6 +3881,63 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertNotIn("Traceback", p16.stderr)
             self.assertIn("not ported", (p16.stdout + p16.stderr).lower())
 
+    def test_r13_c2ltcg_sched(self):
+        import c2ltcg
+        for sub, mod in (("sched", "c2sched_x64"), ("schedwant", "schedwant")):
+            self.assertIn(sub, c2ltcg.SUBS)
+            self.assertEqual(c2ltcg.MODS[sub], mod)
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "main.cpp"
+            src.write_text("int f() { return 0; }\n", encoding="utf-8")
+            snap = str(Path(td) / "snap.json")
+            got = []
+            fake = mock.MagicMock()
+            fake.main.side_effect = lambda argv: got.append(argv) or 0
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+                with mock.patch("importlib.import_module", return_value=fake):
+                    self.assertEqual(c2ltcg.main(["sched", str(src), "--export", "dll_sym", "--snap", snap, "--il",
+                                                  "--", "/O2"]), 0)
+                    with self.assertRaises(SystemExit) as cm:
+                        c2ltcg.main(["sched", "diff", str(src)])
+                    self.assertIn("c2sched_x64.py diff", str(cm.exception))
+                    with self.assertRaises(SystemExit) as cm:
+                        c2ltcg.main(["schedwant", str(src), "--func", "f", "--snap", snap])
+                    self.assertIn("--snap is supported only", str(cm.exception))
+            self.assertEqual(got, [[str(src), "--il", "--export", os.path.abspath(snap), "--", "/O2"]])
+
+            # link.exe leaves an empty image for an unknown --export: its message, not a parse error
+            def empty_link(args, trace=True, extra_env=None):
+                out = next(a[a.index(":") + 1:] if a.startswith("/OUT:") else a[3:]
+                           for a in args if a.startswith(("/OUT:", "/Fo")))
+                Path(out).write_bytes(b"" if args[0] == "--tool" else b"OBJ")
+                return (96, "LNK1120") if args[0] == "--tool" else (0, "")
+            self.assertEqual(c2ltcg.build([str(src)], ["/O2"], td, ["nosuch"], empty_link, trace=False),
+                             (96, "LNK1120", None))
+
+    def test_r13_sched_slot_answers(self):
+        """Probe 10 (19.29): the variables whose stack slot an address-taken variable shares, per region."""
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+            code = (
+                "import sys; sys.path.insert(0, %r); import c2sched_x64 as S\n"
+                "h = S.hooks(False, il=True); assert len(h) == S.SLOT + 1, len(h)\n"
+                "assert h[-1].startswith('1034bb39=ecx'), h[-1]\n"
+                "log = '|'.join(['# thread 1', 'E 0 0 0 0 ~ \"f\" 1 1 0', 'E 1 0 4 0 ~ 10 20', 'E 2 0 10 0 ~ a0', 'X 3 0 10 0 ~ 1',"
+                " 'E 4 0 10 0 ~ b0', 'X 5 0 10 0 ~ 0', 'E 6 0 1 0 ~ 1']).replace('|', chr(10)).replace('~', '|')\n"
+                "r = S.parse(log)[0]['regions']; assert [x.get('slot') for x in r] == [[0xa0]], r\n"
+            ) % str(ROOT / "tools")
+            p = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True, env=dict(os.environ))
+        self.assertEqual((p.returncode, p.stderr), (0, ""))
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
+            code38 = (
+                "import sys; sys.path.insert(0, %r); import c2sched_x64 as S\n"
+                "h = S.hooks(False, il=True); assert len(h) == S.SLOT, len(h)\n"
+                "log = '|'.join(['# thread 1', 'E 0 0 0 0 ~ \"f\" 1 1 0 0', 'E 1 0 4 0 ~ 10 20',"
+                " 'E 2 0 10 0 ~ a0', 'X 3 0 10 0 ~ 1', 'E 4 0 1 0 ~ 1']).replace('|', chr(10)).replace('~', '|')\n"
+                "r = S.parse(log)[0]['regions']; assert [x.get('slot') for x in r] == [None], r\n"
+            ) % str(ROOT / "tools")
+            p38 = subprocess.run([sys.executable, "-B", "-c", code38], capture_output=True, text=True, env=dict(os.environ))
+        self.assertEqual((p38.returncode, p38.stderr), (0, ""))
+
 
 if __name__ == "__main__":
     unittest.main()

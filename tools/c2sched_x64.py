@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2build   # noqa: E402
 import c2trace   # noqa: E402
 
-FN, REGION, SEL, READY, GRAPH, NODE, PASI, MEMB, KILL, PART = range(10)
+FN, REGION, SEL, READY, GRAPH, NODE, PASI, MEMB, KILL, PART, SLOT = range(11)
 OPNAME = "100226e8"
 
 
@@ -41,6 +41,8 @@ def is_1938():
 #   form   a memory leaf's address-form pseudo-opcode minus 17.00's: the opcode tables' size difference
 #   bnd    register number of bnd0 (k0, zmm0, ymm0, ymm0h and xmm0 are 104, 120, 152, 184 and 200 on both)
 #   widen  RVA of the per-opcode words of the partial-vector anti-edge rule (_widen_1938); None: no such rule
+#   pseudo unnamed tuple opcodes the DAG builder tests by number (which tuples are no control points) -> 17.00's
+#   slot   probe 10 (1034bb39, variables sharing a stack slot with an address-taken one) is installed on this build
 #   facts  the probes also log what the function's flags and prologue decide (hooks(); port-1929.md 5.4): the speed
 #          flag (19.29 TLS+0xe220 / 19.38 TLS+0xd42c, 0 under /O1), the macro-fusion switch (19.29 MOD+0xfdc /
 #          19.38 MOD+0x1000, bit 13: no hold) and, per issued node, whether it is a prologue instruction (node +0x3e
@@ -48,7 +50,8 @@ def is_1938():
 #   prolog_max / prolog_after: the build's limit (19.38: 23) and that the probe logs after SchmdSchedulingInstr
 #          counted the node (parse brings the counters back to before the issue)
 _MODERN = {
-    "19.29.30159-x64": dict(atom=0x10065a20, form=0x705 - 0x4f6, bnd=616, widen=None, facts=True),
+    "19.29.30159-x64": dict(atom=0x10065a20, form=0x705 - 0x4f6, bnd=616, widen=None, facts=True, slot=True,
+                            pseudo={0x7cf: 0x577, 0x7e8: 0x58f, 0x7f7: 0x59e}),
     # 19.38: SchmdCheckPrologConstraint 0x102e1cf4 (TLS+0x118d4 / d8 / dc, limit 0x17 = 23);
     # SchmdSchedulingInstr 0x102e224f counts the issued node before the probe; speed flag TLS+0xd42c,
     # macro-fusion switch MOD+0x1000 bit 0x2000 (SchmdShouldDelayForMacroFusion 0x102e1eb7).
@@ -75,7 +78,7 @@ def _opc_1938(opc):
     entry with the same OpSchedInfoAtom + OpSchedInfoK8 row pair; movsd maps to movsdx / _movsd, and a bnd-prefixed
     branch/call maps to the unprefixed one when the rows match. Everything else (19.38-only instructions) keeps its
     own 19.38 rows under SYN_BASE + raw index; only raw opcodes outside the name table (the label pseudo-opcode
-    2201) map to 0."""
+    2201) map to 0, except modern()["pseudo"]."""
     global _OPC38
     if _OPC38 is None:
         import struct, pefile, json
@@ -154,7 +157,7 @@ def _opc_1938(opc):
                     _SYN_ROWS["atom"][sid] = r38[i] if r38[i] is not None else (0, 0, 0)
                     _SYN_ROWS["k8"][sid] = rk38[i] if rk38[i] is not None else (0, 0, 0)
             _OPC38 = m
-    return _OPC38.get(opc, 0)
+    return _OPC38.get(opc) or modern().get("pseudo", {}).get(opc, 0)
 
 
 def _install_oprows(oprows):
@@ -207,11 +210,11 @@ def _widen_1938(opc):
     return _C2_38["widen"](opc)
 
 
-def _kill_reg_1938(r, bnd=424):
+def _kill_reg_1938(r, bnd=424, names=None):
     """A bit in a 19.29 / 19.38 register set (SparseBitVector, DagAddRegsetDef) -> the driven 17.00 model's register
     number: a zmm/ymm/xmm 512-bit root is vector family 112+N (17.00 ymmN, size 256; 19.38 has zmm0..31, 17.00's
     model only 16 classes, so zmm16..31 get unique synthetic ids), k0..7 and bnd0..3 get synthetic ids that cannot
-    overlap GP/vector/mmx registers."""
+    overlap GP/vector/mmx registers. names: the build table's `regnames`, for the numbers above xmm31."""
     if 120 <= r <= 151:      # zmm0..31
         n = r - 120
         return 112 + n if n < 16 else 600 + n
@@ -227,6 +230,8 @@ def _kill_reg_1938(r, bnd=424):
         return 500 + (r - 104)
     if bnd <= r <= bnd + 3:      # bnd0..bnd3
         return 520 + (r - bnd)
+    if names and r > 231:        # a part of a register (xmm0h: /LTCG knows what a callee really changes), by its name
+        return _regnames_leaf().get(names.get(str(r)), r)
     return r
 
 
@@ -312,6 +317,9 @@ def hooks(ready, il=False):
             # 9 ItfPartialInterf(leaf, leaf): most of its set-membership tests are inlined copies of
             # ItfIsMemberOfPas, which probe 7 never sees: kind, +0x24, +0x28 of both leaves and the answer
             h.append("101baab0=ecx>0xc,ecx>0x24,ecx>0x28,edx>0xc,edx>0x24,edx>0x28/xeax")
+            # 10 does another variable of this SYM's stack slot have its address taken (SYM +0x14 -> +0x20 -> the
+            # list at +8, bit 1 of +0xd): every test for an address-taken variable in DagBuildGraph asks this next
+            h.append("1034bb39=ecx/xeax")
         return [x for x in h if x]
     if c2build.name() != "17.00.61030-x64":   # the probe VAs below are 17.00's; on another build they land in data
         sys.exit("c2sched_x64: build %s is not ported (hardcoded 17.00 SchSelectInstrs/DagBuildGraph probes; "
@@ -447,7 +455,9 @@ def _membership(v):
 def parse(text):
     fns, cur, reg, th = [], {}, {}, 0
     m = modern()
+    names = m and c2build.get("regnames")
     part = PART if m and m.get("facts") else None      # elsewhere hook 9 is the caller's own (schedwant.py)
+    slot = SLOT if m and m.get("slot") else None       # hook 10 is only installed on builds with slot=True (19.29)
     opt = {}                                 # per thread: (speed flag, macro-fusion hold) of the function (19.29)
     graph, lastnode, stack = {}, {}, {}      # per thread: the DAG being built (DagBuildGraph, also run by head/tail merging)
     for ln in text.splitlines():
@@ -464,8 +474,12 @@ def parse(text):
         if ln.startswith("X ") and "|" in ln:
             head, _, rest = ln.partition("|")
             kind = int(head.split()[3])
-            if (kind in (PASI, MEMB) or kind == part) and stack.get(th):
+            if (kind in (PASI, MEMB) or kind == part or kind == slot) and stack.get(th):
                 k2, a, b = stack[th].pop()
+                if kind == slot:
+                    if th in graph and k2 == kind and int(c2trace._split(rest)[0], 16):
+                        graph[th]["slot"].add(a)
+                    continue
                 if kind == part:      # the membership answers only: (variable, points-at set)
                     if th in graph and k2 == kind and a is not None:
                         graph[th]["memb"].append((a, b, int(c2trace._split(rest)[0], 16)))
@@ -484,15 +498,18 @@ def parse(text):
         if kind == part:
             stack.setdefault(th, []).append((kind,) + _membership(v))
             continue
+        if kind == slot:
+            stack.setdefault(th, []).append((kind, int(v[0], 16), None))
+            continue
         if kind == KILL and th in graph:
             lo, hi = pairs(v[1]), pairs(v[2])
             regs = [b + i for (b, w), (_, w2) in zip(lo, hi) for i in range(64) if (w | w2 << 32) >> i & 1]
             if m:
-                regs = [_kill_reg_1938(r, m["bnd"]) for r in regs]
+                regs = [_kill_reg_1938(r, m["bnd"], names) for r in regs]
             graph[th]["kill"].append((int(v[0], 16) & 0xffff, regs))
             continue
         if kind == GRAPH:
-            graph[th] = dict(start=int(v[0], 16), tail=int(v[1], 16), nodes=[], pas=[], memb=[], kill=[])
+            graph[th] = dict(start=int(v[0], 16), tail=int(v[1], 16), nodes=[], pas=[], memb=[], kill=[], slot=set())
             continue
         if kind == NODE and th in graph:
             hx = lambda x: int(x, 16)
@@ -542,6 +559,8 @@ def parse(text):
                 reg[th]["nodes"] = g["nodes"]
                 reg[th]["alias"] = dict(pas=sorted(set(g["pas"])), memb=sorted(set(g["memb"])))
                 reg[th]["kill"] = {str(lx): rs for lx, rs in g["kill"]}
+                if g["slot"]:       # variables that share a stack slot with an address-taken one (19.29)
+                    reg[th]["slot"] = sorted(g["slot"])
             cur[th]["regions"].append(reg[th])
         elif th in reg and kind == SEL:
             hx = lambda x: int(x, 16) if x not in ("?", "") else None
@@ -861,6 +880,9 @@ def main(argv):
     if a.raw:
         sys.stdout.write(text)
         return 0
+    if "\nE " not in "\n" + text and any(x[1:].upper() == "GL" for x in cl):
+        sys.exit("c2sched_x64: nothing was scheduled: with /GL the code is generated at link time; "
+                 "use tools/c2ltcg.py sched SRC")
     if a.export:
         import json
         fns = parse(text)
@@ -1656,7 +1678,11 @@ def _leaf(text, kind, flags):
     op = dict(kind=kind, flags=flags, text=text, type=int(ty, 16) if ty and all(
         c in "0123456789abcdef" for c in ty) else 0, reg=None, sym=None)
     if kind is None:        # beyond the walker's 8 leaves: from the text
-        op["kind"] = kind = 6 if body.startswith("[") else 1 if (body.split("=")[0] in regs) else 0
+        # (/LTCG: a call lists every ymmNh its callee changes, so its pas and regset come after the eighth)
+        op["kind"] = kind = 6 if body.startswith("[") else 10 if body == "regset" else 1 if (
+            body.split("=")[0] in regs) else 11 if re.fullmatch(r"pas\d+", body) else 0
+        if kind == 11:
+            op["pas"] = int(body[3:])
     if kind == 1:
         a, eq, b = body.partition("=")
         if eq and a in regs:
@@ -2248,8 +2274,9 @@ def predict_dag(region, alias=True, model="k8", info=None):
 
     def is_mem(l):
         """A variable leaf goes to the memory lists when its SYM is not a variable / temporary (kind 3, 4, 5) or
-        is address-taken (SYM +9 bit 1)."""
-        return l.get("symkind") not in (3, 4, 5, None) or l.get("addrtaken", False)
+        is address-taken (SYM +9 bit 1), on 19.29 also when a variable of its stack slot is (region["slot"])."""
+        return l.get("symkind") not in (3, 4, 5, None) or l.get("addrtaken", False) or \
+            l.get("symid") in (region.get("slot") or ())
 
     def sv(l):
         """A variable in the register lists: (root, offset, size) when its SYM was logged, else its name."""

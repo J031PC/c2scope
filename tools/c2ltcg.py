@@ -2,8 +2,8 @@
 """Trace c2.dll while link.exe drives it: /GL objects, code generation at link /LTCG.  Docs: docs/c2/ltcg.md,
 docs/c2/port-1500.md section 8
 
-usage: c2ltcg.py [--c2 BUILD] regs|scratch|slots|il|raw|regmap|tsweep|rwsweep|helpersweep <main.c>
-                 [--with other.c[,more.c]] [--obj stub.obj[,more.lib]] [--nongl stub.c[,more.c]]
+usage: c2ltcg.py [--c2 BUILD] regs|scratch|slots|sched|schedwant|il|raw|regmap|tsweep|rwsweep|helpersweep
+                 <main.c> [--with other.c[,more.c]] [--obj stub.obj[,more.lib]] [--nongl stub.c[,more.c]]
                  [--export sym[,sym]] [--snap SNAP.json] [the subcommand's own options, e.g. --func S --why a,b] [-- <cl args>]
        (x64, --c2 17.00 / 19.29: regs and scratch are c2ncol.py's NColor report: --func F [--why])
        c2ltcg.py [--c2 BUILD] asm <main.c> [--with other.c] [--obj stub.obj] [--nongl stub.c] [--export sym] [--out DIR] [--func S] [-- <cl args>]
@@ -20,7 +20,9 @@ external/non-LTCG boundary (no cross-module inlining, full volatile kill set on 
 
 --export names the roots (C names; `_name@N`/C++ names as the linker wants them). Without it nothing is exported and
 the link runs with /OPT:NOREF, so every function is internal: all may get custom conventions or be inlined away.
---snap PATH forwards `--export PATH` to `slots` (or `regs`/`scratch` on x64 `c2ncol`), keeping DLL `--export` separate.
+--snap PATH forwards `--export PATH` to `slots`, `sched` (or `regs`/`scratch` on x64 `c2ncol`), keeping DLL `--export` separate.
+`sched` and `schedwant` (x64) are c2sched_x64.py and schedwant.py with their own options (`--func`, `--predict`, `--check`,
+`--want-lex`, ...). `sched diff` (one source, two compilers) is not available here.
 
 Listing. cl writes no listing under /GL, so the link also writes a map file (ltcg.map) and a listing made from the
 output image (ltcg.asm, and the <main>.asm path a traced compile would have written): every function of the map
@@ -35,8 +37,9 @@ import os, re, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace, msvc
 
-SUBS = ("regs", "scratch", "slots", "il", "raw", "regmap", "tsweep", "rwsweep", "helpersweep", "asm")
-MODS = {"regs": "c2regs", "scratch": "c2scratch", "slots": "c2slots", "il": "c2il", "regmap": "regmap",
+SUBS = ("regs", "scratch", "slots", "sched", "schedwant", "il", "raw", "regmap", "tsweep", "rwsweep", "helpersweep", "asm")
+MODS = {"regs": "c2regs", "scratch": "c2scratch", "slots": "c2slots", "sched": "c2sched_x64", "schedwant": "schedwant",
+        "il": "c2il", "regmap": "regmap",
         "tsweep": "tsweep", "rwsweep": "rwsweep", "helpersweep": "helpersweep"}
 
 
@@ -172,7 +175,7 @@ def build(srcs, cl, d, exports, plain, trace=True, extra_env=None, asm=None, gl=
                     + ["/EXPORT:" + e for e in exports] + objs, trace=trace, extra_env=extra_env)
     text += "\n".join(l for l in out.splitlines() if "LNK4088" not in l and "LNK2001" not in l and "LNK2019" not in l
                       and "LNK4001" not in l and "Creating library" not in l)
-    if not os.path.exists(dll):
+    if not os.path.exists(dll) or not os.path.getsize(dll):      # an unknown --export name leaves an empty file
         return rc or 1, text, None
     write_listing(dll, dll[:-4] + ".map", dll[:-4] + ".asm")
     if asm:
@@ -244,8 +247,10 @@ def main(argv):
             sys.exit("c2ltcg: missing object/library: %s" % p)
 
     import importlib, c2build
-    if snap is not None and not (sub == "slots" or (sub in ("regs", "scratch") and c2build.get("arch") == "x64")):
-        sys.exit("c2ltcg %s: --snap is supported only with slots, or with regs/scratch on x64" % sub)
+    if snap is not None and not (sub in ("slots", "sched") or (sub in ("regs", "scratch") and c2build.get("arch") == "x64")):
+        sys.exit("c2ltcg %s: --snap is supported only with slots and sched, or with regs/scratch on x64" % sub)
+    if sub == "sched" and rest[:1] == ["diff"]:
+        sys.exit("c2ltcg sched: `diff` compares two compiler builds on ordinary objects: use c2sched_x64.py diff")
     if sub == "slots":
         importlib.import_module("c2slots").build_info()
 
