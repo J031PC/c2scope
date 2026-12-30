@@ -39,6 +39,78 @@ What the lifter writes beyond plain statements:
 The register webs are numbered in address order of their first definition, so the text does not depend on
 `PYTHONHASHSEED`.
 
+
+## cl 19.38 x64 (VS 2022 17.8)
+
+`--c2 19.38` (or `C2_BUILD=19.38`) selects the staged 19.38 x64 compiler (`work/toolchain/c2-19.38.33145-x64`,
+`C2_TOOLCHAIN_DIR` overrides the root); without `C2_CL64`, `x64check` compiles through `msvc.py`'s x64 fallback,
+as on 19.29. A `C2_CL64="wine /path/to/cl.exe"` command still works. `tools/ehinfo64.py` decodes the 19.38 FH4
+FuncInfo4 already tested on 19.29. If the staged toolchain has no Windows SDK headers, `<intrin.h>` /
+`<immintrin.h>` fail on `xmmintrin.h`'s `malloc.h`; pass `/D_INC_MALLOC` in the flags (it skips that include and
+changes no code for lifted probes). `sqrt`-lifted code additionally needs `math.h`, which is not in that SDK-less
+stage.
+
+Probes built by the real 19.38 cl (`tests/data/lift1938/`, rebuilt by `make_fixture.py`; the test
+`lift1938_x64_tests` in `tests/run_tests.py` checks them offline and, when the 19.38 toolchain is staged, runs
+`lift2il64.py check` on them):
+
+- 19.38 fixture `/O2 /GS- /Gy /D_INC_MALLOC`: 27/27 `MATCH` (integer, loops, calls/callee-saved, `gcd` `idiv`/`cdq`,
+  `div64`/`mod64` `cqo`, rotate/popcnt/bsr/bsf, `__mulh`, 64-bit arguments, pair struct return, scalar floats
+  and min/max, virtual call, SSE `__m128`).
+- `/arch:AVX2` fixture: 7/7 `MATCH` (128/256-bit VEX add/mul/broadcast/FMA/store, `vaddss` on a vector).
+- TLS fixture: 2/2 `MATCH` (`tlsget`, `tlsset`; the no-CRT DLL gets a synthetic TLS data directory in the fixture
+  builder, as CRT `_tls_used` would provide).
+- `/O1` sample (`add3`, `calls2`, `clz32`, `div64`, `fmin_`, `vaddssm`): 6/6 `MATCH`; `gcd` `/O1` is 4 edits
+  (shape 2) off: the original's loop tail places `mov eax, ecx` after the branch.
+
+Fixes made from these probes (all preserve 17.00/19.16/19.29 paths; the existing 17.00 `/O2` sample still
+matches):
+
+- **`cdq` / `cqo`**: capstone lists RAX as written by `cdq`/`cqo` (it only sign-extends EAX/RAX into EDX), which
+  split the dividend's web and left `idiv`/`div` reading an undefined variable (`gcd`: 13 edits -> `MATCH`).
+- **Scalar `minsd` / `maxsd`** were refused (`instruction minsd`), and `minss`/`maxss` lifted through an
+  `_mm_set_ss` / `_mm_min_ss` / `_mm_cvtss_f32` chain that 19.38 compiled to extra moves. The scalar min/max
+  instructions now lift as the source ternary `a < b ? a : b` / `a > b ? a : b` (second operand on NaN), which cl
+  19.38 (and 17.00) emits as the one instruction (`fmin_`, `fmax_`, `fminf_`, `fmaxf_`: `MATCH`).
+- **`bsf` / `bsr` zero default**: when the scan's helper result is selected by a `cmov` on the scan's own zero
+  flag, `bsr_select` passes the non-zero arm as the `_c2_bsr32(x, old)` helper's `old` argument and drops the
+  extra ternary (`clz32`, `bitscanf`: `MATCH`; no extra `test`/inverted `cmov`).
+- **`__mulh` / `__umulh` argument order**: cl lowers `__mulh(a, b)` as `mov rax, b; imul a`; the lifter now passes
+  (implicit `imul` operand, `rax` value) in source order (previously reversed: same 2 instructions, swapped
+  operands; `mulhi`: `MATCH`).
+- **TLS**: an `extern __declspec(thread)` access in a DLL makes cl 19.38 emit a dynamic TLS init guard
+  (`cmp byte [tlsbase], 0; call ...`). Variant `tlsdef` (offered by `variants` / `check`) defines the lifted
+  variable as `__declspec(thread) unsigned char g_<va>[1] = {0};`, keeping the original's single `gs:[0x58]` load.
+  `x64check` now resolves placeholder names on defined symbols too (for the SECREL relocation). Default `unit()`
+  keeps the old `extern` declaration for 17.00/19.29 tests.
+- **VEX scalar op on a vector web**: `vaddss` (and kin) on a `__m128` web was lifted as a scalar `float` add,
+  producing a `__m128 = float` compile error in mixed scalar/packed sequences (`dots8`). It now emits the
+  `_mm_add_ss` / `_mm_add_sd` intrinsic on the vector kind.
+- **`/GS`**: when the 8-instruction `__security_check_cookie` helper and cookie global verify, `lift2il64.check`
+  passes `__security_cookie` and `__security_check_cookie` address names to `x64check` (a `lift2il64`-lifted
+  source compiled with `/GS` references those CRT symbols); the prologue/epilogue strip verified on 19.38.
+
+Checked and not byte-exact yet (first real cause, not just register allocation):
+
+- **Small switch (no jump table)**: 19.38 lowers `switch` with few cases to a `test` / `sub` / `cmp` chain; the
+  lifter structures it as nested `if`s, and cl only reproduces the chain from a `switch` statement
+  (`sw`: shape 5, 6 edits).
+- **Auto-vectorized / expression-temp loops**: `cntbits` (`while (x) { x &= x - 1; n++; }`) lifts the `lea x-1`
+  as a separate temp before `n++`, so cl schedules `inc` before `lea` (3 edits, shape 3). Vectorized loops
+  (`sumloop`, `vcopy`) differ in cl's unroll/vectorization choice because the lifted loop's temp/expression shape
+  is not the source's (shape 9 / 72).
+- **Named double conversion temps** (`double da = (double)a; double db = (double)b; return da + db;`): cl 19.38
+  (and 17.00) emits an extra dead `xorps`/`movaps` compared with the inline `(double)a + (double)b`; our
+  instruction-level lift writes the named temporaries (`fconv`: shape 3, 5 edits, both builds).
+- **`/GS` body shape**: gsum's prologue/epilogue and cookie/checker relocations are byte-identical; its loop's
+  index/width shape still differs (shape 7, 19 edits).
+- **FH4 EH**: `ehinfo64` decodes 19.38 `FuncInfo4` (3 states with an `fh4-dtor` cleanup, try map, ip2state) and
+  `is_eh` / `variants` offer the `try` / swallow wrappers; byte-exact lifting is still blocked by catch landing
+  blocks (the catch return block sits in the parent body reachable only via the EH runtime; the linear lift puts
+  it after a `goto` and cl drops it as unreachable) and by RAII/local-object frame layout.
+- **AVX2 mixed scalar/packed** `dots8`: now compiles (`_mm_add_ss` on the vector), shape 5 off due to source
+  ordering of pair loads/muls vs fused memory operands.
+
 ## Metrics and fixed benches
 
 `tools/x64metrics.py` measures how far a no-match is from the original, from x64check's two listings: `edits`

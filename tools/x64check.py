@@ -200,7 +200,9 @@ def compare(coff, pe, target, va, size, names=None):
         if names and sym["name"] in names:
             return names[sym["name"]] + addend
         m = PLACEHOLDER.search(sym["name"])
-        if m and sym["section"] <= 0:
+        if m:
+            # undefined (extern declarations) or defined (a thread-local definition the lift needs so cl 19.38
+            # does not add a TLS init guard): the name itself is the original's address
             return int(m.group(1), 16) + addend
         if sym["section"] == target["section"] and start <= sym["value"] + addend < start + size:
             return va + sym["value"] + addend - start             # a label or table inside the function

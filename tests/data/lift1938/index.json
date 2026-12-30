@@ -1,0 +1,262 @@
+{
+ "compiler": "19.38.33145-x64",
+ "images": {
+  "probes": {
+   "file": "probes.dll.gz",
+   "flags": [
+    "/O2",
+    "/GS-",
+    "/Gy",
+    "/D_INC_MALLOC"
+   ],
+   "functions": [
+    {
+     "name": "callee",
+     "address": "0x180001040",
+     "size": 5
+    },
+    {
+     "name": "add3",
+     "address": "0x180001000",
+     "size": 7
+    },
+    {
+     "name": "branchy",
+     "address": "0x180001030",
+     "size": 15
+    },
+    {
+     "name": "clamp",
+     "address": "0x180001090",
+     "size": 17
+    },
+    {
+     "name": "calls2",
+     "address": "0x180001050",
+     "size": 54
+    },
+    {
+     "name": "gcd",
+     "address": "0x180001130",
+     "size": 35
+    },
+    {
+     "name": "popcnt32",
+     "address": "0x1800011c0",
+     "size": 5
+    },
+    {
+     "name": "clz32",
+     "address": "0x1800010b0",
+     "size": 12
+    },
+    {
+     "name": "bitscanf",
+     "address": "0x180001010",
+     "size": 12
+    },
+    {
+     "name": "rot3",
+     "address": "0x1800011d0",
+     "size": 17
+    },
+    {
+     "name": "bittest",
+     "address": "0x180001020",
+     "size": 12
+    },
+    {
+     "name": "many",
+     "address": "0x180001160",
+     "size": 32
+    },
+    {
+     "name": "mkpair",
+     "address": "0x180001180",
+     "size": 12
+    },
+    {
+     "name": "usepair",
+     "address": "0x1800011f0",
+     "size": 6
+    },
+    {
+     "name": "fmix",
+     "address": "0x180001120",
+     "size": 9
+    },
+    {
+     "name": "dmix",
+     "address": "0x1800010d0",
+     "size": 9
+    },
+    {
+     "name": "fmin_",
+     "address": "0x180001100",
+     "size": 5
+    },
+    {
+     "name": "fmax_",
+     "address": "0x1800010e0",
+     "size": 5
+    },
+    {
+     "name": "fminf_",
+     "address": "0x180001110",
+     "size": 5
+    },
+    {
+     "name": "fmaxf_",
+     "address": "0x1800010f0",
+     "size": 5
+    },
+    {
+     "name": "div64",
+     "address": "0x1800010c0",
+     "size": 12
+    },
+    {
+     "name": "mod64",
+     "address": "0x180001190",
+     "size": 15
+    },
+    {
+     "name": "mul64",
+     "address": "0x1800011a0",
+     "size": 8
+    },
+    {
+     "name": "mulhi",
+     "address": "0x1800011b0",
+     "size": 10
+    },
+    {
+     "name": "vcall",
+     "address": "0x180001220",
+     "size": 59
+    },
+    {
+     "name": "vadd",
+     "address": "0x180001200",
+     "size": 7
+    },
+    {
+     "name": "vaddssm",
+     "address": "0x180001210",
+     "size": 8
+    }
+   ]
+  },
+  "avx": {
+   "file": "avx.dll.gz",
+   "flags": [
+    "/O2",
+    "/GS-",
+    "/Gy",
+    "/arch:AVX2",
+    "/D_INC_MALLOC"
+   ],
+   "functions": [
+    {
+     "name": "vadd4",
+     "address": "0x180001000",
+     "size": 9
+    },
+    {
+     "name": "vadd8",
+     "address": "0x180001010",
+     "size": 9
+    },
+    {
+     "name": "vaddssm",
+     "address": "0x180001020",
+     "size": 9
+    },
+    {
+     "name": "vbcast",
+     "address": "0x180001030",
+     "size": 10
+    },
+    {
+     "name": "vfma8",
+     "address": "0x180001040",
+     "size": 14
+    },
+    {
+     "name": "vmul8",
+     "address": "0x180001050",
+     "size": 9
+    },
+    {
+     "name": "vstore",
+     "address": "0x180001060",
+     "size": 12
+    }
+   ]
+  },
+  "tls": {
+   "file": "tls.dll.gz",
+   "flags": [
+    "/O2",
+    "/GS-",
+    "/Gy",
+    "/D_INC_MALLOC"
+   ],
+   "tls": {
+    "tls_start": "0x180002000",
+    "tls_index": "0x180003004",
+    "secrel_span": "0xe0"
+   },
+   "functions": [
+    {
+     "name": "tlsget",
+     "address": "0x180001000",
+     "size": 36
+    },
+    {
+     "name": "tlsset",
+     "address": "0x180001030",
+     "size": 32
+    }
+   ]
+  },
+  "eh": {
+   "file": "eh.dll.gz",
+   "flags": [
+    "/O2",
+    "/GS-",
+    "/Gy",
+    "/EHsc",
+    "/D_INC_MALLOC"
+   ],
+   "functions": [
+    {
+     "name": "f",
+     "address": "0x180001030",
+     "size": 59
+    }
+   ],
+   "note": "FH4 decode/wrap probe; byte-exact lift not expected (see docs/c2/lift2il64.md)"
+  },
+  "gs": {
+   "file": "gs.dll.gz",
+   "flags": [
+    "/O2",
+    "/GS",
+    "/Gy"
+   ],
+   "functions": [
+    {
+     "name": "gsum",
+     "address": "0x180001020",
+     "size": 128
+    }
+   ],
+   "gs": {
+    "cookie": "0x180003008",
+    "checker": "0x1800010a0"
+   },
+   "note": "GS prologue/epilogue and cookie/checker relocations verify; loop/width shape differs"
+  }
+ }
+}

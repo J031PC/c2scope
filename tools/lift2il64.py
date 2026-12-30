@@ -142,7 +142,7 @@ for _m, _f in (("pslld", "slli_epi32"), ("psrld", "srli_epi32"), ("psrad", "srai
 # scalar ops on a value that is a vector elsewhere: the _ss intrinsics
 SS_ON_VEC = {"addss": "_mm_add_ss", "subss": "_mm_sub_ss", "mulss": "_mm_mul_ss", "divss": "_mm_div_ss",
              "minss": "_mm_min_ss", "maxss": "_mm_max_ss"}
-SCALAR_DEF = ("cvtsi2ss", "addss", "subss", "mulss", "divss", "cvtsd2ss", "minss", "maxss")
+SCALAR_DEF = ("cvtsi2ss", "addss", "subss", "mulss", "divss", "cvtsd2ss", "minss", "maxss", "minsd", "maxsd")
 PACKED["sqrtpd"] = ("_mm_sqrt_pd", "un", "d", "d")
 PACKED["pmulld"] = ("_mm_mullo_epi32", "bin", "i", "i")
 PACKED["pmuludq"] = ("_mm_mul_epu32", "bin", "i", "i")
@@ -423,6 +423,7 @@ class Lifter:
         self.slot_tys = {}                  # frame slot name -> the types it is read / written as
         self.gs_insns = set()               # verified /GS cookie prologue/epilogue instructions
         self.gs_cookie_fo = None            # frame offset of verified /GS cookie slot
+        self.gs_names = {}                  # {symbol name: VA} for x64check: __security_cookie / check helper
         self.hit_set = set(kept_hit_tests(self.ins)) if self.opts.get("keeptest") else set()
         if end - va < size and not self.switches:
             pass
@@ -447,6 +448,10 @@ class Lifter:
             rn.add(canon(self.md.reg_name(i.operands[0].reg)))     # the value kept when the condition fails
         if m in ("bsf", "bsr", "sqrtss", "rsqrtss", "rcpss") and i.operands and i.operands[0].type == X.X86_OP_REG:
             rn.add(canon(self.md.reg_name(i.operands[0].reg)))     # dst preserved (zero src / upper lanes)
+        if m in ("cdq", "cqo"):
+            # CDQ/CQO sign-extend EAX/RAX into EDX:RAX: EDX is written, RAX is only read (capstone also lists it
+            # written). A write there split the dividend web off its value and left `idiv` reading an undefined name.
+            return {"rax"}, {"rdx"}
         if m in ("cmp", "test", "bt", "comiss", "ucomiss", "comisd", "ucomisd", "push") or m in VEX_CMP or m.startswith("j"):
             wn = set()                       # (capstone lists the first operand of test / cmp as written)
         if m in ("cmp", "test"):             # and leaves out a register operand of `test word ptr [m], dx`
@@ -1064,6 +1069,7 @@ class Lifter:
         frame-slot ownership all verify without ambiguity; otherwise leaves both empty/None."""
         self.gs_insns = set()
         self.gs_cookie_fo = None
+        self.gs_names = {}
         if self.opts.get("nogs") or not self.bl:
             return
         ins = self.ins
@@ -1141,6 +1147,7 @@ class Lifter:
             return
 
         epi_set = set()
+        helper_vas = set()
         for ke in exits:
             bn = next((bi for bi, b in enumerate(self.bl) if ke in b), None)
             if bn is None:
@@ -1159,6 +1166,7 @@ class Lifter:
             ok_h, h_cookie_va = _verify_gs_check_cookie(self.img, ins[k_call].operands[0].imm)
             if not ok_h or h_cookie_va != cookie_va:
                 return
+            helper_vas.add(ins[k_call].operands[0].imm)
 
             p_call = b.index(k_call)
             k_exr = k_eld = None
@@ -1228,6 +1236,11 @@ class Lifter:
 
         self.gs_insns = all_gs
         self.gs_cookie_fo = cookie_fo
+        # cl generates the /GS prologue/epilogue itself when the lifted source compiles with /GS; x64check needs
+        # the original's symbol addresses for its __security_cookie load and __security_check_cookie call.
+        self.gs_names = {"__security_cookie": cookie_va}
+        if len(helper_vas) == 1:
+            self.gs_names["__security_check_cookie"] = next(iter(helper_vas))
 
     def bstart_addr(self):
         return self.bstart
@@ -1341,7 +1354,7 @@ class Lifter:
         m = i.mnemonic
         return m in SSE_OPS or m in SSE_MOVES or m in SSE_CMP or m in (
             "xorps", "xorpd", "cvtsi2ss", "cvtsi2sd", "cvttss2si", "cvttsd2si", "cvtss2sd", "cvtsd2ss", "movd", "movq",
-            "cvtps2pd", "cvtpd2ps", "sqrtss", "maxss", "minss", "cvtdq2pd", "sqrtsd",
+            "cvtps2pd", "cvtpd2ps", "sqrtss", "maxss", "minss", "maxsd", "minsd", "cvtdq2pd", "sqrtsd",
             "vcvtsi2ss", "vcvtsi2sd", "vcvttss2si", "vcvttsd2si", "vcvtss2sd", "vcvtsd2ss",
             "vcvtps2pd", "vcvtpd2ps", "vmovd", "vmovq") or \
             m in VEX_SCALAR_OPS or m in VEX_SCALAR_MINMAX or m in VEX_SCALAR_SQRT or m in VEX_SCALAR_ROUND or \
@@ -3158,7 +3171,20 @@ class Lifter:
         # 6. Scalar VEX 3-operand arithmetic: vaddss/vsubss/vmulss/vdivss + sd
         if m in VEX_SCALAR_OPS and len(ops) == 3:
             op, ty = VEX_SCALAR_OPS[m]
-            self.emit(k, op, [self.dst(k, ops[0], ty)], [self.opnd(k, ops[1], ty), self.opnd(k, ops[2], ty)])
+            if touch:
+                # a vector web's low lane (e.g. _mm_add_ss on a __m128): keep it a vector
+                kind = "d" if m.endswith("sd") else "f"
+                intr = (SD_ON_VEC if kind == "d" else SS_ON_VEC)[m[1:]]
+                a = self.vread(k, ops[1], kind)
+                if ops[2].type == X.X86_OP_MEM:
+                    b = self.vtemp(VT[kind])
+                    self.intrin(k, "_mm_load_sd" if kind == "d" else "_mm_load_ss", b,
+                                [(self.opnd(k, ops[2], ty), kind)])
+                else:
+                    b = self.vread(k, ops[2], kind)
+                self.vwrite(k, ops[0], kind, lambda d: self.intrin(k, intr, d, [(a, ""), (b, "")]))
+            else:
+                self.emit(k, op, [self.dst(k, ops[0], ty)], [self.opnd(k, ops[1], ty), self.opnd(k, ops[2], ty)])
             return True
         # 7. Scalar VEX min/max: vminss/vmaxss/vminsd/vmaxsd
         if m in VEX_SCALAR_MINMAX and len(ops) == 3:
@@ -4932,7 +4958,9 @@ class Lifter:
                 self.intrin(k, "_umul128" if un else "_mul128", "%s:%s" % (self.var_written(k, "rax"), ty),
                             [(a, ""), (b, ""), (hi, "q" if un else "Q")])
                 return
-            self.intrin(k, "__umulh" if un else "__mulh", "%s:%s" % (self.var_written(k, "rdx"), ty), [(a, ""), (b, "")])
+            # cl lowers __mulh(a, b) as `mov rax, b; imul a` (second argument into rax); the machine code's
+            # implicit rax value is `a` and the explicit operand `b`.
+            self.intrin(k, "__umulh" if un else "__mulh", "%s:%s" % (self.var_written(k, "rdx"), ty), [(b, ""), (a, "")])
             return
         if w != 4:
             raise Unsupported("%d-byte one-operand %s" % (w, m))
@@ -5055,27 +5083,29 @@ class Lifter:
             self.intrin(k, "sqrt", self.dst(k, ops[0], "e008"), [(self.opnd(k, ops[1], "e008"), "")])
             self.math_used = True
             return flags
-        if m in ("sqrtss", "maxss", "minss"):       # scalar: through the _ss intrinsics (or sqrtf, /fp:fast)
-            a = self.opnd(k, ops[1], "e004") if m == "sqrtss" else self.opnd(k, ops[0], "e004")
+        if m == "sqrtss":                             # scalar: through the _ss intrinsics (or sqrtf, /fp:fast)
+            a = self.opnd(k, ops[1], "e004")
             d = self.dst(k, ops[0], "e004")
-            if m == "sqrtss" and self.opts.get("sqrt") == "f":
+            if self.opts.get("sqrt") == "f":
                 self.intrin(k, "sqrtf", d, [(a, "")])
                 self.math_used = True
                 return flags
             t1 = self.vtemp(VT["f"])
             self.intrin(k, "_mm_set_ss", t1, [(a, "")])
-            if m == "sqrtss":
-                t3 = self.vtemp(VT["f"])
-                self.intrin(k, "_mm_sqrt_ss", t3, [(t1, "")])
-            else:
-                t2 = self.vtemp(VT["f"])
-                if ops[1].type == X.X86_OP_MEM:
-                    self.intrin(k, "_mm_load_ss", t2, [(self.opnd(k, ops[1], "e004"), "f")])
-                else:
-                    self.intrin(k, "_mm_set_ss", t2, [(self.opnd(k, ops[1], "e004"), "")])
-                t3 = self.vtemp(VT["f"])
-                self.intrin(k, "_mm_%s_ss" % m[:3], t3, [(t1, ""), (t2, "")])
+            t3 = self.vtemp(VT["f"])
+            self.intrin(k, "_mm_sqrt_ss", t3, [(t1, "")])
             self.intrin(k, "_mm_cvtss_f32", d, [(t3, "")])
+            return flags
+        if m in ("maxss", "minss", "maxsd", "minsd"):
+            # Scalar min/max: cl emits the instruction for the source's ternary `a < b ? a : b` / `a > b ? a : b`
+            # (returning the second operand on NaN); the _mm_*_ss/sd intrinsic chain compiled to extra moves.
+            ty = "e008" if m.endswith("sd") else "e004"
+            a = self.opnd(k, ops[0], ty)
+            b = self.opnd(k, ops[1], ty)
+            t = self.temp("9000")
+            self.emit(k, "OPCMP", [t], [a, b])
+            cc = "l" if m.startswith("min") else "g"
+            self.emit(k, "OPCMOV", [self.dst(k, ops[0], ty)], [t, a, b], "cc=%s" % cc)
             return flags
         if m == "movd" and all(op.type == X.X86_OP_REG for op in ops):     # a float's bits
             if self.md.reg_name(ops[0].reg).startswith("xmm"):
@@ -6069,6 +6099,44 @@ def slot_structs(text):
     return text
 
 
+def bsr_select(text):
+    """`v1 = _c2_bsr32(x, old); ...; v3 = (x != 0 ? v1 : v2);` -> `v3 = _c2_bsr32(x, v2);` (and bsf / 64-bit): the
+    old register value is not read when the scan's zero flag selects the other arm, so passing that arm as the
+    helper's `old` gives cl the source `_BitScanReverse(&i, x) ? i : v2` shape (one bsr + cmov, no extra test)."""
+    lines = text.split("\n")
+    calls = {}
+    for idx, ln in enumerate(lines):
+        m = re.match(r"^    (v\d+) = (_c2_(?:bsf|bsr)(?:32|64))\((.*)\);$", ln)
+        if m:
+            calls[m.group(1)] = (idx, m.group(2), m.group(3))
+    if not calls:
+        return text
+    removed = set()
+    norm = lambda z: re.sub(r"\s+", "", z)
+    for name, (idx, helper, args) in calls.items():
+        uses = [k for k, ln in enumerate(lines) if re.search(r"\b%s\b" % name, ln)
+                and not re.match(r"^    [\w ]+ %s;$" % re.escape(name), ln)]
+        if len(uses) != 2:                     # its assignment and one use
+            continue
+        use = next(k for k in uses if k != idx)
+        m = re.match(r"^(    v\d+ = )(\([\w ]+\))?(.*?)\?\s*%s\s*:\s*(v\d+)(.*);$" % name, lines[use])
+        if not m:
+            continue
+        lhs, cast, cond, other, tail = m.groups()
+        xarg = args.rsplit(",", 1)[0].strip()
+        if " != " not in cond or not re.search(r"!=\s*(?:\([^()]*\))?\s*0\b", cond):
+            continue
+        if norm(xarg) not in norm(cond):
+            continue
+        if tail.strip(" )"):
+            continue
+        lines[use] = "%s%s%s(%s, %s);" % (lhs, cast or "", helper, xarg, other)
+        removed.add(idx)
+    if not removed:
+        return text
+    return "\n".join(ln for k, ln in enumerate(lines) if k not in removed)
+
+
 def drop_unused_decls(text, va):
     """Locals declared and never referenced (cl /W3 warns C4101, refused at submit as Q11)."""
     m = re.search(r"^\S[^\n]* FUN_%x\([^\n]*\)\n\{\n" % va, text, re.M)
@@ -6488,6 +6556,8 @@ def variants(img, va, size):
     alts = rets + frames + [dict(r, **f) for r in rets for f in frames]
     if any(i.mnemonic == "bt" and i.operands[1].type == X.X86_OP_REG for i in lf.ins):
         alts.append({"bt": "mask"})
+    if "extern __declspec(thread)" in text:
+        alts.append({"tlsdef": 1})           # cl 19.38's extern TLS init guard vs a constant-init definition
     if any(i.mnemonic in ("sqrtps", "sqrtss") for i in lf.ins):
         alts.append({"sqrt": "f"})
     if any(i.mnemonic == "sbb" for i in lf.ins):
@@ -8389,6 +8459,8 @@ def rebuild_eh_raii_scopes(text, lf):
 def unit(img, va, size, opts=None):
     lf = Lifter(img, va, size, opts)
     il = lf.run()
+    if lf.gs_names:
+        _LIFT_NAMES[va] = dict(lf.gs_names)
     nargs = lf.own_arity
     params = ["a%d" % p for p in range(nargs)]
     if lf.float_ret:
@@ -8459,7 +8531,14 @@ def unit(img, va, size, opts=None):
     head += ["extern %sunsigned char g_%x[];" % (
              "__declspec(align(32)) " if g in em.gl32 else ("__declspec(align(16)) " if g in em.gl16 else ""), g)
              for g in sorted(em.gl)]
-    head += ["extern __declspec(thread) unsigned char g_%x[];" % g for g in sorted(em.tls)]
+    # A thread-local variable is an extern declaration by default (17.00/19.29). cl 19.38 adds a TLS init guard
+    # (cmp byte [tlsbase], 0; call) to an `extern __declspec(thread)` access in a DLL; the `tlsdef` variant defines
+    # it with a constant initializer instead, which keeps the original's single gs:[0x58] load (x64check compares
+    # TLS symbols by their .tls offset, not our offset).
+    if lf.opts.get("tlsdef"):
+        head += ["__declspec(thread) unsigned char g_%x[1] = {0};" % g for g in sorted(em.tls)]
+    else:
+        head += ["extern __declspec(thread) unsigned char g_%x[];" % g for g in sorted(em.tls)]
     for cva, c in sorted(em.calls.items()):
         if cva == va and len(c["sigs"]) == 1:
             continue                         # a recursive call: the definition declares it (with its own type)
@@ -8515,6 +8594,8 @@ def unit(img, va, size, opts=None):
         lf.eh_raii_reason = "eh_wrap_selected"
     else:
         text, lf.eh_raii_applied = rebuild_eh_raii_scopes(text, lf)
+    if not lf.opts.get("nobsrselect"):
+        text = bsr_select(text)
     text = drop_unused_decls(text, va)
     if lf.opts.get("bytewebs"):
         for n in lf.byte_webs():
@@ -8529,6 +8610,7 @@ def unit(img, va, size, opts=None):
 # ------------------------------------------------------------------------------------------------------ checking
 
 _pe = {}
+_LIFT_NAMES = {}       # VA -> {"__security_cookie": va, "__security_check_cookie": va} for x64check
 
 
 def pdata_span(img, va=None):
@@ -8692,7 +8774,8 @@ def check(va, size, text, workdir, flags=None, entry=None):
         if _C2_BUILD and not os.environ.get("C2_CL64"):
             os.environ["C2_BUILD"] = _C2_BUILD
         try:
-            res = x64check.check(_pe[path], va, size, src, fl, full_diff=os.path.join(d, "diff.txt"))
+            res = x64check.check(_pe[path], va, size, src, fl, full_diff=os.path.join(d, "diff.txt"),
+                                 names=_LIFT_NAMES.get(va))
         finally:
             if prev_c2 is None:
                 os.environ.pop("C2_BUILD", None)
@@ -8839,11 +8922,26 @@ def main(argv):
         if a.cmd == "il":
             print("\n".join(Lifter(img, va, size).run()))
             return 0
-        text, lf = unit(img, va, size)
         if a.cmd == "unit":
+            text, lf = unit(img, va, size)
             print(text)
             return 0
-        res = check(va, size, text, a.work, flags, idx[va])
+        # try the same readings bench does: default first, then the variants the bytes leave open (e.g. the
+        # 19.38 `tlsdef` definition), keeping the best (a match ends the loop)
+        vs = variants(img, va, size)
+        res = None
+        best_text = None
+        for n, (o, text) in enumerate(vs):
+            r = check(va, size, text, a.work, flags, idx[va])
+            r["opts"] = o
+            if res is None or r["status"] == "match" or (
+                    res["status"] != "match" and r.get("differing_instructions", 1 << 30) <
+                    res.get("differing_instructions", 1 << 30)):
+                res, best_text = r, text
+            if r["status"] == "match":
+                break
+        if best_text is not None:
+            open(os.path.join(a.work, "%x" % va, "lifted.cpp"), "w").write(best_text)
         m = res.get("metrics")
         print(res["status"].upper(), res.get("differing_instructions", ""), " ".join(res.get("flags") or []),
               "  edits %d shape %d mapcost %d" % (m["edits"], m["edits_noreg"], m["mapcost"]) if m else "")

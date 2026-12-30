@@ -1,3 +1,7 @@
+> **cl 19.38 note:** this inventory was taken on cl 17.00 retail code. The 19.38 x64 probes lift scalar
+> `minsd`/`maxsd`/`minss`/`maxss`, `__mulh` operand order, TLS/VEX scalar-on-vector and `cdq`/`cqo` correctly;
+> see docs/c2/lift2il64.md "cl 19.38 x64" for the fixture and remaining near misses.
+
 # lift2il64: unsupported instructions (inventory, 2026-12-07)
 
 An exhaustive inventory of what `tools/lift2il64.py` does not lift, measured on a retail x64 game built with cl 17.00.

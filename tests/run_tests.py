@@ -1389,6 +1389,140 @@ def ncolspill_tests():
           "candidates 8: 8 whole, 0 split, 0 unallocated; 8 regions")
 
 
+def lift1938_x64_tests():
+    """tools/lift2il64.py on cl 19.38 x64 (docs/c2/lift2il64.md "cl 19.38 x64"):
+    tests/data/lift1938/*.dll.gz are small 19.38-built PE32+ probes (source + make_fixture.py beside them).
+    Offline: every probes/avx/tls function lifts; unit text checks the 19.38 fixes (cdq/cqo, bsr/bsf default,
+    __mulh order, scalar min/max, TLS definition, VEX scalar-on-vector), FH4 ehinfo64 decode + try wrapper, and
+    /GS cookie/checker name resolution. With the 19.38 toolchain staged, lift2il64 check is byte-exact MATCH on
+    the fixture functions (integer, loops, calls, floats, bit ops, struct returns, 128/256-bit VEX, TLS)."""
+    import gzip, shutil
+    from concurrent.futures import ThreadPoolExecutor
+    fix = os.path.join(HERE, "tests", "data", "lift1938")
+    idxp = os.path.join(fix, "index.json")
+    if not os.path.exists(idxp):
+        skip("lift 19.38 x64 (fixtures)", "tests/data/lift1938/index.json missing")
+        return
+    tmp = tempfile.mkdtemp(prefix="lift1938")
+    idx = json.load(open(idxp, encoding="utf-8"))
+    for key, meta in idx["images"].items():
+        path = os.path.join(tmp, key + ".dll")
+        with gzip.open(os.path.join(fix, meta["file"]), "rb") as src, open(path, "wb") as dst:
+            shutil.copyfileobj(src, dst)
+        meta["path"] = path
+    old_c2 = os.environ.get("C2_BUILD")
+    try:
+        import lift2il64 as L
+        import ehinfo64
+        imgs = {k: L.Image(m["path"]) for k, m in idx["images"].items()}
+
+        def fn(key, name):
+            return next(f for f in idx["images"][key]["functions"] if f["name"] == name)
+
+        def unit(key, name, opts=None):
+            f = fn(key, name)
+            return L.unit(imgs[key], int(f["address"], 16), f["size"], opts)[0]
+
+        errs = []
+        for key in ("probes", "avx", "tls"):
+            for f in idx["images"][key]["functions"]:
+                try:
+                    L.unit(imgs[key], int(f["address"], 16), f["size"])
+                except Exception as e:
+                    errs.append((key, f["name"], str(e)[:60]))
+        check("lift 19.38 x64: every probes/avx/tls fixture function lifts without Unsupported", errs, [])
+        g = unit("probes", "gcd")
+        check("lift 19.38 x64: cdq does not shadow the idiv dividend (gcd uses the copied a0)",
+              "(int)(v1002) % (int)(v1001)" in g and "a0 = (unsigned int)(v1001);" in g, True)
+        c = unit("probes", "clz32")
+        cb = c[c.index("int FUN_"):]
+        check("lift 19.38 x64: bsr zero-default selects the cmov arm as the helper's old value",
+              re.search(r"_c2_bsr32\(\(unsigned int\)\(a0\), v\d+\)", c) is not None and "?" not in cb, True)
+        b = unit("probes", "bitscanf")
+        bb = b[b.index("int FUN_"):]
+        check("lift 19.38 x64: bsf zero-default selects the cmov arm as the helper's old value",
+              re.search(r"_c2_bsf32\(\(unsigned int\)\(a0\), v\d+\)", b) is not None and "?" not in bb, True)
+        mh = unit("probes", "mulhi")
+        check("lift 19.38 x64: __mulh arguments in cl's lowering order (a0 first, a1 second)",
+              "__mulh((__int64)(a0), v" in mh, True)
+        dm, fmx = unit("probes", "fmin_"), unit("probes", "fmaxf_")
+        check("lift 19.38 x64: scalar minsd/maxsd/minss/maxss as the source ternary",
+              (" < (double)(a1)) ? (double)(a0) : (double)(a1)" in dm and
+               " > (float)(a1)) ? (float)(a0) : (float)(a1)" in fmx), True)
+        va, v8 = unit("probes", "vaddssm"), unit("avx", "vaddssm")
+        check("lift 19.38 x64: VEX/SSE scalar add on a vector web -> _mm_add_ss (not a scalar float)",
+              "_mm_add_ss(" in va and "_mm_add_ss(" in v8, True)
+        tls, tls2 = unit("tls", "tlsget", {"tlsdef": 1}), unit("tls", "tlsset", {"tlsdef": 1})
+        tls_ext = unit("tls", "tlsget")
+        tm = idx["images"]["tls"]["tls"]
+        check("lift 19.38 x64: TLS tlsdef variant defines the variable (no 19.38 extern TLS init guard); "
+              "default keeps extern",
+              ("__declspec(thread) unsigned char g_" in tls and "[1] = {0};" in tls and
+               "extern __declspec(thread)" not in tls and
+               "__declspec(thread) unsigned char g_" in tls2 and
+               "extern __declspec(thread)" in tls_ext and
+               imgs["tls"].tls_start() == int(tm["tls_start"], 16)), True)
+        ef = fn("eh", "f")
+        eva = int(ef["address"], 16)
+        info = ehinfo64.eh_info(imgs["eh"], eva)
+        try_text = unit("eh", "f", {"eh": "try"})
+        cleans = [s.get("cleanup", {}).get("calls", [{}])[0] for s in (info or {}).get("states", [])
+                  if s.get("cleanup")]
+        check("lift 19.38 x64: FH4 FuncInfo4 decodes (states, fh4-dtor cleanup, try map); try wrapper offered",
+              bool(info and info["fh"] == 4 and info["max_state"] == 3 and len(info["tries"]) == 1 and
+                   L.Lifter(imgs["eh"], eva, ef["size"]).is_eh() and cleans and
+                   cleans[0].get("via") == "fh4-dtor" and "try {" in try_text and "catch (...)" in try_text),
+              True)
+        gf = fn("gs", "gsum")
+        gva = int(gf["address"], 16)
+        glf = L.Lifter(imgs["gs"], gva, gf["size"])
+        glf.run()
+        gsm = idx["images"]["gs"]["gs"]
+        check("lift 19.38 x64: /GS prologue/epilogue verified; cookie and checker VAs passed to x64check",
+              (glf.gs_cookie_fo is not None and bool(glf.gs_insns) and
+               glf.gs_names.get("__security_cookie") == int(gsm["cookie"], 16) and
+               glf.gs_names.get("__security_check_cookie") == int(gsm["checker"], 16)), True)
+    finally:
+        if old_c2 is None:
+            os.environ.pop("C2_BUILD", None)
+        else:
+            os.environ["C2_BUILD"] = old_c2
+    cl = os.path.join(HERE, "work", "toolchain", "c2-19.38.33145-x64", "VC", "Bin", "cl.exe")
+    if not os.path.exists(cl):
+        skip("lift 19.38 x64: live lift2il64 check MATCH (probes/avx/tls)",
+             "19.38 toolchain not set up under work/toolchain")
+        return
+    env = dict(os.environ, C2SCOPE_NO_UPDATE_CHECK="1", C2TRACE_REMOTE="0", MSVC_REMOTE="0")
+    env.pop("C2_CL64", None)
+    env.setdefault("C2_TOOLCHAIN_DIR", os.path.join(HERE, "work", "toolchain"))
+    picks = {"probes": ["add3", "branchy", "clamp", "calls2", "gcd", "popcnt32", "clz32", "bitscanf", "mulhi",
+                        "fmin_", "fmaxf_", "div64", "vaddssm", "vcall"],
+             "avx": ["vadd4", "vadd8", "vaddssm", "vbcast", "vfma8", "vstore"],
+             "tls": ["tlsget", "tlsset"]}
+    jobs = []
+    for key, names in picks.items():
+        meta = idx["images"][key]
+        fls = ",".join(meta["flags"])
+        for name in names:
+            f = next(x for x in meta["functions"] if x["name"] == name)
+            jobs.append((key, name, f["address"], f["size"], fls, meta["path"]))
+
+    def run(job):
+        key, name, addr, size, fls, dll = job
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "lift2il64.py"), "check", addr,
+                            "--binary", dll, "--size", str(size), "--flags", fls, "--work",
+                            os.path.join(tmp, "w_%s_%s" % (key, name)), "--c2", "19.38"],
+                           capture_output=True, text=True, cwd=HERE, env=env)
+        first = (r.stdout.splitlines() or [""])[0]
+        return name, r.returncode, first
+
+    with ThreadPoolExecutor(4) as ex:
+        got = list(ex.map(run, jobs))
+    bad = [(name, rc, first) for name, rc, first in got if rc != 0 or not first.startswith("MATCH")]
+    check("lift 19.38 x64: byte-exact MATCH on %d fixture functions "
+          "(integer/loops/calls/floats/bit ops/AVX2/TLS)" % len(jobs), bad, [])
+
+
 def xdata_tests():
     """tools/xdata.py offline (docs in the tool docstring): .pdata parsing, the fragment tiling walk,
     CHAININFO payload decoding and the ICF twin census on synthetic bytes. No image, no compile."""
@@ -3288,6 +3422,7 @@ ncolspill_tests()
 callform_tests()
 neartriage_tests()
 x64_table_tests()
+lift1938_x64_tests()
 xdata_tests()
 odslots_tests()
 swdiff_tests()
