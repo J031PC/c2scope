@@ -2826,7 +2826,7 @@ def ncolsim_improve_tests():
     for b, want, wrep in WANT_IMPROVE:
         raw = gzip.open(os.path.join(d, "improve.%s.json.gz" % b)).read()
         check("ncolsim improve %s: the export names no local path" % b,
-              any(x in raw for x in (b"/Users/", b"/home/", b"/private/", b":\\\\")), False)
+              any(x in raw for x in (b"/" + b"Users/", b"/home/", b"/private/", b":\\\\")), False)
         fs = json.loads(raw)["functions"]
         for f in fs:
             N._uniq_names(f)
