@@ -113,7 +113,6 @@ Pass compiler flags literally after `--`; in zsh a `$FLAGS` variable holding sev
 ## The tools
 
 Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/support-matrix.md).
-A 19.38-focused tool × build cross product: [docs/c2/cross-product.md](docs/c2/cross-product.md).
 
 | tool | what it does | doc |
 |---|---|---|
