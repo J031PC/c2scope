@@ -50,7 +50,9 @@ model 13,795/13,798 picks (section 9).
    the region (`SchmdPseudoCCDef`). Mount & Blade 0x4f66e0: 81 tuples with one OPPAREN, the block's `test`
    outside, `add esp, 4` held before `add ecx, 376`; without the parentheses the test is tuple 81, the edge is not
    made and the code is the original's. schedwant prints `cut by the 81-tuple limit` on such a region with the
-   pseudo tuples in it (with their source lines), and `schedwant.py SRC --cuts [--func F] -- FLAGS` lists every
+   pseudo tuples in it (with their source lines; not every OPPAREN is removable: on 13.10 `(a*b + c*d) + e*f`
+   needs its parentheses, without them c2 reorders the sum and the code differs, M&B 0x412fe0, while the one under a
+   unary minus was not needed), and `schedwant.py SRC --cuts [--func F] -- FLAGS` lists every
    such region of a unit without an original: the code-less tuples, the region's last three nodes and the
    instruction after the cut. **[C: one traced function on 13.10.3052, reported by the Mount & Blade project]**
 3. **Barriers inside a region (control points).** `DagBuildGraph` 0x10b1be00 makes these nodes depend on every

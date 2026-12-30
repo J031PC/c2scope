@@ -928,7 +928,7 @@ FRAME_WHY = ("an EBP frame comes from _alloca, a stack aligned beyond 4 (`and es
 # The classes of what is left after forcing (residual(); --json `residual.class`: the first that applies, in this
 # order): frame size and frame kind (decided before allocation), instructions on one side only (icount), block layout
 # (jumps to other targets), issue order, register reads, displacements or immediates, alignment pads.
-RESIDUAL_CLASSES = ("frame", "frame-kind", "icount", "layout", "order", "register", "fields", "pad")
+RESIDUAL_CLASSES = ("frame", "frame-kind", "icount", "layout", "order", "register", "slot", "fields", "pad")
 
 
 def rest_kinds(ours, orig, fname=None):
@@ -1012,9 +1012,17 @@ def residual_class(ours, orig):
     cls = [c for c, _ in ks]
     try:
         if not tsweep.rdiff(ours, orig) and "register" not in cls:
-            cls.append("register")
-            ks.append(("register", "registers only (rdiff 0): the same instructions, other registers: a reg or "
-                       "scratch choice not forced or refused (the lines above), or an XMM scratch (not forced)"))
+            # rdiff masks registers and frame slots alike: the same registers everywhere (regdiff 0) leaves the slots
+            if not tsweep.regdiff(ours, orig):
+                cls.append("slot")
+                ks.append(("slot", "frame slots only (rdiff 0, regdiff 0): the same instructions and registers, other "
+                           "[esp+N] / [ebp+N] offsets: elements paired or ordered another way: `slotwant.py SRC --func F "
+                           "--asm-vs ORIG` (its wants; `--emit-c2force` writes them as cjoin / csplit lines), "
+                           "`--derive slot,colour`"))
+            else:
+                cls.append("register")
+                ks.append(("register", "registers only (rdiff 0): the same instructions, other registers: a reg or "
+                           "scratch choice not forced or refused (the lines above), or an XMM scratch (not forced)"))
     except Exception:
         pass
     first = min(cls, key=RESIDUAL_CLASSES.index) if cls else "other"
