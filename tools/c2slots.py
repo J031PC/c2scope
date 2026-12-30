@@ -1098,7 +1098,10 @@ def attach_listing(F, syms):
         else:
             t = "tv%d" % (e.get("key") or -1)
             cands = [t] if t in syms else []
-        pick = [n for n in cands if syms[n]["off"] == offs.get(i)] or ([cands[0]] if len(cands) == 1 else [])
+        # several locals of one name (`_q$113435`, `_q$113440`, ..): the listing's number is the element's tnum.
+        # Only then the final offset (elements of one colour share it) or a single candidate
+        exact = [n for n in cands if e.get("tnum") is not None and n.split("$")[-1] == str(e["tnum"]) and "$" in n[1:]]
+        pick = exact or [n for n in cands if syms[n]["off"] == offs.get(i)] or ([cands[0]] if len(cands) == 1 else [])
         if pick:
             n = pick[0]
             used.add(n)

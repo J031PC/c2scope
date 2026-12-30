@@ -763,9 +763,21 @@ def lever_share(src, body, dx, dy):
     for st, en in uses_in(src, dy):
         for p in src.ident_at(dy.name, st, en):
             reps.append((st + p, dy.name, dx.name if len(dx.name) == len(dy.name) else dx.name))
-    if dx.block != B:
+    # another declaration of X's name at B's own level (C2086 if X's is written beside it): a plain one of the same
+    # type before both is reused; any other makes the edit one we cannot write here
+    one = re.sub(r"\s+", " ", tx).strip()
+    other = [(st, en) for st, en in src.statements(*B) if st not in (dx.st, dy.st) and re.match(
+        r"\s*[^;=(){}]*[\s*&]%s\s*(?:\[[^\]]*\])*\s*[;=(]" % re.escape(dx.name), src.m[st:en])
+        and src.m[st:en].split()[0] not in KEYWORDS]
+    reuse = [o for o in other if re.sub(r"\s+", " ", src.text[o[0]:o[1]]).strip() == one and o[0] < min(dx.st, dy.st)]
+    if other and (len(other) > 1 or not reuse):
+        return None
+    if reuse:
+        if dx.block != B or dx.st != reuse[0][0]:
+            reps.append((dx.st, tx, _blank(tx)))
+    elif dx.block != B:
         reps.append((dx.st, tx, _blank(tx)))
-        reps.append((B[0] + 1, "", " " + re.sub(r"\s+", " ", tx).strip()))
+        reps.append((B[0] + 1, "", " " + one))
     if any(len(new) != len(old) and "\n" in old for _, old, new in reps):
         return None
     ed = Edit("share:%s,%s" % (dx.name, dy.name), "one `%s` for both (L%d and L%d)" % (
@@ -876,6 +888,10 @@ def levers_for(src, body, s, model_rows, wants, focus, addr=None):
             da, db = decl(w.a), decl(w.b)
             if da and db and da.st != db.st:
                 add(lever_share(src, body, da, db) if da.st < db.st else lever_share(src, body, db, da), w.label(s))
+                for d in (da, db):                 # and each one's scope ended at its last use (their lifetimes apart)
+                    if scoped(w.a if d is da else w.b):
+                        add(lever_narrow(src, d), w.label(s))
+                        add(lever_narrow(src, d, late=True), w.label(s))
     for i in sorted(focus, key=lambda i: -E[i]["size"]):
         d = decl(i) if scoped(i) else None
         if d:
@@ -1084,7 +1100,7 @@ def main(argv=None):
     if a.no_verify or not lev:
         return 0
 
-    lev = lev[:a.max_compiles]
+    rest, lev = lev[a.max_compiles:], lev[:a.max_compiles]
     km0 = keymap(s)
     results = [None] * len(lev)
 
@@ -1105,6 +1121,23 @@ def main(argv=None):
                 results[k] = (None, "error: %s" % e)
             v, err = results[k]
             sys.stderr.write("  compiled [%d] %s%s\n" % (k, lev[k][0].name, "" if v else ": " + err[:100]))
+    # a lever that does not compile gives its place to the next one past --max-compiles
+    bad = sum(1 for r_ in results if r_[0] is None)
+    if bad and rest:
+        k0 = len(lev)
+        lev += rest[:bad]
+        results += [None] * (len(lev) - k0)
+        with cf.ThreadPoolExecutor(max(1, a.jobs)) as ex:
+            futs = {ex.submit(job, k): k for k in range(k0, len(lev))}
+            for f in cf.as_completed(futs):
+                k = futs[f]
+                try:
+                    results[k] = f.result()
+                except Exception as e:
+                    results[k] = (None, "error: %s" % e)
+                v, err = results[k]
+                sys.stderr.write("  compiled [%d] %s%s (in place of one that did not compile)\n" % (
+                    k, lev[k][0].name, "" if v else ": " + err[:100]))
 
     print("\n## verified (each lever compiled with the slots trace)")
     table = []

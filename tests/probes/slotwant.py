@@ -30,6 +30,20 @@ def slotwant_offline_tests():
     check("slotwant lever share: b's declaration gone, its uses renamed to a (a already in the enclosing block)",
           (out.count("char b[64]"), "ext(a);\n        g += a[1];" in out, out.split("\n")[6].strip()),
           (0, True, "char a[64];"))
+    src3 = SW.Source(os.path.join(D, "samename.cpp"))
+    b3 = src3.body(5)
+    d1, d2 = SW.find_decl(src3, b3, "q", 9), SW.find_decl(src3, b3, "q", 12)
+    out = SW.lever_share(src3, b3, d1, d2).apply(src3.text)
+    check("slotwant lever share: the enclosing block already declares that name and type: it is reused, no second "
+          "declaration is written (C2086)", (src3.line_of(d1.st), src3.line_of(d2.st), out.count("char q[16];"),
+                                             out.split("\n")[5].strip()), (8, 11, 1, "char q[16];"))
+    import c2slots as CS
+    sy = lambda off: dict(off=off, size=16, refs=1, line=1)
+    got = CS.attach_listing(dict(cols=[dict(c=0, members=[(1, -140), (2, -140), (3, -112)])], params=[], elems={
+        1: dict(name="_q", key=5, tnum=300), 2: dict(name="_q", key=6, tnum=100), 3: dict(name="_q", key=7, tnum=200)}),
+        {"_q$100": sy(-140), "_q$200": sy(-112), "_q$300": sy(-140)})
+    check("c2slots: several locals of one name are paired with the listing's names by number (the element's tnum), "
+          "not by order", {i: L["lname"] for i, L in got.items()}, {1: "_q$300", 2: "_q$100", 3: "_q$200"})
     src2 = SW.Source(os.path.join(D, "size.cpp"))
     b2 = src2.body(9)
     dh = SW.find_decl(src2, b2, "h", 13)
