@@ -83,7 +83,8 @@ BUILD = {"14.00": dict(sbv=SBV_14, gs3=True, cap_note="FUNC+0x48")}
 # argarea the final frame offset is packed + the outgoing-argument area (role `frame`, x64)
 # sym     the SYM field template (SYM9)   sorted  field names of the `sorted` role   gsbit  /GS bit in its gsopt
 # gs_join_probe  the gs_join hook is a probe whose first spec is the level (x86: StkGSBufferLevel's exit eax)
-RULES = dict(tround=4, undo=True, up=False, palign=False, capdef=4, argarea=False, malign_def=False)
+RULES = dict(tround=4, undo=True, up=False, palign=False, capdef=4, argarea=False, malign_def=False,
+             size_over_80=False, sort="qsort")
 
 
 # TryEbpAdjust's inputs (frame.md 4.9; ebp_adjust below), appended to the `sorted` hook (after TryEbpAdjust, before
@@ -141,7 +142,10 @@ def build_info():
     hooks = _add_adj_hooks(c2build.name(), hooks, roles)
     return dict(name=c2build.name(), hooks=hooks, roles=roles, sbv=s["sbv"], v13=s.get("v13", False),
                 sym=s.get("sym", SYM9), sorted=s.get("sorted"), gsbit=s.get("gsbit"), gs_join_probe=s.get("gs_join_probe"),
-                besp=s.get("besp", False), dbl8=s.get("dbl8", "0"), rules={k: s.get(k, v) for k, v in RULES.items()})
+                besp=s.get("besp", False), dbl8=s.get("dbl8", "0"),
+                regsym_stride=s.get("regsym_stride", 0x64),
+                alloca_bits=s.get("alloca_bits", [0x1000, 0x100]),
+                rules={k: s.get(k, v) for k, v in RULES.items()})
 
 
 def expand(h, sbv, sym=SYM9):
@@ -170,11 +174,15 @@ def s32(x):
 def lod_bits(nodes, sbv):
     """(set of element indices, False or the last element index covered when the set has more than 12 nodes)."""
     out, trunc, last = set(), False, -1
+    nxt_first = sbv["bits"] == 64 and sbv.get("next") == 0
     for k, n in enumerate(nodes):
-        if not isinstance(n, list) or n[0] is None:
+        if not isinstance(n, list) or n[1 if nxt_first else 0] is None:
             break
         if sbv["bits"] == 64:
-            base, lo, hi, nxt = n
+            if nxt_first:
+                nxt, base, lo, hi = n
+            else:
+                base, lo, hi, nxt = n
             bits = (lo or 0) | (hi or 0) << 32
         else:
             base, nxt, bits = n
@@ -233,10 +241,12 @@ def parse(log, info):
         if role == "frame":
             if v[0] == F["name"] and F["frame"] is None:
                 F["frame"] = dict(A=s32(v[1]), F=s32(v[2]), pushed=s32(v[3]), B=s32(v[4]))
-                if len(v) >= 12:     # + FUNC+0x74 / +0x78 (frame registers of locals / params), RegSym[5] = rsp, the
-                    rsp = (v[7] + 5 * 0x64) & 0xffffffff        # dynamic-alignment bit and cap, FUNC+0xe4 / +0xe8
+                if len(v) >= 12:     # + frame registers of locals / params, RegSym[5] = rsp, dynamic-alignment bit & cap, alloca bits
+                    stride = info.get("regsym_stride", 0x64)
+                    ab0, ab1 = info.get("alloca_bits", (0x1000, 0x100))
+                    rsp = (v[7] + 5 * stride) & 0xffffffff
                     F["frame"].update(lrsp=v[5] == rsp, prsp=v[6] == rsp, dyn=v[8] & 1, cap=v[9],
-                                      alloca=bool(v[10] & 0x1000 or v[11] & 0x100))
+                                      alloca=bool(v[10] & ab0 or v[11] & ab1))
             continue
         if role == "fend":
             if v[0] == F["name"] and F["frame"] is not None and "Fend" not in F["frame"]:
@@ -442,7 +452,10 @@ class Model:
         created = list(cols)
         sort = T > 0x80 or bool(fn.get("gs")) or bool(fn.get("gscopies") and not fn.get("v13"))
         if sort:
-            self._qsort(cols, nfixed, len(cols) - 1, bool(fn.get("ebp")))
+            if fn.get("sort") == "stdsort":
+                cols[nfixed:] = self._stdsort(cols[nfixed:], bool(fn.get("ebp")))
+            else:
+                self._qsort(cols, nfixed, len(cols) - 1, bool(fn.get("ebp")))
         offs, bases = {}, []
         alloc = fn.get("alloc") or 0
         idxs = range(len(cols)) if fn.get("ebp") or fn.get("up") else range(len(cols) - 1, -1, -1)
@@ -479,7 +492,7 @@ class Model:
         x, fn = self.e[E], self.fn
         for c in range(len(cols) - 1, npar - 1, -1):
             C = cols[c]
-            if x["size"] > 2 * C["size"]:
+            if x["size"] > 2 * C["size"] and not (fn.get("size_over_80") and x["size"] > 0x80 and C["size"] > 0x80):
                 tries.append((c, "size"))
                 continue
             m = self._cf(E, C)
@@ -527,6 +540,114 @@ class Model:
             a[lo], a[last] = a[last], a[lo]
             self._qsort(a, lo, last - 1, d)
             lo = last + 1
+
+    def _stdsort(self, items, d):
+        """MSVC STL std::sort (insertion sort up to 32, median-guess three-way partition above)."""
+        a = list(items)
+
+        def less(x, y):
+            if x["gs"] != y["gs"]:
+                return x["gs"] > y["gs"] if d else x["gs"] < y["gs"]
+            return 1000 * x["uses"] // x["size"] > 1000 * y["uses"] // y["size"]
+
+        def sw(i, j):
+            a[i], a[j] = a[j], a[i]
+
+        def pred(i, j):
+            return less(a[i], a[j])
+
+        def med3(f, mi, l):
+            if pred(mi, f):
+                sw(mi, f)
+            if pred(l, mi):
+                sw(l, mi)
+                if pred(mi, f):
+                    sw(mi, f)
+
+        def part(f, l):
+            mi = f + (l - f) // 2
+            e = l - 1
+            c = e - f
+            if c > 40:
+                s = (c + 1) >> 3
+                t = s * 2
+                med3(f, f + s, f + t)
+                med3(mi - s, mi, mi + s)
+                med3(e - t, e - s, e)
+                med3(f + s, mi, e - s)
+            else:
+                med3(f, mi, e)
+            pf, pl = mi, mi + 1
+            while f < pf and not pred(pf - 1, pf) and not pred(pf, pf - 1):
+                pf -= 1
+            while pl < l and not pred(pl, pf) and not pred(pf, pl):
+                pl += 1
+            gf, gl = pl, pf
+            while True:
+                while gf < l:
+                    if pred(pf, gf):
+                        pass
+                    elif pred(gf, pf):
+                        break
+                    else:
+                        if pl != gf:
+                            sw(pl, gf)
+                        pl += 1
+                    gf += 1
+                while f < gl:
+                    if pred(gl - 1, pf):
+                        pass
+                    elif pred(pf, gl - 1):
+                        break
+                    else:
+                        pf -= 1
+                        if pf != gl - 1:
+                            sw(pf, gl - 1)
+                    gl -= 1
+                if gl == f and gf == l:
+                    return pf, pl
+                if gl == f:
+                    if pl != gf:
+                        sw(pf, pl)
+                    pl += 1
+                    sw(pf, gf)
+                    pf += 1
+                    gf += 1
+                elif gf == l:
+                    gl -= 1
+                    pf -= 1
+                    if gl != pf:
+                        sw(gl, pf)
+                    pl -= 1
+                    sw(pf, pl)
+                else:
+                    gl -= 1
+                    sw(gf, gl)
+                    gf += 1
+
+        def ins(f, l):
+            for i in range(f + 1, l):
+                j = i
+                while j > f and pred(j, j - 1):
+                    sw(j, j - 1)
+                    j -= 1
+
+        def sort(f, l, ideal):
+            while l - f > 32:
+                if ideal <= 0:
+                    raise RuntimeError("c2slots: std::sort heap fallback not modelled")
+                x, y = part(f, l)
+                ideal = (ideal >> 1) + (ideal >> 2)
+                if x - f < l - y:
+                    sort(f, x, ideal)
+                    f = y
+                else:
+                    sort(y, l, ideal)
+                    l = x
+            ins(f, l)
+
+        sort(0, len(a), len(a))
+        return a
 
     @staticmethod
     def _allotemp_up(alloc, size, align):
@@ -811,7 +932,9 @@ def infer(F, elems, S, info):
             for kind, c, csz in r["tries"]:
                 if r["res"] and (kind == r["res"][0] or kind == "c") and c == r["res"][1]:
                     continue
-                if csz is not None and x["size"] > (csz if kind == "p" else 2 * csz):
+                if csz is not None and x["size"] > (csz if kind == "p" else 2 * csz) and \
+                        not (kind != "p" and (info.get("rules") or RULES).get("size_over_80") and
+                             x["size"] > 0x80 and csz > 0x80):
                     continue
                 if kind == "p" and gsfunc and not info["v13"]:
                     continue

@@ -84,27 +84,14 @@ NAPP, NRNG, NBLK, NTUP = 400, 64, 640, 4000   # appearances and ranges read per 
 AVAIL_REGS_X86 = list(range(1, 9)) + list(range(189, 205))
 PREFWIN_REGS_X86 = list(range(1, 9)) + list(range(85, 93))
 
-# cl 19.38 x64 (VS 2022 17.8): NCOLLIFETIME is 0x88 bytes (flags +0x78, prio +0x74, first +0x6c, last +0x70,
-# tied +0x64, prefwin +0x68), SYM regnum is +4, SYM anti-pref is +0x48 (pointing to static globals 0x10a5f3f8 /
-# 0x10a5f404 / 0x10a5f410), blockInfo is 0x7c bytes (31 dwords, zone depth at +0x74 = dword 29), and TLS f6xx
-# words sit 0x7f0 lower (eeXX). Register numbers: rax..r15 1..16, zmm0..15 120..135, ymm0..15 152..167,
-# xmm0..15 200..215, fxmm0l..15l 360..375, fxmm0s..15s 392..407.
-# 19.38 x64 (VS 2022 17.8) --il, --cov and --dpa probes (recovered from c2.dll 19.38.33145 disassembly)
-FN_FLAGS_1938 = ",ecx>0xfc"
-PRE_HOOK_1938 = "10228790=td3f0>0>0>0xc$,td3f0>0>8>0>0x1c%"
-REGSET_HOOK_1938 = "10227e4b=ebp>-0x20,ebp>-0x14,edi>0x20>0*16:4:8:0,edi>0x20>0*16:12:12:0"
-PERFUNC_HOOK_1938 = "101dd7c5=ecx>0xfc,ecx>0x100,t115b8>0,tff7c>0"
-COVREG_HOOK_1938 = ("102a0814=ecx,ebp>-0x18>4,ebp>-0x88,ebp>-0x54*%d:16:20,ebp>-0x54*%d:24:28,ebp>-0x54*%d:8:12"
-                    % (NCLU, NCLU, NCLU))
-COVBEST_HOOK_1938 = "102a1336=ecx,ebp>-0x18>4,edx>0x10,edx>0x14,edx>0x18,edx>0x1c"
-SEPARATE_HOOK_1938 = "1032cc6f=s2,edx>0x24,edx>0x28,tee78>0#%d" % (6 * NSEP)
-MINKEPT_HOOK_1938 = "1032cca4=eax*%d" % NSEP
-MINREST_HOOK_1938 = "1032cd4c=esi*%d" % NSEP
-DPA_HOOKS_1938 = ["102260ae=esi", "102261e0=esi>4", "10226360=esi>4,eax", "102263a4=esi>4", "10439d35=esi>4"]
+# cl 19.29 / 19.38 x64 per-build NColor configs live under `ncol` in tools/c2builds/<build>.json.
+# 19.38's FUNC flag bit positions are unverified, so its table sets `translate_func_flags: false`.
+_BYNAME_CACHE = {}
 
-AVAIL_REGS_1938 = list(range(1, 17)) + list(range(360, 376)) + list(range(392, 408))
-PREFWIN_REGS_1938 = list(range(1, 17)) + list(range(120, 136))
-ANTI_1938_RVA = [0xa5f3f8, 0xa5f404, 0xa5f410]
+
+def ncol_cfg():
+    """The selected build's `ncol` config dict from tools/c2builds/<build>.json (19.29, 19.38), or None."""
+    return c2build.get("ncol")
 
 
 def is_x86():
@@ -112,13 +99,40 @@ def is_x86():
     return c2build.get("arch") == "x86" and "ncol" in (c2build.get("hooks") or {})
 
 
+def is_modern_x64():
+    """The selected build uses the table-driven 19.29/19.38 x64 NColor layout."""
+    return bool(ncol_cfg())
+
+
 def is_1938():
     """The selected build is cl 19.38 x64 (VS 2022 17.8)."""
     return c2build.name().startswith("19.38")
 
 
-def _norm_1938_reg(n):
-    """Map a 19.38 register number to 17.00's canonical x64 numbering for ncolsim (Python and Rust)."""
+def _byname_map(build_name=None):
+    """Map build_name's register numbers to 17.00.61030-x64 canonical numbers by register name (zmmN[h] -> ymmN[h])."""
+    bn = build_name or c2build.name()
+    if bn in _BYNAME_CACHE:
+        return _BYNAME_CACHE[bn]
+    import json
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2builds")
+    with open(os.path.join(d, "17.00.61030-x64.json"), encoding="utf-8") as f:
+        rn17 = json.load(f).get("regnames") or {}
+    old = {nm: int(k) for k, nm in rn17.items()}
+    with open(os.path.join(d, bn + ".json"), encoding="utf-8") as f:
+        rn = json.load(f).get("regnames") or {}
+    out = {}
+    for k, nm in rn.items():
+        m = re.match(r"^zmm(\d+)(h?)$", nm)
+        nm2 = "ymm%s%s" % m.groups() if m else nm
+        if nm2 in old:
+            out[int(k)] = old[nm2]
+    _BYNAME_CACHE[bn] = out
+    return out
+
+
+def _norm_ranges_1938(n):
+    """Map a 19.38 register number to 17.00's canonical x64 numbering by PR 38's range table."""
     if n is None:
         return None
     if 1 <= n <= 64:
@@ -136,14 +150,25 @@ def _norm_1938_reg(n):
     return n
 
 
-def _norm_1938_bv(u):
-    """Repack a 19.38 SparseBitVector node [next, base, lo, hi] into 17.00's [base, lo, hi, 0] numbering."""
+def _norm_reg(n):
+    """Translate a modern build's register number to 17.00's canonical x64 numbering (unmapped -> None)."""
+    cfg = ncol_cfg()
+    if not cfg or n is None:
+        return n
+    if cfg.get("reg_norm") == "byname":
+        if 1 <= n <= 64:
+            return n
+        return _byname_map().get(n)
+    return _norm_ranges_1938(n)
+
+
+def _norm_bv(u):
+    """Repack a modern [next, base, lo, hi] SparseBitVector node into 17.00's [base, lo, hi, 0] numbering."""
     if not u or len(u) < 4:
         return u
     base, lo, hi = u[1], u[2], u[3]
     m = (lo & 0xffffffff) | ((hi & 0xffffffff) << 32)
-    nums = [_norm_1938_reg(base + i) for i in range(64) if (m >> i) & 1]
-    nums = [x for x in nums if x is not None]
+    nums = [x for x in (_norm_reg(base + i) for i in range(64) if (m >> i) & 1) if x is not None]
     if not nums:
         return [0, 0, 0, 0]
     nb = nums[0] & ~63
@@ -152,6 +177,28 @@ def _norm_1938_bv(u):
         if nb <= x < nb + 64:
             nm |= 1 << (x - nb)
     return [nb, nm & 0xffffffff, (nm >> 32) & 0xffffffff, 0]
+
+
+def _norm_1938_reg(n):
+    """Compatibility wrapper for PR 38 callers/tests."""
+    return _norm_ranges_1938(n) if is_1938() else _norm_reg(n)
+
+
+def _norm_1938_bv(u):
+    """Compatibility wrapper for PR 38 callers/tests."""
+    return _norm_bv(u)
+
+
+def _translate_func_flag_word(val, word):
+    """Translate modern FUNC flag bits to 17.00's layout when configured (19.29 only; 19.38 is unverified)."""
+    cfg = ncol_cfg()
+    if val is None or not cfg or not cfg.get("translate_func_flags"):
+        return val
+    if word == "e4":
+        return (val & ~0x80) | (0x80 if (val & 0x2000) else 0)
+    if word == "e8":
+        return val & ~0x1000
+    return val
 
 
 def tls(off):
@@ -166,13 +213,15 @@ def tls(off):
 def avail_regs():
     if is_x86():
         return AVAIL_REGS_X86
-    return AVAIL_REGS_1938 if is_1938() else AVAIL_REGS
+    cfg = ncol_cfg()
+    return cfg["avail_regs"] if cfg else AVAIL_REGS
 
 
 def prefwin_regs():
     if is_x86():
         return PREFWIN_REGS_X86
-    return PREFWIN_REGS_1938 if is_1938() else PREFWIN_REGS
+    cfg = ncol_cfg()
+    return cfg["prefwin_regs"] if cfg else PREFWIN_REGS
 
 
 def state_export_specs():
@@ -180,8 +229,8 @@ def state_export_specs():
     windows, the anti-preference sets (x64: TLS+0x119c8 / cc / d0, r12 / rbp, r13 / all three; x86: TLS+0x113cc, ebp)."""
     sp = ["t%x>0>%d*%d" % (tls(0xf65c), 4 * r, NAVAIL) for r in avail_regs()]
     sp += ["t%x>0>%d*%d" % (tls(0xf6a0), 4 * r, NAVAIL) for r in prefwin_regs()]
-    if is_1938():
-        return sp               # anti-preference sets are static globals ANTI_1938 (attached in parse_all)
+    if is_modern_x64():
+        return sp               # anti-preference sets are static globals in cfg["anti_rva"] (attached in parse_all)
     sp += ["t113cc>0"] if is_x86() else ["t119c8>0", "t119cc>0", "t119d0>0"]
     return sp
 
@@ -193,11 +242,13 @@ def curfunc():
 
 def why_specs():
     """Extra entry specs of the candidate hook: the appearance list (tup#s) and the range list (begin, end)."""
-    if is_1938():
+    cfg = ncol_cfg()
+    if cfg:
+        lt, lp = cfg["l_tied"], cfg["l_prefwin"]
         return ["ecx>0x1c*%d:4" % NAPP, "ecx>0x10*%d" % NRNG,
-                "ecx>0x68>8", "ecx>0x68>0xc", "ecx>0x64>4",   # prefwin; tied physreg (SYM+4)
+                "ecx>0x%x>8" % lp, "ecx>0x%x>0xc" % lp, "ecx>0x%x>4" % lt,
                 "ecx>4>0x48",                                  # anti-preference set (SYM+0x48)
-                "ecx", "t%x>0" % tls(0xf640),                  # record and lifetimes array (stride 0x88)
+                "ecx", "t%x>0" % tls(0xf640),                  # record and lifetimes array
                 "ecx>4"]                                       # SYM
     return ["ecx>0x1c*%d:4" % NAPP, "ecx>0x10*%d" % NRNG,
             "ecx>0x3c>8", "ecx>0x3c>0xc", "ecx>0x38>0x20",   # its own preference window; the tied physreg
@@ -228,8 +279,8 @@ def hooks():
             sys.exit("c2ncol: build %s has no internal NColor candidate-loop hooks (35 internal ncolor.obj functions "
                      "are static/internal linkage with no public PDB symbols; use `c2trace.py il --c2 %s --at "
                      "@NColor@4,@dop2_CodegenUpdate@4` for pass-level NColor IL diffs)" % (b, c2build.cli_name()))
-        sys.exit("c2ncol: the selected c2 build (%s) has no NColor hooks (cl 17.00.61030 or 19.38: --c2 17.00, "
-                 "17.00-x86, or 19.38)" % b)
+        sys.exit("c2ncol: the selected c2 build (%s) has no NColor hooks (cl 17.00.61030, 19.29, or 19.38: --c2 17.00, "
+                 "17.00-x86, 19.29, or 19.38)" % b)
     return c2build.hooks("ncol", None)
 
 
@@ -325,7 +376,7 @@ def parse_all(text, fn_flags=False, absent0=None):
             if pd:
                 c["fn"].update(pd)       # this function's phase-3 data, buffered above
             if fn_flags and len(v) > 1 and v[-1] not in ("?", ""):
-                c["fn"]["fflags"] = hx(v[-1])          # FUNC+0xe4 at NColor's entry (FN_FLAGS, the last spec)
+                c["fn"]["fflags"] = _translate_func_flag_word(hx(v[-1]), "e4")
             c["cur"] = None
             fns.append(c["fn"])
             continue
@@ -337,7 +388,12 @@ def parse_all(text, fn_flags=False, absent0=None):
         if kind == PERFUNC:                # --il: NColMdPerFuncInit's inputs (PERFUNC_HOOK)
             g = lambda x: hx(x) if x not in ("?", "") else None
             if len(v) >= 4:
-                rec["perfunc"] = dict(e4=g(v[0]), e8=g(v[1]), rbpscore=g(v[2]), m1073c=g(v[3]))
+                rec["perfunc"] = dict(
+                    e4=_translate_func_flag_word(g(v[0]), "e4"),
+                    e8=_translate_func_flag_word(g(v[1]), "e8"),
+                    rbpscore=g(v[2]),
+                    m1073c=g(v[3]),
+                )
             continue
         if kind in (COVREG, COVBEST, SEPARATE) and cur is not None:     # --cov
             g = lambda x: hx(x) if x not in ("?", "") else None
@@ -346,10 +402,10 @@ def parse_all(text, fn_flags=False, absent0=None):
             if kind == COVREG and len(v) >= 6:
                 cl = [dict(begin=b, end=e, benefit=bn, cost=co, blocks=bl) for (b, e), (bn, co), bl in
                       zip(pairs(v[3]), pairs(v[4]), pairs(v[5]))]
-                rg_ = _norm_1938_reg(g(v[1])) if is_1938() else g(v[1])
+                rg_ = _norm_reg(g(v[1]))
                 cur.setdefault("cov", []).append(dict(reg=rg_, score=g(v[0]), best=g(v[2]), clusters=cl))
             elif kind == COVBEST and len(v) >= 6:
-                rg_ = _norm_1938_reg(g(v[1])) if is_1938() else g(v[1])
+                rg_ = _norm_reg(g(v[1]))
                 cur.setdefault("covbest", []).append(dict(score=g(v[0]), reg=rg_, begin=g(v[2]), end=g(v[3]),
                                                           benefit=g(v[4]), cost=g(v[5])))
             elif kind == SEPARATE and len(v) >= 4:
@@ -365,8 +421,8 @@ def parse_all(text, fn_flags=False, absent0=None):
             g = lambda x: hx(x) if x not in ("?", "") else None
             tag = ("try", "cover", "C", "B", "A")[kind - DPA_TRY]
             vals = [g(x) for x in v]
-            if is_1938() and vals:
-                vals[0] = _norm_1938_reg(vals[0])
+            if is_modern_x64() and vals:
+                vals[0] = _norm_reg(vals[0])
             cur.setdefault("dpa", []).append([tag] + vals)
             continue
         if kind == REGSET:                 # --il: a REGSET leaf's registers (NColBuildInfo, before il_pre)
@@ -376,8 +432,8 @@ def parse_all(text, fn_flags=False, absent0=None):
                 for k in range(min(len(lo), len(hi)) // 2):
                     base, m = lo[2 * k], lo[2 * k + 1] | hi[2 * k] << 32
                     regs += [base + i for i in range(64) if m >> i & 1]
-                if is_1938():
-                    regs = [_norm_1938_reg(r) for r in regs]
+                if is_modern_x64():
+                    regs = [q for q in map(_norm_reg, regs) if q is not None]
                 rec.setdefault("regsets", []).append(dict(tup=v[0], n=hx(v[1]), regs=regs))
             continue
         if kind == CAND:
@@ -388,61 +444,72 @@ def parse_all(text, fn_flags=False, absent0=None):
                 rg = arr(v[7])
                 cur["ranges"] = [(rg[2 * k], rg[2 * k + 1]) for k in range(len(rg) // 2)]
                 if len(v) >= 11:
+                    cfg = ncol_cfg()
                     g = lambda x: int(x, 16) if x not in ("?", "") else None
                     cur["prefwin"] = (g(v[8]), g(v[9])) if g(v[8]) is not None else None
-                    cur["tied"] = _norm_1938_reg(g(v[10])) if is_1938() else g(v[10])
+                    cur["tied"] = _norm_reg(g(v[10]))
                     cur["anti"] = g(v[11]) if len(v) > 11 else None
                     if len(v) > 13 and g(v[12]) is not None and g(v[13]):
-                        cur["index"] = (g(v[12]) - g(v[13])) // (0x88 if is_1938() else 0x5c)
+                        cur["index"] = (g(v[12]) - g(v[13])) // (cfg["l_stride"] if cfg else 0x5c)
                     if len(v) > 14 and g(v[14]) is not None:
                         cur["sym"] = g(v[14])
             rec["cands"].append(cur)
             c["cur"] = cur
         elif kind == PREF and cur is not None:
             x = arr(v[0]) if v and v[0].startswith("[") else []
-            pairs_ = [(_norm_1938_reg(x[2 * k]) if is_1938() else x[2 * k], x[2 * k + 1])
-                      for k in range(len(x) // 2)]
+            if is_modern_x64():
+                pairs_ = [(kr, x[2 * k + 1]) for k in range(len(x) // 2)
+                          for kr in (_norm_reg(x[2 * k]),) if kr is not None]
+            else:
+                pairs_ = [(x[2 * k], x[2 * k + 1]) for k in range(len(x) // 2)]
             cur.setdefault("prefs", []).append(pairs_)
             if len(v) > 1 and v[1] != "?":
                 cur.setdefault("anti_r", []).append(hx(v[1]))
             if len(v) > 2 and v[2].startswith("["):
                 u = [int(x, 16) if x != "?" else 0 for x in v[2].strip("[]").split()]
-                cur.setdefault("useable", []).append(_norm_1938_bv(u) if is_1938() else u)
+                cur.setdefault("useable", []).append(_norm_bv(u) if is_modern_x64() else u)
         elif kind == FIRST and cur is not None:
             cur["choices"].append(unq(v[0]))
         elif kind == STORE and cur is not None:
             cur["regions"].append(dict(reg=unq(v[0]), first=hx(v[1]), last=hx(v[2]), benefit=v[3]))
         elif kind == STATE:
+            cfg = ncol_cfg()
             raw_info = arr(v[4])
-            if is_1938():
-                # 19.38 blockInfo is 0x7c bytes (31 dwords, zone depth at +0x74 = dword 29); pack into 17.00's
-                # 13-dword layout (depth at dword 11) so prio_terms, ncolsim.py and c2scope ncolsim all match.
-                nb = len(raw_info) // 31
+            if cfg:
+                bdw = cfg["block_dwords"]
+                # Pack blockInfo (depth at dword bdw - 2) into 17.00's 13-dword layout (depth at dword 11).
+                nb = len(raw_info) // bdw
                 info = [0] * (13 * nb)
                 for b in range(nb):
-                    info[b * 13 + 11] = raw_info[b * 31 + 29]
+                    info[b * 13 + 11] = raw_info[b * bdw + (bdw - 2)]
             else:
                 info = raw_info
             st = dict(maxlive=hx(v[0]), ntup=hx(v[1]), live=arr(v[2]), blk=arr(v[3]), info=info, speed=hx(v[5]))
-            ar, pr, nanti = avail_regs(), prefwin_regs(), (0 if is_1938() else (1 if is_x86() else 3))
+            ar, pr, nanti = avail_regs(), prefwin_regs(), (0 if cfg else (1 if is_x86() else 3))
             if len(v) >= 6 + len(ar):
                 st["avail"], st["prefwin"] = {}, {}
                 for r, t in zip(ar, v[6:6 + len(ar)]):
                     x = arr(t) if t.startswith("[") else []
-                    kr = _norm_1938_reg(r) if is_1938() else r
-                    st["avail"][kr] = [(x[2 * k], x[2 * k + 1]) for k in range(len(x) // 2)]
+                    kr = _norm_reg(r)
+                    if kr is not None:
+                        st["avail"][kr] = [(x[2 * k], x[2 * k + 1]) for k in range(len(x) // 2)]
                 np_ = 6 + len(ar)
                 for r, t in zip(pr, v[np_:np_ + len(pr)]):
                     x = arr(t) if t.startswith("[") else []
-                    kr = _norm_1938_reg(r) if is_1938() else r
+                    kr = _norm_reg(r)
+                    if kr is None:
+                        continue
                     vals = [(x[2 * k], x[2 * k + 1]) for k in range(len(x) // 2)]
                     if vals or kr not in st["prefwin"]:
                         st["prefwin"][kr] = vals
                 na = np_ + len(pr)
-                if is_1938():
-                    st["anti"] = [c2base + rva for rva in ANTI_1938_RVA]
+                if cfg:
+                    st["anti"] = [c2base + rva for rva in cfg["anti_rva"]]
                 elif len(v) >= na + nanti:
                     st["anti"] = [hx(x) if x != "?" else None for x in v[na:na + nanti]]
+            elif len(v) == 7 and v[6].startswith("["):
+                x = arr(v[6])
+                st["rbp_avail"] = [(x[2 * k], x[2 * k + 1]) for k in range(len(x) // 2)]
             rec["state"] = st
             ilrec[th] = rec       # --il: the IL as NColDoLiveness numbered it follows (T lines)
         elif kind == GIVEBACK:
@@ -580,8 +647,9 @@ def absent_rows(rec):
             c = carrier(nm)
             if c:
                 why += "; its value lives in %s" % c
-        elif any(f & (0x40 if is_1938() else 0x100) for f in e["flags"]):
-            why = "volatile (leaf flag %s): GrgIdentifyCandidates leaves it in memory" % ("0x40" if is_1938() else "0x100")
+        elif any(f & ((ncol_cfg() or {}).get("vol_flag", 0x100)) for f in e["flags"]):
+            vf = (ncol_cfg() or {}).get("vol_flag", 0x100)
+            why = "volatile (leaf flag 0x%x): GrgIdentifyCandidates leaves it in memory" % vf
         elif e["sym"] not in ctype:
             why = "its type is not enregisterable (TyMdCanEnReg refused it)"
         elif k == 0xa:
@@ -619,8 +687,35 @@ def absent_rows(rec):
     return out
 
 
+_REG_FAM_MAP = {
+    "rax": "rax", "eax": "rax", "ax": "rax", "al": "rax", "ah": "rax",
+    "rbx": "rbx", "ebx": "rbx", "bx": "rbx", "bl": "rbx", "bh": "rbx",
+    "rcx": "rcx", "ecx": "rcx", "cx": "rcx", "cl": "rcx", "ch": "rcx",
+    "rdx": "rdx", "edx": "rdx", "dx": "rdx", "dl": "rdx", "dh": "rdx",
+    "rsi": "rsi", "esi": "rsi", "si": "rsi", "sil": "rsi",
+    "rdi": "rdi", "edi": "rdi", "di": "rdi", "dil": "rdi",
+    "rbp": "rbp", "ebp": "rbp", "bp": "rbp", "bpl": "rbp",
+    "rsp": "rsp", "esp": "rsp", "sp": "rsp", "spl": "rsp",
+}
+
+
+def _reg_fam(name):
+    """Normalize x64 sub-register name (`ebx`, `ebp`, `r15d`) to its full register family (`rbx`, `rbp`, `r15`)."""
+    s = (name or "").lower()
+    if s in _REG_FAM_MAP:
+        return _REG_FAM_MAP[s]
+    m = re.fullmatch(r"(r(?:[89]|1[0-5]))[dwb]?", s)
+    if m:
+        return m.group(1)
+    m = re.fullmatch(r"[yz]mm(\d+)", s)
+    if m:
+        return "xmm" + m.group(1)
+    return s
+
+
 def report(cands, given, state=None, absent=None):
     out = []
+    given_fams = {_reg_fam(g) for g in (given or ())}
     w = max([len(c["name"]) for c in cands] + [9])
     for i, c in enumerate(cands):
         regs = ", ".join("%s %x..%x" % (r["reg"], r["first"], r["last"]) for r in c["regions"]) or "(no register)"
@@ -630,6 +725,9 @@ def report(cands, given, state=None, absent=None):
             notes.append("first choice %s" % ch[0])
         if len(c["regions"]) > 1:
             notes.append("split")
+        gb = [r["reg"] for r in c["regions"] if _reg_fam(r["reg"]) in given_fams]
+        if gb:
+            notes.append("given back by NColPostspill (not in %s)" % ", ".join(dict.fromkeys(gb)))
         out.append("%3d  %-*s  prio %-8s  %4x..%-4x -> %s%s" % (
             i, w, c["name"], "%d" % c["prio"] if c["prio"] is not None else "?", c["first"], c["last"], regs,
             "  ; " + ", ".join(notes) if notes else ""))
@@ -650,6 +748,19 @@ def report(cands, given, state=None, absent=None):
     if given:
         out.append("given back by NColPostspill: %s" % ", ".join(given))
     if state is not None:
+        if not is_x86():
+            rbp_fp = False
+            rbp_av = state["rbp_avail"] if "rbp_avail" in state else (state.get("avail") or {}).get(6)
+            if rbp_av == []:
+                rbp_fp = True
+            else:
+                # In NColor's useable bitvectors, integer base-0 words drop bit 6 (rbp) when rbp is the frame pointer.
+                int_u = [u for c in cands for u in (c.get("useable") or [])
+                         if len(u) >= 3 and u[0] == 0 and (u[1] & 0x0E)]
+                if int_u and all(not (u[1] & (1 << 6)) for u in int_u):
+                    rbp_fp = True
+            if rbp_fp:
+                out.append("rbp: frame pointer (reserved, unavailable for allocation)")
         out.append("max live %d (+4 = the per-appearance base); live per block: %s" % (
             state["maxlive"], " ".join("B%d:%d" % (b, n) for b, n in enumerate(state["live"][:max(state["blk"][:state["ntup"]] or [0]) + 1]))))
     return "\n".join(out) + "\n"
@@ -687,25 +798,28 @@ def main(argv):
     hk = list(hooks())
     absent0 = None
     if a.why or a.export or a.absent:
+        cfg = ncol_cfg()
         hk[CAND] += "," + ",".join(why_specs())
-        st = c2build.hooks("ncol_state", None) % dict(nblk=NBLK, ntup=NTUP, ninfo=(31 if is_1938() else 13) * NBLK)
+        st = c2build.hooks("ncol_state", None) % dict(nblk=NBLK, ntup=NTUP,
+                                                      ninfo=(cfg["block_dwords"] if cfg else 13) * NBLK)
         if a.export:
             st += "," + ",".join(state_export_specs())     # availability, preference windows, anti sets
             if a.il:          # the whole tuple stream (NColDoLiveness numbers every tuple from 1), raw words
                 st += ",t%s>0>8>0>0x1c%%" % curfunc()
-                os.environ.setdefault("C2TRACE_ILRAW", "15" if is_1938() else "12")
+                os.environ.setdefault("C2TRACE_ILRAW", str(cfg["ilraw"]) if cfg else "12")
                 os.environ.setdefault("C2TRACE_ILSYMW", "11")    # each leaf's symbol: +0xc root, +0x24 / +0x28
                 os.environ.setdefault("C2TRACE_ILPAS", "28")
         hk.append(st)
-        hk.append(c2build.hooks("ncol_fn", None) + ((FN_FLAGS_1938 if is_1938() else FN_FLAGS) if a.export and a.il else ""))
+        hk.append(c2build.hooks("ncol_fn", None) + ((cfg["fn_flags"] if cfg else FN_FLAGS) if a.export and a.il else ""))
         hk.append(c2build.hooks("ncol_pref", None))
-        if a.export and a.il and c2build.name() in ("17.00.61030-x64", "19.38.33145-x64"):
-            if is_1938():
-                hk += [PRE_HOOK_1938, REGSET_HOOK_1938, PERFUNC_HOOK_1938]
+        if a.export and a.il and (c2build.name() == "17.00.61030-x64" or cfg):
+            if cfg:
+                hk += [cfg["pre_hook"], cfg["regset_hook"], cfg["perfunc_hook"]]
                 if a.cov or a.dpa:
-                    hk += [COVREG_HOOK_1938, COVBEST_HOOK_1938, SEPARATE_HOOK_1938, MINKEPT_HOOK_1938, MINREST_HOOK_1938]
+                    hk += [cfg["covreg_hook"], cfg["covbest_hook"], cfg["separate_hook"],
+                           cfg["minkept_hook"], cfg["minrest_hook"]]
                 if a.dpa:
-                    hk += DPA_HOOKS_1938
+                    hk += cfg["dpa_hooks"]
             else:
                 hk.append(PRE_HOOK)
                 hk.append(REGSET_HOOK)
@@ -740,7 +854,7 @@ def main(argv):
         import json
         fns = [f for f in parse_all(text, fn_flags=a.il, absent0=absent0) if f["cands"]]
         if a.il:
-            if is_1938():
+            if is_modern_x64():
                 import ncolil
                 reg_alias = ncolil.canonical_reg_alias((c2build.get("regnames") or {}).values())
                 for f in fns:

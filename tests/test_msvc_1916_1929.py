@@ -96,9 +96,20 @@ class Msvc1916And1929Tests(unittest.TestCase):
             for force_flag in ("fqtls", "fwl17", "flim"):
                 self.assertNotIn(force_flag, dll)
 
-            # Unported 17.00 deep hooks / force / probes must stay absent
-            for forbidden_hook in ("ncol", "ncol_state", "ncol_pref", "slots", "symkeys", "constfold"):
+            # Unported 17.00 deep hooks / force / probes must stay absent (19.29 has ncol and slots ported)
+            forbidden = ("symkeys", "constfold") if ver.startswith("19.29") else \
+                ("ncol", "ncol_state", "ncol_pref", "slots", "symkeys", "constfold")
+            for forbidden_hook in forbidden:
                 self.assertNotIn(forbidden_hook, t["hooks"])
+            if ver.startswith("19.29"):
+                for req in ("ncol", "ncol_state", "ncol_fn", "ncol_pref", "regs_cand", "slots"):
+                    self.assertIn(req, t["hooks"])
+                self.assertEqual(len(t["hooks"]["slots"]), 20)
+                self.assertIsNone(t["hooks"]["slots"][14])
+                self.assertEqual(t["slots"]["sort"], "stdsort")
+                self.assertTrue(t["slots"]["size_over_80"])
+                self.assertEqual(t["ncol"]["reg_norm"], "byname")
+                self.assertTrue(t["ncol"]["translate_func_flags"])
             self.assertNotIn("force", t)
             self.assertNotIn("probes", t)
 
@@ -244,6 +255,10 @@ class Msvc1916And1929Tests(unittest.TestCase):
             for script, args, needle in cases:
                 if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py"):
                     continue  # c2ncol and c2sched_x64 are ported on 19.38
+                if ver == "19.29" and script in ("c2slots.py", "c2ncol.py"):
+                    continue  # c2slots and c2ncol are ported on 19.29
+                if ver == "19.29" and script == "c2trace.py" and args[0] in ("regs", "scratch"):
+                    continue  # NColor hooks exist on 19.29 now
                 with self.subTest(ver=ver, script=script, arg=args[0]):
                     p = subprocess.run(
                         [sys.executable, "-B", str(ROOT / "tools" / script), "--c2", ver] + args,
@@ -276,11 +291,20 @@ class Msvc1916And1929Tests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
                 h_reg = neartriage.next_step({"class": "registers", "sub": "scratch"}, ctx)
                 self.assertIn("--c2 19.29", h_reg)
-                self.assertIn("c2trace.py", h_reg)
-                self.assertNotIn("c2ncol.py", h_reg)
+                self.assertIn("c2ncol.py", h_reg)
                 h_ord = neartriage.next_step({"class": "operand-order", "sub": "compare"}, ctx)
                 self.assertIn("c2trace.py", h_ord)
                 self.assertNotIn("symkeys.py", h_ord)
+                h_slot = neartriage.next_step({"class": "slots", "sub": "layout"}, ctx)
+                self.assertIn("c2slots.py", h_slot)
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.16"}):
+                h16_reg = neartriage.next_step({"class": "registers", "sub": "scratch"}, ctx)
+                self.assertIn("--c2 19.16", h16_reg)
+                self.assertIn("c2trace.py", h16_reg)
+                self.assertNotIn("c2ncol.py", h16_reg)
+                h16_slot = neartriage.next_step({"class": "slots", "sub": "layout"}, ctx)
+                self.assertIn("c2trace.py", h16_slot)
+                self.assertNotIn("c2slots.py", h16_slot)
             with mock.patch.dict(os.environ, {"C2_BUILD": "17.00"}):
                 h17 = neartriage.next_step({"class": "registers", "sub": "scratch"}, ctx)
                 self.assertIn("c2ncol.py", h17)
@@ -3281,6 +3305,449 @@ class Msvc1916And1929Tests(unittest.TestCase):
         src_shrd, _ = L.unit(_TinyImg(bytes.fromhex("0facd018 c3")), 0x180001000, 5)
         self.assertIn(">> (unsigned char)24", src_shrd)
         self.assertIn("<< (unsigned char)8", src_shrd)
+
+    def test_lift2il64_r10a_flags_movaps_double_and_scalar_upper_lanes(self):
+        try:
+            import capstone as real_cs
+            if not hasattr(real_cs, "CS_OP_MEM"):
+                raise ModuleNotFoundError
+        except ModuleNotFoundError:
+            self.skipTest("capstone unavailable")
+        import lift2il64 as L
+
+        md = real_cs.Cs(real_cs.CS_ARCH_X86, real_cs.CS_MODE_64)
+        md.detail = True
+
+        class _TinyImg:
+            base = 0x180000000
+            dir64 = set()
+
+            def __init__(self, code):
+                self._c = code
+                self.md = md
+
+            def is_code(self, va):
+                return 0x180001000 <= va < 0x180001000 + len(self._c)
+
+            def is_ro(self, va, n):
+                return False
+
+            def read(self, va, n):
+                off = va - 0x180001000
+                return self._c[off:off + n]
+
+            def insns(self, va, sz):
+                return list(self.md.disasm(self.read(va, sz), va))
+
+            def tls_start(self):
+                return None
+
+        # Unknown flags after shrd must be refused in jcc, setcc, and cmov (never 0 == 0)
+        for hx in (
+            "0facd018 7406 b801000000 c3 b802000000 c3",  # shrd; je
+            "0facd018 0f94c0 c3",                         # shrd; sete al
+            "0facd018 0f44c2 c3",                         # shrd; cmove eax, edx
+        ):
+            code = bytes.fromhex(hx)
+            with self.assertRaises(L.Unsupported):
+                L.unit(_TinyImg(code), 0x180001000, len(code))
+
+        # blsr sets ZF/SF (CF is not from dst): je/jne and jns/js allowed, jb refused
+        code_blsr_je = bytes.fromhex("c4e278f3c9 7506 b801000000 c3 b802000000 c3")
+        src_blsr, _ = L.unit(_TinyImg(code_blsr_je), 0x180001000, len(code_blsr_je))
+        self.assertNotIn("(int)0 == (int)0", src_blsr)
+        code_blsr_jb = bytes.fromhex("c4e278f3c9 7206 b801000000 c3 b802000000 c3")
+        with self.assertRaises(L.Unsupported):
+            L.unit(_TinyImg(code_blsr_jb), 0x180001000, len(code_blsr_jb))
+
+        # blsmsk + jns uses signed comparison on the computed result
+        code_blsmsk = bytes.fromhex("c4e278f3d1 7906 b801000000 c3 b802000000 c3")
+        src_blsmsk, _ = L.unit(_TinyImg(code_blsmsk), 0x180001000, len(code_blsmsk))
+        self.assertNotIn("(int)0 < (int)0", src_blsmsk)
+
+        # bextr defines ZF only: je allowed, js refused
+        code_bextr_je = bytes.fromhex("c4e268f7c1 7406 b801000000 c3 b802000000 c3")
+        src_bextr, _ = L.unit(_TinyImg(code_bextr_je), 0x180001000, len(code_bextr_je))
+        self.assertIn("_bextr_u32", src_bextr)
+        self.assertNotIn("(int)0 == (int)0", src_bextr)
+        code_bextr_js = bytes.fromhex("c4e268f7c1 7806 b801000000 c3 b802000000 c3")
+        with self.assertRaises(L.Unsupported):
+            L.unit(_TinyImg(code_bextr_js), 0x180001000, len(code_bextr_js))
+
+        # movaps xmm1, xmm0 carrying a double must not truncate through (float)
+        code_dcopy = bytes.fromhex("f20f1001 0f28c8 f20f58c8 660f28c1 c3")
+        src_dcopy, _ = L.unit(_TinyImg(code_dcopy), 0x180001000, len(code_dcopy))
+        self.assertNotIn("(float)", src_dcopy)
+
+        # sqrtss/rsqrtss/rcpss into a distinct register must preserve dst's upper lanes (no v_u_xmm0)
+        for op_hx, intr in (
+            ("0f1009 0f28c1 f30f51c1 0f1102 c3", "_mm_sqrt_ss"),
+            ("0f1009 0f28c1 f30f52c1 0f1102 c3", "_mm_rsqrt_ss"),
+            ("0f1009 0f28c1 f30f53c1 0f1102 c3", "_mm_rcp_ss"),
+        ):
+            code_ss = bytes.fromhex(op_hx)
+            src_ss, _ = L.unit(_TinyImg(code_ss), 0x180001000, len(code_ss))
+            self.assertIn(intr, src_ss)
+            self.assertIn("_mm_move_ss", src_ss)
+            self.assertNotIn("v_u_xmm", src_ss)
+
+    def test_r10b_x64check_tls_dir_names_and_lift2il64_ga_tls(self):
+        import struct
+        import tempfile
+        import x64check as xc
+
+        # Build minimal synthetic PE32+ bytes with NO .tls section and a TLS directory in .rdata
+        base = 0x140000000
+        tls_start = base + 0x2100
+        tls_end = tls_start + 0x40
+        tls_idx_va = base + 0x2080
+        guard_va = tls_start + 0x14
+        init_va = base + 0x1080
+        fn_va = base + 0x1000
+        # Code: 5-byte call rel32 to init_va, 4-byte placeholder imm (SECREL guard_va), ret
+        disp_init = (init_va - (fn_va + 5)) & 0xFFFFFFFF
+        text = bytearray(0x200)
+        text[0:10] = b"\xe8" + struct.pack("<I", disp_init) + struct.pack("<I", 0x14) + b"\xc3"
+        rdata = bytearray(0x200)
+        # TLS directory at rdata+0x00 (RVA 0x2000)
+        struct.pack_into("<QQQQII", rdata, 0x00, tls_start, tls_end, tls_idx_va, 0, 0, 0)
+        struct.pack_into("<Q", rdata, 0x80, 0)
+        buf = bytearray(0x600)
+        struct.pack_into("<2s", buf, 0, b"MZ")
+        struct.pack_into("<I", buf, 0x3C, 0x80)
+        pe_off = 0x80
+        buf[pe_off:pe_off + 4] = b"PE\0\0"
+        struct.pack_into("<HHIIIHH", buf, pe_off + 4, 0x8664, 2, 0, 0, 0, 0xF0, 0x22)
+        opt = pe_off + 24
+        struct.pack_into("<H", buf, opt, 0x20B)
+        struct.pack_into("<Q", buf, opt + 24, base)
+        # DATA_DIRECTORY[9] (TLS)
+        struct.pack_into("<II", buf, opt + 112 + 8 * 9, 0x2000, 0x28)
+        sec_off = opt + 0xF0
+        struct.pack_into("<8sIIIIIIHHI", buf, sec_off, b".text\0\0\0", 0x200, 0x1000, 0x200, 0x200, 0, 0, 0, 0, 0x60000020)
+        struct.pack_into("<8sIIIIIIHHI", buf, sec_off + 40, b".rdata\0\0", 0x200, 0x2000, 0x200, 0x400, 0, 0, 0, 0, 0x40000040)
+        buf[0x200:0x400] = text
+        buf[0x400:0x600] = rdata
+
+        with tempfile.TemporaryDirectory() as td:
+            pe_path = Path(td) / "syn.exe"
+            pe_path.write_bytes(bytes(buf))
+            pe = xc.Pe(str(pe_path))
+            self.assertEqual(pe.secrel(guard_va), 0x14)
+            with self.assertRaises(ValueError):
+                pe.secrel(tls_end + 0x10)
+
+            names_json = Path(td) / "names.json"
+            names_json.write_text(json.dumps({
+                "__tls_guard": hex(guard_va),
+                "__dyn_tls_on_demand_init": hex(init_va),
+            }), encoding="utf-8")
+            nmap = xc.load_names(str(names_json))
+            self.assertEqual(nmap["__tls_guard"], guard_va)
+            self.assertEqual(nmap["__dyn_tls_on_demand_init"], init_va)
+
+            names_txt = Path(td) / "names.txt"
+            names_txt.write_text(f"# comment\n__tls_guard {hex(guard_va)}\n__dyn_tls_on_demand_init {hex(init_va)}\n", encoding="utf-8")
+            self.assertEqual(xc.load_names(str(names_txt)), nmap)
+
+            class _FakeCoff:
+                sections = [None, {"data": b"\xe8\x00\x00\x00\x00\x00\x00\x00\x00\xc3", "relocs": [(1, 1, 0x04), (5, 2, 0x0B)]}]
+                symbols = {
+                    0: {"name": "FUN_140001000", "value": 0, "section": 1, "type": 0x20, "storage": 2},
+                    1: {"name": "__dyn_tls_on_demand_init", "value": 0, "section": 0, "type": 0, "storage": 2},
+                    2: {"name": "__tls_guard", "value": 0, "section": 0, "type": 0, "storage": 2},
+                }
+
+                def functions(self):
+                    return [self.symbols[0]]
+
+            fc = _FakeCoff()
+            # Positive match with names map
+            self.assertEqual(xc.compare(fc, pe, fc.symbols[0], fn_va, 10, names=nmap), [])
+            # Negative: missing names map fails cleanly
+            errs_missing = xc.compare(fc, pe, fc.symbols[0], fn_va, 10, names={})
+            self.assertTrue(any("__dyn_tls_on_demand_init" in e for e in errs_missing))
+            self.assertTrue(any("__tls_guard" in e for e in errs_missing))
+            # Negative: wrong VA fails cleanly
+            bad_map = dict(nmap, __tls_guard=guard_va + 4)
+            errs_bad = xc.compare(fc, pe, fc.symbols[0], fn_va, 10, names=bad_map)
+            self.assertTrue(any("__tls_guard" in e for e in errs_bad))
+
+        try:
+            import capstone as real_cs
+            if not hasattr(real_cs, "CS_OP_MEM"):
+                raise ModuleNotFoundError
+        except ModuleNotFoundError:
+            self.skipTest("capstone unavailable")
+        import lift2il64 as L
+
+        md = real_cs.Cs(real_cs.CS_ARCH_X86, real_cs.CS_MODE_64)
+        md.detail = True
+
+        class _TlsImg:
+            base = 0x140000000
+            dir64 = set()
+
+            def __init__(self, code):
+                self._c = code
+                self.md = md
+
+            def is_code(self, va):
+                return 0x140001000 <= va < 0x140002000
+
+            def is_ro(self, va, n):
+                return False
+
+            def read(self, va, n):
+                off = va - 0x140001000
+                return self._c[off:off + n] if 0 <= off < len(self._c) else b""
+
+            def insns(self, va, sz):
+                return list(self.md.disasm(self.read(va, sz), va))
+
+            def tls_start(self):
+                return 0x140005000
+
+        # /GA mov form: mov rax, gs:[0x58]; mov rcx, [rax]; mov eax, [rcx+0x10]; ret
+        c_mov = bytes.fromhex("65488b042558000000 488b08 8b4110 c3")
+        src_mov, _ = L.unit(_TlsImg(c_mov), 0x140001000, len(c_mov))
+        self.assertIn("extern __declspec(thread) unsigned char g_140005010[];", src_mov)
+
+        # /GA add form: mov rax, gs:[0x58]; mov ecx, 0x10; add rcx, [rax]; mov eax, [rcx]; ret
+        c_add = bytes.fromhex("65488b042558000000 b910000000 480308 8b01 c3")
+        src_add, _ = L.unit(_TlsImg(c_add), 0x140001000, len(c_add))
+        self.assertIn("extern __declspec(thread) unsigned char g_140005010[];", src_add)
+
+        # /GA add r_const, r_tls_base form: mov rax, gs:[0x58]; mov rbx, [rax]; mov ecx, 0x10; add rcx, rbx; mov eax, [rcx]; ret
+        c_add2 = bytes.fromhex("65488b042558000000 488b18 b910000000 4801d9 8b01 c3")
+        src_add2, _ = L.unit(_TlsImg(c_add2), 0x140001000, len(c_add2))
+        self.assertIn("extern __declspec(thread) unsigned char g_140005010[];", src_add2)
+
+        # /GA guard+init stripped cleanly when guard byte is not read afterwards (offset in callee-saved r12)
+        c_grd = bytes.fromhex(
+            "65488b042558000000 488b18 41bc20000000 420fb60c23 84c9 750a e820000000 420fb60c23 8b4310 c3"
+        )
+        src_grd, lf_grd = L.unit(_TlsImg(c_grd), 0x140001000, len(c_grd))
+        self.assertTrue(bool(lf_grd.tls_guard_insns))
+        self.assertNotIn("FUN_140001041", src_grd)
+        self.assertIn("extern __declspec(thread) unsigned char g_140005010[];", src_grd)
+
+        # Negative guard test: when the loaded TLS byte IS returned (live user), its load must NOT be dropped
+        c_grd_live = bytes.fromhex(
+            "65488b042558000000 488b18 41bc20000000 420fb60c23 84c9 7505 e820000000 89c8 c3"
+        )
+        src_live, _ = L.unit(_TlsImg(c_grd_live), 0x140001000, len(c_grd_live))
+        self.assertIn("g_140005020", src_live)
+
+    def test_r10c_c2slots_1929_table_rules(self):
+        import c2slots
+        # 1. lod_bits next=0 node layout ([next, base, lo, hi]) vs 17.00 next=12 ([base, lo, hi, next])
+        bits_1929, tr_1929 = c2slots.lod_bits([[0, 64, 0b101, 0b10]], {"bits": 64, "next": 0, "words": 4})
+        self.assertEqual(bits_1929, {64, 66, 97})
+        self.assertFalse(tr_1929)
+        bits_1700, tr_1700 = c2slots.lod_bits([[64, 0b101, 0b10, 0]], {"bits": 64, "next": 12, "words": 4})
+        self.assertEqual(bits_1700, {64, 66, 97})
+        self.assertFalse(tr_1700)
+
+        # 2. size_over_80 skips the 2x limit only when BOTH element and colour are > 0x80
+        elems = {
+            0: {"idx": 0, "size": 64, "uses": 10, "param": False, "never": False, "align": 4, "gs": 0, "lod": [2, 3]},
+            1: {"idx": 1, "size": 200, "uses": 5, "param": False, "never": False, "align": 4, "gs": 0, "lod": [2, 3]},
+            2: {"idx": 2, "size": 200, "uses": 10, "param": False, "never": False, "align": 4, "gs": 0, "lod": [0, 1]},
+            3: {"idx": 3, "size": 500, "uses": 5, "param": False, "never": False, "align": 4, "gs": 0, "lod": [0, 1]},
+        }
+        base_fn = {"npc": 0, "ebp": False, "nparams": 0, "gs": 0, "gscopies": 0, "alloc": 0, "cap": 16,
+                   "tround": 16, "undo": False, "up": True, "palign": True}
+        m_new = c2slots.Model(elems, {i: elems[i]["lod"] for i in elems}, dict(base_fn, size_over_80=True), 4).run([0, 1, 2, 3])
+        m_old = c2slots.Model(elems, {i: elems[i]["lod"] for i in elems}, dict(base_fn, size_over_80=False), 4).run([0, 1, 2, 3])
+        self.assertEqual(len(m_new["cols"]), 3)  # (200+500) share; (64+200) does not
+        self.assertEqual(len(m_old["cols"]), 4)  # old rule also splits 500 from 200
+
+        # 3. stdsort vs qsort produces exact MSVC std::sort ordering for > 32 colours
+        big_elems = {
+            i: {"idx": i, "size": 16, "uses": (i % 7) + 1, "param": False, "never": False,
+                "align": 4, "gs": 0, "lod": [j for j in range(40) if j != i]}
+            for i in range(40)
+        }
+        r_std = c2slots.Model(big_elems, {i: big_elems[i]["lod"] for i in big_elems},
+                              dict(base_fn, sort="stdsort"), 40).run(list(range(40)))
+        r_qs = c2slots.Model(big_elems, {i: big_elems[i]["lod"] for i in big_elems},
+                             dict(base_fn, sort="qsort"), 40).run(list(range(40)))
+        # Both must be non-increasing by 1000*uses//size, while tie order differs between std::sort and qsort
+        keys_std = [1000 * c["uses"] // c["size"] for c in r_std["cols"]]
+        self.assertEqual(keys_std, sorted(keys_std, reverse=True))
+        self.assertNotEqual([c["created"] for c in r_std["cols"]], [c["created"] for c in r_qs["cols"]])
+
+        # 4. build_info exposes 19.29 regsym_stride and alloca_bits
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+            info = c2slots.build_info()
+            self.assertEqual(info["regsym_stride"], 0x60)
+            self.assertEqual(info["alloca_bits"], [0x40000, 0x20000])
+            self.assertEqual(info["sbv"]["next"], 0)
+            self.assertTrue(info["rules"]["size_over_80"])
+            self.assertEqual(info["rules"]["sort"], "stdsort")
+
+    def test_r10d_c2ncol_1929_byname_flags_and_why_markers(self):
+        import c2ncol
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+            c2ncol._BYNAME_CACHE.clear()
+            # 19.29 ixmm0 / fxmm0l / zmm0 map by name to 17.00 canonical numbers; unmapped reg -> None
+            rn29 = json.loads((ROOT / "tools" / "c2builds" / "19.29.30159-x64.json").read_text(encoding="utf-8"))["regnames"]
+            rn17 = json.loads((ROOT / "tools" / "c2builds" / "17.00.61030-x64.json").read_text(encoding="utf-8"))["regnames"]
+            inv17 = {v: int(k) for k, v in rn17.items()}
+            inv29 = {v: int(k) for k, v in rn29.items()}
+            if "ixmm0" in inv29 and "ixmm0" in inv17:
+                self.assertEqual(c2ncol._norm_reg(inv29["ixmm0"]), inv17["ixmm0"])
+            self.assertEqual(c2ncol._norm_reg(inv29["zmm0"]), inv17["ymm0"])
+            self.assertIsNone(c2ncol._norm_reg(99999))
+            # Unmapped bit in REGSET & bitvector is dropped cleanly (not passed through raw)
+            trace = "\n".join([
+                'E 0 0 6 0 0 0 0 0 0 0 0 | "?f@@YAHH@Z" 2000',
+                'E 1 0 9 0 0 0 0 0 0 0 0 | 100 11 [0 2 228 1 2000 1] [0 0 0 0 0 0]',
+                'E 2 0 10 0 0 0 0 0 0 0 0 | 2000 1000 0 0',
+            ])
+            fns = c2ncol.parse_all(trace, fn_flags=True)
+            self.assertEqual(fns[0]["fflags"], 0x2080)
+            self.assertEqual(fns[0]["perfunc"]["e4"], 0x2080)
+            self.assertEqual(c2ncol._translate_func_flag_word(0x80, "e4"), 0x0)
+            self.assertEqual(fns[0]["perfunc"]["e8"], 0x0)
+            self.assertEqual(fns[0]["regsets"][0]["regs"], [1, 320])
+            # Bitvector with one valid (552 -> 320) and one unmapped bit (552+50) keeps only mapped
+            self.assertEqual(c2ncol._norm_bv([0, 552, 1, 1 << 18]), [320, 1, 0, 0])
+
+        # 19.38 flags remain untranslated (unverified)
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
+            self.assertEqual(c2ncol._translate_func_flag_word(0x2000, "e4"), 0x2000)
+            self.assertEqual(c2ncol._translate_func_flag_word(0x1000, "e8"), 0x1000)
+
+        # --why report marks GIVEBACK candidate (by reg family) as not in reg, and rbp frame pointer via useable/avail
+        cands_fp = [
+            {"name": "x$1", "prio": 100, "first": 1, "last": 10, "choices": ["ebx"],
+             "regions": [{"reg": "ebx", "first": 1, "last": 10, "benefit": "a"}], "final": None,
+             "useable": [[0, 0x1ff9e, 0, 0]]},
+        ]
+        rep_fp = c2ncol.report(cands_fp, ["rbx"], state={"maxlive": 3, "ntup": 4, "live": [1]*4, "blk": [0]*4})
+        self.assertIn("given back by NColPostspill (not in ebx)", rep_fp)
+        self.assertIn("rbp: frame pointer", rep_fp)
+        cands_ok = [
+            {"name": "x$1", "prio": 100, "first": 1, "last": 10, "choices": ["ebp"],
+             "regions": [{"reg": "ebp", "first": 1, "last": 10, "benefit": "a"}], "final": None,
+             "useable": [[0, 0x1ffde, 0, 0]]},
+        ]
+        rep_ok = c2ncol.report(cands_ok, [], state={"maxlive": 3, "ntup": 4, "live": [1]*4, "blk": [0]*4})
+        self.assertNotIn("given back by NColPostspill", rep_ok)
+        self.assertNotIn("rbp: frame pointer", rep_ok)
+        # Made-up standalone --why test sources live under tests/data/ncol_why/
+        self.assertTrue((ROOT / "tests" / "data" / "ncol_why" / "giveback.cpp").is_file())
+        self.assertTrue((ROOT / "tests" / "data" / "ncol_why" / "rbp_fp.cpp").is_file())
+
+    def test_r11_c2ltcg_slots_link_inputs_nongl_and_snap(self):
+        import c2ltcg
+        self.assertIn("slots", c2ltcg.SUBS)
+        self.assertEqual(c2ltcg.MODS["slots"], "c2slots")
+        self.assertTrue(c2ltcg._is_link_input("stub.obj"))
+        self.assertTrue(c2ltcg._is_link_input("EXT.LIB"))
+        self.assertFalse(c2ltcg._is_link_input("a.cpp"))
+
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            main_c = td / "main.cpp"
+            main_c.write_text("int f() { return 0; }\n", encoding="utf-8")
+            stub_c = td / "stub.cpp"
+            stub_c.write_text("int g() { return 1; }\n", encoding="utf-8")
+            pre_obj = td / "pre.obj"
+            pre_obj.write_bytes(b"PRE_OBJ")
+            pre_lib = td / "pre.lib"
+            pre_lib.write_bytes(b"PRE_LIB")
+            extra_obj = td / "extra.obj"
+            extra_obj.write_bytes(b"EXTRA_OBJ")
+            calls = []
+
+            def fake_plain(args, trace=True, extra_env=None):
+                calls.append(list(args))
+                for a in args:
+                    if a.startswith("/Fo"):
+                        Path(a[3:]).write_bytes(b"COMPILED")
+                return 0, ""
+
+            rc, out, dll = c2ltcg.build(
+                [str(main_c), str(pre_obj)], ["/nologo", "/c", "/O2", "/GL", "-GL"], str(td), [], fake_plain,
+                trace=False, extra_objs=[str(extra_obj), str(pre_lib)], nongl_srcs=[str(stub_c)],
+            )
+            # dll is None because fake link does not emit ltcg.dll, so build() returns rc or 1 (1)
+            self.assertIsNone(dll)
+            self.assertEqual(rc, 1)
+            self.assertEqual(out, "")
+            # main.cpp compiled with /GL; stub.cpp compiled WITHOUT /GL or -GL; prebuilt .obj/.lib never compiled
+            self.assertEqual(len(calls), 3)
+            self.assertIn("/GL", calls[0])
+            self.assertEqual(calls[0][-1], str(main_c))
+            self.assertNotIn("/GL", calls[1])
+            self.assertNotIn("-GL", calls[1])
+            self.assertEqual(calls[1][-1], str(stub_c))
+            self.assertEqual(calls[2][:2], ["--tool", "link"])
+            for p in (pre_obj, extra_obj, pre_lib):
+                self.assertIn(str(p), calls[2])
+                self.assertTrue(p.is_file())
+            # Missing pre-built object/library fails cleanly without invoking cl or link
+            calls.clear()
+            rc_miss, out_miss, dll_miss = c2ltcg.build(
+                [str(main_c)], ["/nologo", "/c", "/O2"], str(td), [], fake_plain,
+                trace=False, extra_objs=[str(td / "missing.obj")],
+            )
+            self.assertEqual(rc_miss, 1)
+            self.assertIsNone(dll_miss)
+            self.assertIn("missing object/library", out_miss)
+
+            # --snap forwards --export to c2slots without colliding with DLL --export
+            captured = {}
+            fake_slots = mock.MagicMock()
+            fake_slots.build_info.return_value = {}
+            fake_slots.main.side_effect = lambda argv: (captured.setdefault("argv", argv) and 0) or 0
+            snap_path = td / "snap.json"
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+                with mock.patch("importlib.import_module", return_value=fake_slots):
+                    rc_snap = c2ltcg.main([
+                        "slots", str(main_c), "--export", "dll_sym", "--snap", str(snap_path),
+                        "--func", "f", "--", "/O2",
+                    ])
+            self.assertEqual(rc_snap, 0)
+            self.assertIn("--export", captured["argv"])
+            self.assertIn(str(snap_path.resolve()), captured["argv"])
+            self.assertNotIn("dll_sym", captured["argv"])
+
+            # --snap=... and --obj=... equals-form parsing, plus missing-value refusal
+            captured.clear()
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+                with mock.patch("importlib.import_module", return_value=fake_slots):
+                    rc_eq = c2ltcg.main([
+                        "slots", str(main_c), "--obj=" + str(extra_obj), "--snap=" + str(snap_path),
+                        "--func", "f", "--", "/O2",
+                    ])
+            self.assertEqual(rc_eq, 0)
+            self.assertIn("--export", captured["argv"])
+            self.assertIn(str(snap_path.resolve()), captured["argv"])
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+                with self.assertRaises(SystemExit) as cm_val:
+                    c2ltcg.main(["slots", str(main_c), "--obj"])
+            self.assertIn("requires a value", str(cm_val.exception))
+
+            # --snap rejected on unsupported subcommand (e.g. asm)
+            with mock.patch.dict(os.environ, {"C2_BUILD": "19.29"}):
+                with self.assertRaises(SystemExit) as cm:
+                    c2ltcg.main(["asm", str(main_c), "--snap", str(snap_path)])
+            self.assertIn("--snap is supported only", str(cm.exception))
+
+            # 19.16 c2ltcg slots refuses cleanly before any compile/link call
+            p16 = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "tools" / "c2ltcg.py"), "--c2", "19.16", "slots",
+                 str(main_c), "--func", "f", "--", "/O2"],
+                capture_output=True, text=True,
+                env={**os.environ, "C2TRACE_REMOTE": "0", "MSVC_REMOTE": "0", "C2SCOPE_NO_UPDATE_CHECK": "1"},
+            )
+            self.assertNotEqual(p16.returncode, 0)
+            self.assertNotIn("Traceback", p16.stderr)
+            self.assertIn("not ported", (p16.stdout + p16.stderr).lower())
 
 
 if __name__ == "__main__":
