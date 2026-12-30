@@ -771,13 +771,25 @@ picks and cursors). The events (15 hooks: the
 
 The snapshot (`--export`) has, per run and pick: `tmp`, `cls` (int or the float class), `cur`/`cur_after`,
 `pref` and `pref_pre` (set by the conflict builder) and `pref_src` (the earlier temp whose register the
-preference copies), `how` (ROT / pref / fit), `reg`, `busy` (register → `phys` or the temp holding it), `avail`,
-`conf` (registers the temp conflicts with), `cand`, `why`, `off` (listing offset) and the instruction.
+preference copies), `how` (ROT / pref / fit; class 5 also `call` for a call's float result), `reg`, `busy`
+(register → `phys` or the temp holding it), `avail`, `conf` (registers the temp conflicts with), `cand`, `why`,
+`off` (listing offset) and the instruction. Class-5 (x87 GF) picks on 14.00 / 15.00 also carry `opnum` (tuple
+opcode; 0xe is call), `cur_gf` and `cur_gf_after` (`_NextGFXPos` before and after, GF0), and their `busy`,
+`avail`, `conf` and `cand` use GF0..GF7; their cursor is shown as `GF0>GF0` in the table (`cur` remains the
+unchanged integer cursor). The GF slots are the `_RegMap[31..38]` / `_regAvail[31..38]` words, and `--why`
+reports the first-fit skips (`GF0 busy phys`, `GF1 conflict`, ...), the call-result rule (`call result: first
+free GF (conflicts ignored)`) and the unmodelled step-4 fallback. Class 5 does not rotate and the GF cursor never
+moves (regalloc.md §6.3). **[C]**
 
 `rasim scratch SNAP` replays every run with its own cursor and its own temp → register map and prints one
 summary line per run and a total, e.g. `scratch: 63 of 63 integer picks predicted (register and how); cursor
 right at 63 of 63; 0 not modelled; 16 non-integer picks skipped; 5 runs`; a miss is listed with both sides and
-the model's reason. Results: eA 7/7, eB 6/6, 0x00e0a0b0 23/23, 0x00c7e9a0 63/63 (regalloc.md §6.5). **[C]**
+the model's reason. Results: eA 7/7, eB 6/6, 0x00e0a0b0 23/23, 0x00c7e9a0 63/63 (regalloc.md §6.5). For class-5
+picks it adds `GF class 5: N of N predicted (register and how); cursor right at N of N` to the run line and
+`GF (class 5): ...; 0 not modelled` to the total (the integer line and counts are unchanged); `non-integer picks
+skipped` now counts only the other non-integer classes (MMX / XMM, still not modelled). The class-5 model
+predicted 13/13, 18/18 and 18/18 picks and cursor on `tests/data/scratch_gf.cpp` g_f/g_d/g_h on 14.00 and 15.00
+(also /O1 and /Od). **[C]**
 
 With edits it prints the picks whose register changes, with their listing offsets:
 
@@ -795,7 +807,11 @@ shifts the rotation only up to the next forced pick. What the what-if holds fixe
 sets and the other temps' lifetimes (all independent of scratch picks in c2 itself, but a source edit can
 change them; re-trace to confirm). An inserted temp is assumed to have no preference and no conflicts. Checked
 against real compiles on a straight-line function: `drop:2` 9/9 and `ins:5` 8/8 later registers. **[C]** Runs
-without conflict sets (EH funclets) and `RegSpill`/`RegFixConflict` are flagged, not modelled.
+without conflict sets (EH funclets / /Od local conflict mode) and `RegSpill`/`RegFixConflict` are flagged, not
+modelled. Class-5 GF picks are modelled (first fit over GF0..GF7, call result ignoring conflicts, GF0 cursor);
+their step-4 `TupFindDstRegInterf`/RegSpill fallback is flagged as not modelled, and MMX/XMM picks (classes
+12/13) are skipped. `RegFixConflict` moving an existing temp's register is not simulated (its traced `busy` map
+still names the temp; a run that has such moves warns).
 
 ### `scratch --phase`: the rotation phase against the original, per switch case, and what re-aligns it
 

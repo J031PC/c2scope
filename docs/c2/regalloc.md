@@ -2079,9 +2079,24 @@ The same walk sets the temp's **preferred register** (`tmp+0x30`), a register sy
    register whose next use is farthest (`RegFindPhysRegUse` 10bdacc0). Not seen in the validation set; not
    modelled.
 
-Float temps (type class 5) use the list at 10d0cff0 (GF0..) and the cursors 10d0f850/10d0f84c; they never move
-the integer cursor (`CmdGetNextPos`/`CmdSetNextPos` 10c234c0/10c23520 switch on the type's top nibble: 1, 2 and 6
-are the integer class). **[C code; trace: e2 picks 3-8, 22-28]**
+Float temps (type class 5) use the list at 10d0cff0 (GF0..GF7, register numbers 0x1f..0x26) and the cursor
+`_NextGFXPos` 10d0f850 (class 12 MMX uses the list at 10d0d014 and cursor 10d0f84c, class 13 XMM the list at
+10d0d038 and cursor 10d0f848; `CmdGetNextPos`/`CmdSetNextPos` 10c234c0/10c23520 switch on the type's top nibble:
+1, 2 and 6 are the integer class, 5 is x87 GF). They never move the integer cursor. **[C code; trace:
+tests/data/scratch_gf.cpp g_f/g_d/g_h and tests/data/fpclasses.c h, 14.00 and 15.00]**
+
+Class 5 never rotates: `RegAssign`'s rotation loop (10bda900) wraps when the current entry is 0 or ≥ 4, and every
+GF entry is 0x1f..0x26, so `CmdGetStartPos` equals the cursor (still at GF0) and it falls through to 10bda9a3. The
+GF cursor therefore stays GF0 for the whole run. At 10bda9a3, **a call's float result** (tuple opcode 0xe, under
+the x87 mapper flag `_Module+0x44c & 0x8000000`) takes the first GF free in `_RegMap` *ignoring* `_BvConflicts`,
+and clears the temp's bit from that conflict set (10bdab7e); this branch is from the binary (isel.md round 5) and
+not exercised by the small regression fixture. Every other class-5 pick is first fit over GF0..GF7 testing
+`_RegMap` and `_BvConflicts` (10bdabd2), then step 4: first fit ignoring conflicts with `TupFindDstRegInterf` = 0
+(10bdaa17), then `RegSpill` of the occupant with the farthest next use (10bdaa70, 10bdad70), which is flagged and
+not modelled. A preference can be set by the conflict builder or derived by rule 1, but `_fmov` (opcode 0x246) is
+not in the copy list (1, 0x11f, 0x1fd, 0x17f, 0x181, 0x125, 0x189), so class-5 picks in practice have none; the
+preference test still reads `_regAvail[31..38]`, past the nine-entry integer array. **[C code; trace]**
+Class 5 exists on 14.00 and 15.00; cl 13.10 colours x87 values with FPColor and has no class-5 RegAssign picks.
 
 ### 6.4 What this means for a decompiler
 
@@ -2117,12 +2132,15 @@ Consequences, each seen in the traces **[C]**:
 preference before and after, and the conflict sets (rebuilt from the builder's events of 6.2). `rasim scratch`
 replays 6.3 with its own cursor and its own temp → register map:
 
-| function | runs with picks | integer picks predicted (register, kind, cursor) | float picks (not modelled) |
+| function | runs with picks | integer picks predicted (register, kind, cursor) | class-5 x87 GF picks |
 |---|---|---|---|
 | tests/data/eh_helpers.cpp eA | 1 | 7 / 7 | 0 |
 | tests/data/eh_helpers.cpp eB | 1 | 6 / 6 | 0 |
-| Fallout 3 0x00e0a0b0 (work/scratch/f3/rw/e2.cpp) | 1 | 23 / 23 | 13 |
-| Fallout 3 0x00c7e9a0 (work/scratch/f3/pk/v_match.cpp) | 5 (4 funclets, body) | 63 / 63 (body 59 / 59) | 16 |
+| tests/data/scratch_gf.cpp g_f | 1 | 0 | 13 / 13 |
+| tests/data/scratch_gf.cpp g_d | 1 | 0 | 18 / 18 |
+| tests/data/scratch_gf.cpp g_h | 1 | 0 | 18 / 18 |
+| Fallout 3 0x00e0a0b0 (work/scratch/f3/rw/e2.cpp) | 1 | 23 / 23 | 13 (old count; not re-traced here) |
+| Fallout 3 0x00c7e9a0 (work/scratch/f3/pk/v_match.cpp) | 5 (4 funclets, body) | 63 / 63 (body 59 / 59) | 16 (old count; not re-traced here) |
 
 No misses, so there is no miss to explain. The reconstructed conflict sets were also compared with the bits
 read from `_BvConflicts[eax/ecx/edx]` in memory at every pick: 21/21 (eA), 104/104 (e2; 4 more out of reach of the
@@ -2132,7 +2150,11 @@ the 9 later registers of the variant with that load replaced by a constant (9/9)
 the inserted load on in the variant with one more store (8/8). Limits: the four funclet runs have no conflict
 sets in the snapshot (one pick each); a what-if assumes the edit leaves Color's result and the other temps'
 lifetimes alone, which a real source edit often does not (replacing an argument in eA also changed which
-values Color handles).
+values Color handles). Class-5 GF picks are replayed too (`rasim scratch`): g_f/g_d/g_h predict every pick and
+the GF0 cursor on 14.00 and 15.00 (also /O1 and /Od; /Od's g_f trace has RegSpill/RegFixConflict events but no
+pick register changes they explain differently). `tests/data/fpclasses.c h` has 18/18 on both builds. The
+class-5 step-4 `TupFindDstRegInterf`/RegSpill fallback and RegFixConflict moves of existing temps are not
+modelled; XMM/MMX picks (classes 12/13) are still skipped.
 
 
 ### 6.6 Registers no pick and no Color pop gave: Riscify (cl 13.10) and the other paths **[C code and trace on 13.10.3077, 13.10.3052; I where marked]**

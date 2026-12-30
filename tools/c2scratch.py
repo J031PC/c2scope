@@ -19,6 +19,11 @@ next free of eax, ecx, edx from the function-wide cursor _NextIntPos, else first
          which is how an invisible pick shifts the registers of every later one
   instr  the instruction at pick time (IL dump syntax, see `il`)
 
+Class-5 (x87 GF) picks on 14.00 / 15.00 (`--why`/`--export`): cur is shown as the GF cursor (_NextGFXPos, GF0),
+and the candidates and why use GF0..GF7: first fit over GF0..GF7 by _RegMap and _BvConflicts (a call's float
+result takes the first GF free in _RegMap and ignores conflicts). GF0..GF7 busy/avail/conf, the tuple opcode and
+the GF cursor are traced by extending the scratch_x RegAssign hook (regalloc.md 6.3, x87.md 2).
+
 After the picks, rows marked C are registers in the code that are NOT scratch picks: values Color allocated (the
 same Color / ChoosePhysReg events as `regs`, traced in the same compile), at each listing offset where the final
 code writes one. By default only temporaries (t591, $S9: the ones that read like scratch temps; a load into a
@@ -70,7 +75,12 @@ HOOKS = c2trace.c2build.hooks("scratch", HOOKS)   # another c2 build: the same 4
 # carry their own (hooks.scratch_x, below).
 REGMAP, REGAVAIL, SPEED, REGSYM = "10d0fd10", "10d0f9f0", "10d0d71c", 0x10D09F70   # _RegMap[92], regAvail[92], RegSym[92]*0x60
 INTREGS = ["eax", "ecx", "edx", "esi", "edi", "ebx", "ebp"]      # _IntPhysRegs 10d0cfd0 = 1 2 3 7 8 4 6 0
+GFREGS = ["GF%d" % i for i in range(8)]                          # _GFPhysRegs 10d0cff0 = 0x1f..0x26
 RNAME = {0: "noreg", 1: "eax", 2: "ecx", 3: "edx", 4: "ebx", 5: "esp", 6: "ebp", 7: "esi", 8: "edi"}
+for _i in range(8):                                              # c2 register numbers (regalloc.md 2.1)
+    RNAME[0x1f + _i] = "GF%d" % _i
+    RNAME[0x4c + _i] = "mm%d" % _i
+    RNAME[0x54 + _i] = "xmm%d" % _i
 SCR = ["eax", "ecx", "edx"]
 GC = "@RegBuildGlobalConflict@4"
 HOOKS_X = [
@@ -120,9 +130,30 @@ if c2trace.c2build.table() is not None:
     ORIGIN = c2trace.c2build.get("hooks", {}).get("origin", {})
 if c2trace.c2build.table() is not None and "scratch_x" in c2trace.c2build.get("hooks", {}):
     # a ported build with its own --why/--export events (tools/c2builds/*.json: hooks.scratch_x, globals._RegSym)
-    HOOKS_X = c2trace.c2build.hooks("scratch_x", HOOKS_X)
+    HOOKS_X = list(c2trace.c2build.hooks("scratch_x", HOOKS_X))
     REGSYM = int(c2trace.c2build.get("globals")["_RegSym"], 16)
     _IMGBASE = int(c2trace.c2build.get("image_base"), 16)
+
+# X87 GF picks (type class 5, 14.00 / 15.00): RegAssign uses the GF0..GF7 list and its own cursor (_NextGFXPos).
+# Append the GF _RegMap/_regAvail slots (register numbers 31..38, offsets 0x7c..0x98 in the arrays), the tuple's
+# opcode and the GF cursor to the RegAssign hook; the integer picks' fields and output stay unchanged.
+_GFBUILD = c2trace.c2build.get("arch") in (None, "x86") and (
+    c2trace.c2build.table() is None or str(c2trace.c2build.get("version", "")).startswith(("14.00", "15.00")))
+if _GFBUILD:
+    if c2trace.c2build.table() is None:
+        _GFREGMAP, _GFREGAVAIL, _GFPOS, _GFREGNAME = 0x10d0fd10, 0x10d0f9f0, 0x10d0f850, 0x10cec7b8
+    else:
+        _g = c2trace.c2build.get("globals", {})
+        _GFREGMAP = int(_g["_RegMap"], 16)
+        _GFREGAVAIL = int(_g["_regAvail"], 16)
+        _GFPOS = int(_g["_NextGFXPos"], 16) if "_NextGFXPos" in _g else int(_g["_NextIntPos"], 16) - 4
+        _GFREGNAME = int(_g["_RegName"], 16)
+    _ent, _sep, _ex = HOOKS_X[1].partition("/x")
+    _ent += "," + ",".join("g%x>0x%x" % (_GFREGMAP, 31 * 4 + 4 * i) for i in range(8))
+    _ent += "," + ",".join("g%x>0x%x" % (_GFREGAVAIL, 31 * 4 + 4 * i) for i in range(8))
+    _ent += ",s2>4,g%x>0>0~%x$" % (_GFPOS, _GFREGNAME)
+    _ex = (_ex + "," if _ex else "") + "g%x>0>0~%x$" % (_GFPOS, _GFREGNAME)
+    HOOKS_X[1] = _ent + _sep + _ex
 
 
 def origin_hooks():
@@ -235,10 +266,19 @@ def parse_segments(log, funcpat, cbase=None, obase=None, oroles=()):
                     if w and r in RNAME and r:
                         busy[RNAME[r]] = "phys" if regsym <= w < regsym + 92 * 0x60 else seg["ptr"].get(w, "t?")
                 ty = (_hex(v[5]) or 0) >> 16
-                pend.update(block=seg["blocks"], type=ty, cls="int" if ty >> 12 in (1, 2, 6) else "c%x" % (ty >> 12),
+                cls = "int" if ty >> 12 in (1, 2, 6) else "c%x" % (ty >> 12)
+                avail = [RNAME[r] for r, w in enumerate(av) if w and r in RNAME and r]
+                if cls == "c5" and len(v) > 28:              # GF tracing (14.00 / 15.00)
+                    for i in range(8):                       # _RegMap[31..38] = GF0..GF7
+                        w = _hex(v[11 + i])
+                        if w and 0x1f + i in RNAME:
+                            busy[RNAME[0x1f + i]] = "phys" if regsym <= w < regsym + 92 * 0x60 else seg["ptr"].get(w, "t?")
+                    avail = [RNAME[0x1f + i] for i in range(8) if _hex(v[19 + i]) and 0x1f + i in RNAME]
+                    pend["opnum"] = _hex(v[27])
+                    pend["cur_gf"] = v[28].strip('"') if v[28] != "?" else None
+                pend.update(block=seg["blocks"], type=ty, cls=cls,
                             byte=bool((_hex(v[6]) or 0) & 0x8000), pref_pre=RNAME.get(_hex(v[7]), "") if v[7] != "?" else "",
-                            busy=busy, avail=[RNAME[r] for r, w in enumerate(av) if w and r in RNAME and r],
-                            cur_after=None, spill=False)
+                            busy=busy, avail=avail, cur_after=None, spill=False)
                 if _hex(v[4]):
                     seg["ptr"][_hex(v[4])] = "t%d" % pend["tmp"] if pend["tmp"] is not None else "t?"
             picks.append(pend)
@@ -251,6 +291,8 @@ def parse_segments(log, funcpat, cbase=None, obase=None, oroles=()):
             p["pref"] = v[1].strip('"') if len(v) > 1 and v[1] != "?" else ""
             if len(v) > 3:
                 p["cur_after"] = RNAME.get(_hex(v[3]), "eax" if _hex(v[3]) is not None else None)
+            if len(v) > 5 and "cur_gf" in p:
+                p["cur_gf_after"] = v[5].strip('"') if v[5] != "?" else None
         elif ev != "E":
             continue
         elif hk == 4:
@@ -511,7 +553,17 @@ def offsets(final):
     return pos
 
 
+def _gf_pick(p):
+    return p.get("cls") == "c5" and "opnum" in p
+
+
 def _how(p):
+    if _gf_pick(p):                                  # x87 GF temp: first fit / call result, never the int rotation
+        if p.get("pref") and p.get("pref") == p.get("reg"):
+            return "pref"
+        if p.get("opnum") == 0xe:
+            return "call"
+        return "fit"
     return "ROT" if p["rot"] else ("pref" if p["pref"] and p["pref"] == p["reg"] else "fit")
 
 
@@ -544,18 +596,56 @@ def annotate(seg):
         if "busy" not in p:
             continue
         p["how"] = _how(p)
-        p["conf"] = None if conf is None else [RNAME[r] for r in sorted(conf) if r in RNAME and p["tmp"] in conf[r]]
-        if p["byte"]:                                 # a byte temp cannot use esi edi ebp (RegAssign: reg >= 6)
+        gf = _gf_pick(p)
+        allconf = None if conf is None else [RNAME[r] for r in sorted(conf) if r in RNAME and p["tmp"] in conf[r]]
+        if allconf is not None:
+            if p["cls"] == "int":
+                allconf = [r for r in allconf if r in INTREGS]
+            elif gf:
+                allconf = [r for r in allconf if r in GFREGS]
+        p["conf"] = allconf
+        if p["byte"] and p["cls"] == "int":           # a byte temp cannot use esi edi ebp (RegAssign: reg >= 6)
             p["conf"] = sorted(set(p["conf"] or []) | {"esi", "edi", "ebp"})
         cf = set(p["conf"] or [])
-        st = {r: ("busy " + p["busy"][r] if r in p["busy"] else "conflict" if r in cf else "free") for r in INTREGS}
-        p["cand"] = [r for r in SCR if st[r] == "free"]
+        why = []
+        if gf:
+            is_call = p.get("opnum") == 0xe
+            p["how"] = "pref" if p.get("pref") and p.get("pref") == p.get("reg") else ("call" if is_call else "fit")
+            bst = {r: ("busy " + p["busy"][r] if r in p["busy"] else "conflict" if r in cf else "free") for r in GFREGS}
+            free = [r for r in GFREGS if r not in p["busy"]]
+            p["cand"] = free if is_call else [r for r in free if r not in cf]
+        else:
+            st = {r: ("busy " + p["busy"][r] if r in p["busy"] else "conflict" if r in cf else "free") for r in INTREGS}
+            p["cand"] = [r for r in SCR if st[r] == "free"]
         p["pref_src"] = ilname.get(_pref_src(p))
         m = re.match(r"\s*(\w+):", _instr(p)[2])
         if m:
             ilname[m.group(1)] = "t%s" % p["tmp"]
-        why = []
-        if p["cls"] != "int":
+        if gf:
+            if p["how"] == "pref":
+                why.append("preferred %s (%s)" % (p["reg"], "set by the conflict builder: copy from/to that register" if p["pref_pre"]
+                           else "source register of this %s%s" % (_instr(p)[0], ", held by " + p["pref_src"] if p["pref_src"] else "")))
+            else:
+                if p["pref"]:
+                    r = p["pref"]
+                    why.append("preference %s refused: %s" % (r, bst.get(r, "?") if bst.get(r) != "free" else
+                               "not available" if r not in p["avail"] else "?"))
+                for r in GFREGS:
+                    if r == p["reg"]:
+                        break
+                    if bst[r].startswith("busy"):
+                        why.append("%s %s" % (r, bst[r]))
+                    elif bst[r] == "conflict" and not is_call:
+                        why.append("%s conflict" % r)
+                if is_call:
+                    why.append("call result: first free GF (conflicts ignored)")
+                elif p["spill"]:
+                    why.append("no GF register free without a conflict: RegSpill (not modelled)")
+                elif p["reg"] in GFREGS and bst[p["reg"]] == "conflict":
+                    why.append("first fit ignoring GF conflicts (not modelled)")
+                elif p["reg"] not in GFREGS or bst.get(p["reg"], "free").startswith("busy"):
+                    why.append("no free GF register (not modelled)")
+        elif p["cls"] != "int":
             why.append("not an integer temp (type %04x): another register list and cursor" % p["type"])
         elif p["how"] == "pref":
             why.append("preferred %s (%s)" % (p["reg"], "set by the conflict builder: copy from/to that register" if p["pref_pre"]
@@ -591,11 +681,14 @@ def export(path, func, segs, pos, rcalls=(), orig=()):
         for p in s["picks"]:
             op, line, body_txt = _instr(p)
             at = pos.get(p["instr"])
-            ps.append(dict(n=p["n"], tmp="t%s" % p["tmp"], cls=p["cls"], byte=p["byte"], block=p["block"], cur=p["cur"],
-                           cur_after=p["cur_after"], pref=p["pref"] or None, pref_pre=p["pref_pre"] or None,
-                           pref_src=p["pref_src"], how=p["how"], reg=p["reg"], busy=p["busy"], avail=p["avail"],
-                           conf=p["conf"], cand=p["cand"], why=p["why"], spill=p["spill"],
-                           off=None if at is None else at[0], op=op, instr=body_txt.strip()))
+            d = dict(n=p["n"], tmp="t%s" % p["tmp"], cls=p["cls"], byte=p["byte"], block=p["block"], cur=p["cur"],
+                     cur_after=p["cur_after"], pref=p["pref"] or None, pref_pre=p["pref_pre"] or None,
+                     pref_src=p["pref_src"], how=p["how"], reg=p["reg"], busy=p["busy"], avail=p["avail"],
+                     conf=p["conf"], cand=p["cand"], why=p["why"], spill=p["spill"],
+                     off=None if at is None else at[0], op=op, instr=body_txt.strip())
+            if _gf_pick(p):
+                d.update(opnum=p["opnum"], cur_gf=p.get("cur_gf"), cur_gf_after=p.get("cur_gf_after"))
+            ps.append(d)
         out["runs"].append(dict(run=k, body=k == body, speed=s["speed"], global_conflicts=s["conf"] is not None,
                                 blocks=s["blocks"], spills=s["spills"], fixes=s["fixes"], picks=ps))
     with open(path, "w") as f:
@@ -676,12 +769,14 @@ def main(argv):
             m = re.match(r"\s*(t\d+):", txt)
             if p["tmp"] is not None and (not m or m.group(1) != "t%d" % p["tmp"]):
                 ins += "   [temp t%d in the final code]" % p["tmp"]      # several IL names share one tmpreg
+            curp = p["cur_gf"] if p.get("cls") == "c5" and p.get("cur_gf") else p["cur"]
+            cura = p.get("cur_gf_after") if p.get("cls") == "c5" and p.get("cur_gf") else p.get("cur_after")
             if a.why:
                 print("%4d  %-8s %-4s %-4s %-4s %-11s %6s  %s%s" % (
-                    p["n"], "%s>%s" % (p["cur"], p["cur_after"] or "?"), p["pref"] or "-", p["how"], p["reg"] or "?",
+                    p["n"], "%s>%s" % (curp, cura or "?"), p["pref"] or "-", p["how"], p["reg"] or "?",
                     ",".join(p["cand"]) or "none", off, ("[%s]  " % p["why"]) if p["why"] else "", ins))
             else:
-                print("%4d  %-4s %-4s %-4s %-4s %6s  %s" % (p["n"], p["cur"], p["pref"] or "-", _how(p), p["reg"] or "?", off, ins))
+                print("%4d  %-4s %-4s %-4s %-4s %6s  %s" % (p["n"], curp, p["pref"] or "-", _how(p), p["reg"] or "?", off, ins))
         if any(p["tmp"] is not None and (re.match(r"\s*(t\d+):", _instr(p)[2]) or [None, None])[1] != "t%d" % p["tmp"]
                for p in s["picks"]):
             print("# [temp tN in the final code]: a `scratch FUNC tN REG` line (c2force) names that temp, not the IL name "

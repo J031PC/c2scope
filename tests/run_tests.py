@@ -1056,6 +1056,46 @@ def realize_scratch_swap_tests():
 realize_scratch_swap_tests()
 
 
+def scratch_gf_tests():
+    """Class-5 (x87 GF) RegAssign picks (docs/c2/regalloc.md 6.3, tracer.md `scratch`): first fit over GF0..GF7 using
+    the GF _RegMap, _BvConflicts and avail slots, cursor GF0, and the same model in rasim scratch. cl 13.10's x87
+    values use FPColor, so it has no class-5 RegAssign picks."""
+    if not BUILD.startswith(("14.00", "15.00")):
+        skip("scratch class-5 (x87 GF) picks", "x87 temps use FPColor on this build, no RegAssign picks")
+        return
+    SRC = os.path.join(HERE, "tests", "data", "scratch_gf.cpp")
+    fl = FLAGS + ["/O2"]
+    d = tempfile.mkdtemp()
+    res = {}
+    for fn, tag in (("?g_f@@YAMMMM@Z", "g_f"), ("?g_d@@YANNNNNNNN@Z", "g_d"), ("?g_h@@YAMMMM@Z", "g_h")):
+        snap = os.path.join(d, tag + ".json")
+        out = tool("scratch", SRC, "--func", fn, "--why", "--export", snap, *fl)
+        r = subprocess.run([rasim, "scratch", snap], capture_output=True, text=True).stdout
+        m = re.search(r"^GF \(class 5\): (\d+) of (\d+) class-5 picks predicted \(register and how\); GF cursor right at (\d+) of \d+; (\d+) not modelled", r, re.M)
+        res[tag] = (m.groups() if m else None, out.count("GF0>GF0"))
+    check("scratch class-5: x87 GF picks show the GF0 cursor and GF candidates",
+          all(g > 0 for _, g in res.values()), True)
+    check("rasim scratch class-5: every x87 GF pick and cursor predicted on g_f, g_d, g_h",
+          [v[0] for v in res.values()], [("13", "13", "13", "0"), ("18", "18", "18", "0"), ("18", "18", "18", "0")])
+    out = tool("scratch", SRC, "--func", "?g_d@@YANNNNNNNN@Z", "--why", *fl)
+    check("scratch class-5: g_d pick 1 skips a busy GF0 and conflicting GF1, first fit GF2",
+          bool(re.search(r"^\s+1\s+GF0>GF0\s+-\s+fit\s+GF2\s+GF2,GF3,GF4,GF5,GF6,GF7\s+\S+\s+\[GF0 busy phys; GF1 conflict\]", out, re.M)), True)
+    r = subprocess.run([rasim, "scratch", os.path.join(d, "g_h.json"), "drop:1"], capture_output=True, text=True).stdout
+    check("rasim scratch class-5 drop:1: g_h pick 2 moves GF3 -> GF2, integer summary unchanged",
+          (bool(re.search(r"^\s+2\s+\S+\s+GF3 -> GF2\b", r, re.M)),
+           bool(re.search(r"what-if \(class 5\): 1 of 18 class-5 picks change register \(last: pick 2\)", r)),
+           bool(re.search(r"what-if: 0 of 0 integer picks change register", r))), (True, True, True))
+    w = subprocess.run([rasim, "scratch", os.path.join(d, "g_h.json"), "want:t65=GF3"], capture_output=True, text=True).stdout
+    check("rasim scratch class-5 want: says the pick already has GF3",
+          ("it already has GF3" in w, "cursor GF0" in w), (True, True))
+    w = subprocess.run([rasim, "scratch", os.path.join(d, "g_h.json"), "want:t65=eax"], capture_output=True, text=True).stdout
+    check("rasim scratch class-5 want: names the GF register set for a non-GF target",
+          "x87 GF registers (GF0..GF7)" in w, True)
+
+
+scratch_gf_tests()
+
+
 def regdiff_norm_tests():
     """tsweep.regdiff: printing differences between the listing and capstone are not differences."""
     import tsweep

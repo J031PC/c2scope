@@ -39,6 +39,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 
 const SCR: [&str; 3] = ["eax", "ecx", "edx"];
+const GF: [&str; 8] = ["GF0", "GF1", "GF2", "GF3", "GF4", "GF5", "GF6", "GF7"];
 
 #[derive(Deserialize)]
 struct Snap {
@@ -84,6 +85,13 @@ struct Pick {
     instr: String,
     #[serde(default)]
     spill: bool,
+    /// class-5 x87 GF picks (14.00 / 15.00): tuple opcode (0xe is call) and _NextGFXPos before/after the pick
+    #[serde(default)]
+    opnum: Option<i64>,
+    #[serde(default)]
+    cur_gf: Option<String>,
+    #[serde(default)]
+    cur_gf_after: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -156,6 +164,60 @@ fn assign(p: &Pick, pref: Option<&str>, busy: &HashMap<String, String>, cur: usi
     (p.reg.clone(), "fit", cur, why.join("; "), false)
 }
 
+/// One RegAssign call for a class-5 (x87 GF) temp, in RegAssign's order (docs/c2/regalloc.md 6.3, x87.md):
+///   1. its preferred GF register if free in _RegMap, available (_regAvail) and not in its conflict set;
+///   2. a call's float result (tuple opcode 0xe): the first GF free in _RegMap, ignoring conflicts;
+///   3. first fit over GF0..GF7 with _RegMap and _BvConflicts (the GF list has no rotation: the cursor stays GF0);
+///   4. first fit ignoring conflicts / RegSpill when every free GF is in the conflict set: not modelled.
+/// -> (register, how, why, modelled)
+fn assign_gf(p: &Pick, pref: Option<&str>, busy: &HashMap<String, String>) -> (String, &'static str, String, bool) {
+    let conf = |r: &str| p.conf.as_ref().map_or(false, |c| c.iter().any(|x| x == r));
+    let state = |r: &str| -> Option<String> {
+        if let Some(o) = busy.get(r) {
+            Some(format!("{} busy ({})", r, if o == "phys" { "coloured variable" } else { o }))
+        } else if conf(r) {
+            Some(format!("{} conflicts", r))
+        } else {
+            None
+        }
+    };
+    let mut why = vec![];
+    if let Some(r) = pref {
+        match state(r) {
+            None if p.avail.iter().any(|x| x == r) => return (r.to_string(), "pref", format!("preferred {}", r), true),
+            None => why.push(format!("preference {} refused: not available", r)),
+            Some(s) => why.push(format!("preference {} refused: {}", r, s)),
+        }
+    }
+    let is_call = p.opnum == Some(0xe) || (p.opnum.is_none() && p.op == "call");
+    if is_call {
+        for r in GF {
+            if let Some(o) = busy.get(r) {
+                why.push(format!("{} busy ({})", r, if o == "phys" { "coloured variable" } else { o }));
+            } else {
+                why.push("call result: first free GF (conflicts ignored)".into());
+                return (r.to_string(), "call", why.join("; "), true);
+            }
+        }
+        why.push("no free GF register for the call result: spill not modelled".into());
+        return (p.reg.clone(), "call", why.join("; "), false);
+    }
+    for r in GF {
+        match state(r) {
+            None => return (r.to_string(), "fit", why.join("; "), true),
+            Some(s) => why.push(s),
+        }
+    }
+    if p.spill {
+        why.push("no GF register free without a conflict: RegSpill (not modelled)".into());
+    } else if GF.contains(&p.reg.as_str()) && !busy.contains_key(&p.reg) && conf(&p.reg) {
+        why.push("first fit ignoring GF conflicts (not modelled)".into());
+    } else {
+        why.push("no free GF register (not modelled)".into());
+    }
+    (p.reg.clone(), "fit", why.join("; "), false)
+}
+
 /// Replay a run. With `resync`, a missed prediction is corrected to the traced register and cursor before going on.
 fn replay(run: &Run, edits: &[Edit], resync: bool) -> Vec<Out> {
     let speed = run.speed.unwrap_or(1) != 0;
@@ -187,6 +249,29 @@ fn replay(run: &Run, edits: &[Edit], resync: bool) -> Vec<Out> {
         }
         let (mut busy, collide) = sim_busy(p, &place, &dropped, &extra);
         busy.retain(|_, o| o != &p.tmp);
+        if p.cls == "c5" && p.opnum.is_some() {
+            let mut pref: Option<String> = p.pref.clone();
+            if let Some(t) = &p.pref_src {
+                pref = if dropped.contains(t) { None } else { place.get(t).cloned().or(pref) };
+            }
+            let (mut reg, how, why, mut m) = assign_gf(p, pref.as_deref(), &busy);
+            if p.spill {
+                m = false;
+            }
+            let o_cur = cur;
+            if resync && (reg != p.reg || !m) {
+                out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: cur, why, modelled: m, collide });
+                reg = p.reg.clone();
+            } else {
+                out.push(Out { n: p.n, reg: reg.clone(), how, cur: o_cur, cur_after: cur, why, modelled: m, collide });
+            }
+            place.insert(p.tmp.clone(), reg);
+            for x in extra.iter_mut() {
+                x.1 = x.1.saturating_sub(1);
+            }
+            extra.retain(|x| x.1 > 0);
+            continue;
+        }
         if p.cls != "int" {
             out.push(Out { n: p.n, reg: p.reg.clone(), how: "fit", cur, cur_after: cur, why: "not an integer temp".into(), modelled: false, collide });
             for x in extra.iter_mut() {
@@ -308,13 +393,19 @@ fn want_pick(s: &Snap, k: usize, t: &str, r: &str) -> bool {
     let run = &s.runs[k];
     let named = |p: &Pick| p.tmp == t || p.instr.split(|c: char| c == ':' || c.is_whitespace()).next() == Some(t);
     let Some(p) = run.picks.iter().find(|p| named(p)) else { return false };
-    println!("{}: scratch pick {} (RegAssign, {} {}; cursor {}){}", t, p.n, p.how, p.reg, p.cur,
+    let is_gf = p.cls == "c5" && p.opnum.is_some();
+    let cur = if is_gf { p.cur_gf.as_deref().unwrap_or("?") } else { p.cur.as_str() };
+    println!("{}: scratch pick {} (RegAssign, {} {}; cursor {}){}", t, p.n, p.how, p.reg, cur,
              if p.tmp != t { format!(", temp {} in the final code", p.tmp) } else { String::new() });
     if p.reg == r {
         println!("  it already has {}", r);
         return true;
     }
-    if !SCR.contains(&r) {
+    if is_gf {
+        if !GF.contains(&r) {
+            println!("  {} is not one of the x87 GF registers (GF0..GF7): a class-5 pick takes the first free GF in that order (a call result ignores conflicts); it has no preference here", r);
+        }
+    } else if !SCR.contains(&r) {
         println!("  {} is not one of the rotation's registers (eax ecx edx): a pick gets it only by preference (a copy from / lea of {}) or by first fit when eax, ecx and edx are all busy or in its conflict set", r, r);
     }
     if p.busy.get(r).map_or(false, |o| o == "phys") {
@@ -327,8 +418,10 @@ fn want_pick(s: &Snap, k: usize, t: &str, r: &str) -> bool {
     for q in run.picks.iter().filter(|q| q.n <= p.n) {
         cands.push((format!("ins:{}", q.n), Edit::Ins(q.n, 0)));
     }
-    cands.push((format!("nopref:{}", p.n), Edit::NoPref(p.n)));
-    cands.push((format!("pref:{}:{}", p.n, r), Edit::Pref(p.n, r.to_string())));
+    if !is_gf {
+        cands.push((format!("nopref:{}", p.n), Edit::NoPref(p.n)));
+        cands.push((format!("pref:{}:{}", p.n, r), Edit::Pref(p.n, r.to_string())));
+    }
     let base = replay(run, &[], false);
     let mut hits = vec![];
     for (lbl, e) in cands {
@@ -641,6 +734,7 @@ pub fn main(args: &[String]) {
 fn check(s: &Snap, only: Option<usize>, verbose: bool) {
     println!("{}: scratch picks, predicted from the pick rule vs traced", s.func);
     let (mut hit, mut tot, mut curhit, mut skipped, mut unmod, mut nruns) = (0, 0, 0, 0, 0, 0);
+    let (mut ghit, mut gtot, mut gcurhit, mut gunmod) = (0, 0, 0, 0);
     for (k, r) in s.runs.iter().enumerate() {
         if only.map_or(false, |o| o != k + 1) || r.picks.is_empty() {
             continue;
@@ -648,28 +742,39 @@ fn check(s: &Snap, only: Option<usize>, verbose: bool) {
         nruns += 1;
         let out = replay(r, &[], true);
         let (mut h, mut t) = (0, 0);
+        let (mut gh, mut gt, mut gc) = (0, 0, 0);
         let mut lines = vec![];
         for (o, p) in out.iter().zip(&r.picks) {
-            if p.cls != "int" {
+            let is_gf = p.cls == "c5" && p.opnum.is_some();
+            if p.cls != "int" && !is_gf {
                 skipped += 1;
                 continue;
             }
-            t += 1;
             let good = o.reg == p.reg && o.how == p.how && o.modelled;
-            let cgood = SCR[o.cur] == p.cur && p.cur_after.as_deref().map_or(true, |c| good && c == SCR[o.cur_after] || !good);
-            if good {
-                h += 1;
-            }
-            if !o.modelled {
-                unmod += 1;
-            }
-            if cgood {
-                curhit += 1;
+            let (dc_p, dc_a, tc_p, tc_a, cgood) = if is_gf {
+                let cp = p.cur_gf.clone().unwrap_or_else(|| "?".into());
+                let ca = p.cur_gf_after.clone().unwrap_or_else(|| "?".into());
+                let ok = cp == "GF0" && ca == "GF0";
+                ("GF0".to_string(), "GF0".to_string(), cp, ca, ok)
+            } else {
+                let ok = SCR[o.cur] == p.cur && p.cur_after.as_deref().map_or(true, |c| good && c == SCR[o.cur_after] || !good);
+                (SCR[o.cur].to_string(), SCR[o.cur_after].to_string(), p.cur.clone(), p.cur_after.clone().unwrap_or_else(|| "?".into()), ok)
+            };
+            if is_gf {
+                gt += 1;
+                if good { gh += 1; }
+                if !o.modelled { gunmod += 1; }
+                if cgood { gc += 1; }
+            } else {
+                t += 1;
+                if good { h += 1; }
+                if !o.modelled { unmod += 1; }
+                if cgood { curhit += 1; }
             }
             if verbose || !good || !cgood {
                 lines.push(format!(
                     "  {:>3} {:>7}  cursor {} -> {}  predicted {:<4} {:<3}  traced {:<4} {:<3} (cursor {} -> {})  {}{}{}",
-                    p.n, off(p), SCR[o.cur], SCR[o.cur_after], o.how, o.reg, p.how, p.reg, p.cur, p.cur_after.as_deref().unwrap_or("?"),
+                    p.n, off(p), dc_p, dc_a, o.how, o.reg, p.how, p.reg, tc_p, tc_a,
                     if good && cgood { "ok" } else if !o.modelled { "NOT MODELLED" } else { "MISS" },
                     if o.why.is_empty() { String::new() } else { format!("  [{}]", o.why) },
                     if verbose { format!("  {}", short(p)) } else { String::new() }
@@ -677,23 +782,31 @@ fn check(s: &Snap, only: Option<usize>, verbose: bool) {
             }
         }
         println!(
-            "run {}{}: {} of {} integer picks predicted{}{}",
+            "run {}{}: {} of {} integer picks predicted{}{}{}",
             k + 1,
             if r.body { " (body)" } else { " (EH funclet)" },
             h, t,
             if r.global_conflicts { "" } else { "  (local conflict mode: no conflict sets in the snapshot, _RegMap only)" },
-            if r.spills > 0 || !r.fixes.is_empty() { format!("  ({} RegSpill, {} RegFixConflict in the trace: not modelled)", r.spills, r.fixes.len()) } else { String::new() }
+            if r.spills > 0 || !r.fixes.is_empty() { format!("  ({} RegSpill, {} RegFixConflict in the trace: not modelled)", r.spills, r.fixes.len()) } else { String::new() },
+            if gt > 0 { format!("  GF class 5: {} of {} predicted (register and how); cursor right at {} of {}", gh, gt, gc, gt) } else { String::new() }
         );
         for l in lines {
             println!("{}", l);
         }
         hit += h;
         tot += t;
+        ghit += gh;
+        gtot += gt;
+        gcurhit += gc;
     }
     println!(
         "scratch: {} of {} integer picks predicted (register and how); cursor right at {} of {}; {} not modelled; {} non-integer picks skipped; {} runs",
         hit, tot, curhit, tot, unmod, skipped, nruns
     );
+    if gtot > 0 {
+        println!("GF (class 5): {} of {} class-5 picks predicted (register and how); GF cursor right at {} of {}; {} not modelled",
+                 ghit, gtot, gcurhit, gtot, gunmod);
+    }
 }
 
 fn whatif(s: &Snap, k: usize, edits: &[Edit]) {
@@ -707,7 +820,7 @@ fn whatif(s: &Snap, k: usize, edits: &[Edit]) {
         }
     }
     let base = replay(r, &[], false);
-    let bad = base.iter().zip(&r.picks).filter(|(o, p)| p.cls == "int" && (o.reg != p.reg || !o.modelled)).count();
+    let bad = base.iter().zip(&r.picks).filter(|(o, p)| (p.cls == "int" || (p.cls == "c5" && p.opnum.is_some())) && (o.reg != p.reg || !o.modelled)).count();
     println!("{} run {}{}: what-if on {} picks", s.func, k + 1, if r.body { " (body)" } else { "" }, r.picks.len());
     if bad > 0 {
         println!("warning: the model misses {} picks of this run without any edit (rasim scratch SNAP): the answer below is unreliable", bad);
@@ -721,17 +834,18 @@ fn whatif(s: &Snap, k: usize, edits: &[Edit]) {
         println!("  new  {:>7}  cursor {} -> {}  {:<4} {}  (inserted temp){}", "", SCR[o.cur], SCR[o.cur_after], o.how, o.reg,
                  if o.why.is_empty() { String::new() } else { format!("  [{}]", o.why) });
     }
-    let (mut changed, mut last) = (0, 0);
+    let (mut changed, mut last, mut changed_gf, mut last_gf) = (0, 0, 0, 0);
     for p in &r.picks {
+        let is_gf = p.cls == "c5" && p.opnum.is_some();
         match by.get(&p.n) {
             None => println!("  {:>3}  {:>7}  removed (was {} {})  {}", p.n, off(p), p.how, p.reg, short(p)),
             Some(o) => {
                 if o.reg != p.reg || o.collide.is_some() {
-                    changed += 1;
-                    last = p.n;
+                    if is_gf { changed_gf += 1; last_gf = p.n; } else { changed += 1; last = p.n; }
+                    let (cp, cr) = if is_gf { ("GF0".to_string(), "GF0".to_string()) } else { (p.cur.clone(), SCR[o.cur].to_string()) };
                     println!(
                         "  {:>3}  {:>7}  {} -> {}  ({} -> {}; cursor {} -> {}){}{}  {}",
-                        p.n, off(p), p.reg, o.reg, p.how, o.how, p.cur, SCR[o.cur],
+                        p.n, off(p), p.reg, o.reg, p.how, o.how, cp, cr,
                         if o.why.is_empty() { String::new() } else { format!("  [{}]", o.why) },
                         o.collide.as_ref().map_or(String::new(), |c| format!("  COLLISION: {}", c)),
                         short(p)
@@ -741,6 +855,7 @@ fn whatif(s: &Snap, k: usize, edits: &[Edit]) {
         }
     }
     let ints = r.picks.iter().filter(|p| p.cls == "int").count();
+    let gfs = r.picks.iter().filter(|p| p.cls == "c5" && p.opnum.is_some()).count();
     let end = out.last().map_or(0, |o| o.cur_after);
     let tend = r.picks.iter().rev().find_map(|p| p.cur_after.as_deref()).map(idx).unwrap_or(0);
     println!(
@@ -750,6 +865,10 @@ fn whatif(s: &Snap, k: usize, edits: &[Edit]) {
         SCR[end],
         if end == tend { " (as traced)".to_string() } else { format!(" (traced {})", SCR[tend]) }
     );
+    if gfs > 0 {
+        println!("what-if (class 5): {} of {} class-5 picks change register{}", changed_gf, gfs,
+                 if changed_gf > 0 { format!(" (last: pick {})", last_gf) } else { String::new() });
+    }
     println!("offsets are listing offsets of the traced compile; an edit that changes code size moves them");
 }
 
