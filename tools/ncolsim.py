@@ -1566,8 +1566,9 @@ WALK_READ = ("extra", "cut", "extend", "r15b", "strict", "used", "cover", "bound
 # (LABEL word 9) after it (NColBestCoverage's and min_regions' flow graph); remainder: the rest of a partly covered region
 # processed again in simulate; uniq: candidates named alike kept apart; loadedmem: NColCheckCanUseLoadedMemOpr's removed
 # definitions. WALK_FULL is the CLI's and il_predict's default; WALK_READ stays as it was (earlier tests stand).
+# improve: NColIsLousyCoverage / NColTryToImproveAllocation on a partial BestCoverage region (docs/c2/ncolor.md 4.5).
 # constfold (not in WALK_FULL): constants folded by the loads' cost test, measured worse (zlib ilfull sim 2690 -> 2680).
-WALK_FULL = WALK_READ + ("minreg", "swcase", "remainder", "uniq", "loadedmem")
+WALK_FULL = WALK_READ + ("minreg", "swcase", "remainder", "uniq", "loadedmem", "improve")
 
 
 def walk_of(f):
@@ -1907,6 +1908,371 @@ def buckets(cands):
     return out
 
 
+def _block_spans(f):
+    """(first tuple, last tuple) of every block, from the state's tuple -> block array (cached)."""
+    if "_bspans" in f:
+        return f["_bspans"]
+    st = f["state"]
+    blk = st.get("blk") or []
+    n = st.get("ntup", len(blk) - 1)
+    sp = {}
+    for t in range(1, min(n + 1, len(blk))):
+        b = blk[t]
+        if b is None:
+            continue
+        if b in sp:
+            sp[b] = (sp[b][0], t)
+        else:
+            sp[b] = (t, t)
+    f["_bspans"] = sp
+    return sp
+
+
+def _bspan(sp, b):
+    return sp.get(b, (None, None))
+
+
+def _merge_adjacent(rr):
+    out = []
+    for lo, hi in sorted(tuple(x) for x in rr):
+        if out and lo <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], hi))
+        else:
+            out.append((lo, hi))
+    return out
+
+
+def _add_avail(lst, lo, hi):
+    out = []
+    for b, e in sorted(list(lst) + [(lo, hi)]):
+        if out and b <= out[-1][1] + 1:
+            out[-1] = (out[-1][0], max(out[-1][1], e))
+        else:
+            out.append((b, e))
+    return out
+
+
+def _loop_at(ctx, b):
+    """The innermost hot zone (loop) of block b as dict(first,last,parent), or None. The IL loop spans are the
+    NColor hot zones for loops of at most ZONE_MAX_BLOCKS blocks (the only ones AdjustWindow uses here)."""
+    if b is None or b >= len(ctx.get("loop", [])):
+        return None
+    l = ctx["loop"][b]
+    if not l:
+        return None
+    inner = ctx["inner"][b]
+    par = None
+    if inner is not None and inner < len(ctx.get("loops", [])):
+        pi = ctx["loops"][inner].get("parent")
+        if pi is not None and pi < len(ctx["loops"]):
+            h = ctx["loops"][pi]["header"]
+            pp = ctx["loop"][h] if h < len(ctx["loop"]) else None
+            if pp:
+                par = dict(first=pp[0], last=pp[1])
+    return dict(first=l[0], last=l[1], parent=par)
+
+
+def _lousy_coverage(f, c, pieces_raw, ctx, sp):
+    """NColIsLousyCoverage 0x1038d181 and its helpers: the deepest loop among the pieces with appearances whose
+    covered range does not fully cover the region's accesses in the loop. -> (b, e) window of the first/last
+    access in the bad block (or the last accessed block), or None."""
+    if not c.get("apps") or not c.get("ranges"):
+        return None
+    st = f["state"]
+    tm = il_tupmap(f)
+    if tm is None:
+        return None
+    blk = st.get("blk") or []
+    B = lambda t: blk[t] if t is not None and 0 <= t < len(blk) else None
+    # FillInRangesAppears: [begin, end, first, last, weight, flag]
+    filled, tot = fill_appears(f, c, pieces_raw)
+    if not filled:
+        return None
+    best_d, best_loop = -1, None
+    for p in filled:
+        if not p[4]:
+            continue
+        b = B(p[0])
+        if b is None or b >= len(ctx.get("ldepth", [])):
+            continue
+        d = ctx["ldepth"][b]
+        if d > best_d:
+            lp = _loop_at(ctx, b)
+            if lp is not None:
+                best_d, best_loop = d, lp
+    if best_loop is None or best_d <= 0:
+        return None
+    lo_b, hi_b = best_loop["first"], best_loop["last"]
+    lf, _ = _bspan(sp, lo_b)
+    _, ll = _bspan(sp, hi_b)
+    if lf is None or ll is None:
+        return None
+    # region spans the whole loop (R+0x24 / R+0x28 are its first / last appearance)
+    fst = c.get("first")
+    lst = c.get("last")
+    if fst is None or lst is None or fst > lf or lst < ll:
+        return None
+    rr = [tuple(x) for x in c["ranges"]]
+    # helper 1038d28c: is the loop fully covered by the pieces?
+    ps = [(p[0], p[1], p[5]) for p in filled]
+    ps.sort()
+    i = 0
+    while i < len(ps) and ps[i][1] < lf:
+        i += 1
+    full = i < len(ps) and ps[i][0] <= lf   # helper 1038d28c returned 0 (lousy) when not
+    j = i
+    if full:
+        while j < len(ps) and ps[j][1] < ll:
+            pe, flag = ps[j][1], ps[j][2]
+            b = B(pe)
+            _, bl = _bspan(sp, b)
+            if bl is not None and pe != bl:
+                if not any(hi == pe and lo <= pe for lo, hi in rr):
+                    full = False
+                    break
+            else:
+                if flag:
+                    full = False
+                    break
+            j += 1
+    if full:
+        if j >= len(ps) or ps[j][0] > ll:
+            full = False
+    if full:
+        return None
+    # helper 1038d344: first/last access of R per block, against the piece covering that block; the saved last
+    # accessed window is returned when every accessed block is covered (a piece stopping inside a block is what
+    # made helper 28c lousy).
+    ds, us = _defs_uses(f, c)
+    acc = sorted(set(ds) | set(us))
+    saved = None
+    for b in range(lo_b, hi_b + 1):
+        bf, bl = _bspan(sp, b)
+        if bf is None:
+            continue
+        ab = [t for t in acc if bf <= t <= bl]
+        if not ab:
+            continue
+        fa, la = ab[0], ab[-1]
+        cov = any(lo <= fa and la <= hi for lo, hi, _x in ps if lo <= bl and hi >= bf)
+        if not cov:
+            return (fa, la)
+        saved = (fa, la)
+    return saved
+
+
+def _postdom_blocks(ctx):
+    """Block -> set of postdominators (for SearchForRegionWithGap's def-cost test)."""
+    n = len(ctx.get("first", []))
+    succ = ctx["succ"]
+    pd = [set(range(n)) for _ in range(n)]
+    if n:
+        exitb = n - 1
+        pd[exitb] = {exitb}
+    changed = True
+    while changed:
+        changed = False
+        for b in range(n - 1, -1, -1):
+            ss = succ[b]
+            if b == n - 1:
+                continue
+            if not ss:
+                nd = {b}
+            else:
+                nd = {b} | set.intersection(*(pd[s] for s in ss))
+            if nd != pd[b]:
+                pd[b], changed = nd, True
+    return pd
+
+
+def _search_gap(f, c, st, av, done, begin, end, u, ctx, sp):
+    """NColSearchForRegionWithGap 0x102b03d5 [C, docs 4.5]: the cheapest processed region of a register in the
+    useable set with a gap containing [begin,end]. -> None or dict(vsym, vreg, vc, b, e, ranges)."""
+    if "_cand_by_sym" not in f:
+        f["_cand_by_sym"] = {x.get("sym"): x for x in f["cands"] if x.get("sym") is not None}
+    cmap = f["_cand_by_sym"]
+    blk = st.get("blk") or []
+    B = lambda t: blk[t] if 0 <= t < len(blk) else None
+    tm = il_tupmap(f)
+    pd = _postdom_blocks(ctx) if tm is not None else None
+    # lifetime index order: every processed lifetime, each of its regions
+    items = []
+    for sym in done:
+        vc = cmap.get(sym)
+        if vc is None:
+            continue
+        items.append((vc.get("index", 1 << 30), vc.get("first", 0), sym, vc))
+    items.sort()
+    best = None
+    for _idx, _fst, vsym, vc in items:
+        if not done.get(vsym):
+            continue
+        _ds, _us = _defs_uses(f, vc)
+        vapps = sorted(set(vc.get("apps") or []))
+        vdefs = sorted(set(_ds))
+        for ent in done.get(vsym) or []:
+            if not ent:
+                continue
+            vreg = ALIAS.get(ent[0])
+            vranges = [tuple(x) for x in (ent[1] or [])]
+            if not vranges or vreg not in u:
+                continue
+            if not any(lo <= begin and end <= hi for lo, hi in vranges):
+                continue
+            if any(begin <= t <= end for t in (_ds + _us)):
+                continue
+            # FindSrcRegInterf: in one block, no instruction there reads an overlapping register
+            if B(begin) == B(end) and tm is not None:
+                bf, bl = _bspan(sp, B(begin))
+                bad = False
+                for t in range(bf or 1, (bl or 0) + 1):
+                    tu = tm.get(t)
+                    if tu is None or tu["kind"] != "I":
+                        continue
+                    if vreg in _phys_in(tu["src"]):
+                        bad = True
+                        break
+                if bad:
+                    continue
+            merged = _merge_adjacent(vranges)
+            run = next((x for x in merged if x[0] <= begin and end <= x[1]), None)
+            if run is None:
+                continue
+            prev = [a for a in vapps if a <= begin]
+            lo = prev[-1] + 1 if prev else run[0]
+            nxt = [a for a in vapps if a > begin]
+            hi = nxt[0] - 1 if nxt else run[1]
+            lo, hi = max(lo, run[0]), min(hi, run[1])
+            if lo > begin or hi < end:
+                continue
+            # cost: defs reaching [begin] with no later def at or before begin in the same or a postdominating block
+            cost = 0
+            if tm is not None:
+                for d in vdefs:
+                    if d > begin:
+                        continue
+                    bd = B(d)
+                    later = False
+                    for d2 in vdefs:
+                        if d < d2 <= begin:
+                            b2 = B(d2)
+                            if b2 == bd or (pd is not None and bd is not None and b2 is not None and
+                                             b2 < len(pd) and bd in pd[b2]):
+                                later = True
+                                break
+                    if not later:
+                        cost += 1 << depth(st, bd)
+            # zone preference: a gap covering the hot zone of begin's block beats one without
+            zp = 0
+            lp = _loop_at(ctx, B(begin))
+            if lp is not None:
+                zf, _ = _bspan(sp, lp["first"])
+                _, zl = _bspan(sp, lp["last"])
+                if zf is not None and zl is not None and lo < zf and hi > zl:
+                    zp = 1
+            score = (zp, -cost, hi - lo)
+            if best is None or score > best["score"]:
+                best = dict(score=score, vsym=vsym, vreg=vreg, vc=vc, b=lo, e=hi, ranges=vranges)
+    return best
+
+
+def _adjust_window(f, begin, end, gap_b, gap_e, ctx, sp):
+    """NColAdjustWindow 0x1032c188: grow the window over the hot zone containing begin when the gap covers it
+    before/after, and snap the ends to whole blocks; the begin block extends backwards over whole blocks inside
+    the gap."""
+    blk = f["state"].get("blk") or []
+    B = lambda t: blk[t] if 0 <= t < len(blk) else None
+    expanded = False
+    lo, hi = begin, end
+    lp = _loop_at(ctx, B(begin))
+    if lp is not None:
+        gb, ge = B(gap_b), B(gap_e)
+        cur = lp
+        while cur is not None and gb is not None and ge is not None and gb < cur["first"] and ge > cur["last"]:
+            fb = cur["first"] - 1
+            lb = cur["last"] + 1
+            _, lo = _bspan(sp, fb)
+            hi, _ = _bspan(sp, lb)
+            if lo is None or hi is None:
+                break
+            expanded = True
+            cur = cur.get("parent")
+    if expanded:
+        blo = B(lo)
+        # extend begin left over whole blocks inside the victim gap
+        while blo is not None and (blo - 1) in sp:
+            pf, pl = sp[blo - 1]
+            if pf >= gap_b and pl <= gap_e:
+                blo -= 1
+            else:
+                break
+        bf, _ = _bspan(sp, blo)
+        if bf is not None:
+            lo = bf
+        bhi = B(hi)
+        _, bl = _bspan(sp, bhi)
+        if bl is not None:
+            hi = bl
+    else:
+        blo, bhi = B(lo), B(hi)
+        bf, _ = _bspan(sp, blo)
+        _, bl = _bspan(sp, bhi)
+        if bf is not None:
+            lo = bf
+        if bl is not None:
+            hi = bl
+    return lo, hi
+
+
+def _try_improve(f, c, st, av, done, covp, ctx, sp):
+    """NColTryToImproveAllocation 0x1032c049 for a partial BestCoverage region with a lousy loop: search a victim
+    gap, adjust the window, check the loop-depth/uses tests, steal the victim's register over the window and fill
+    f668 with the intersection of the region's ranges and the window. -> (register, victim info) or None."""
+    if ctx is None or not c.get("_covered") or not c.get("ranges") or c.get("sym") is None:
+        return None
+    if il_tupmap(f) is None:
+        return None
+    lz = _lousy_coverage(f, c, covp, ctx, sp)
+    if lz is None:
+        return None
+    begin, end = lz
+    u = useable(c)
+    if u is None:
+        u = set(INT_ORDER)
+    vic = _search_gap(f, c, st, av, done, begin, end, u, ctx, sp)
+    if vic is None:
+        return None
+    nb, ne = _adjust_window(f, begin, end, vic["b"], vic["e"], ctx, sp)
+    blk = st.get("blk") or []
+    ldepth = lambda t: (ctx["ldepth"][blk[t]] if t is not None and 0 <= t < len(blk) and
+                        blk[t] < len(ctx.get("ldepth", [])) else 0)
+    # unless force: the adjusted end lies at a different loop depth than the original end (0x1032c0bb compares
+    # f670[new end] with f670[old end])
+    if ldepth(ne) == ldepth(end):
+        return None
+    _ds, us = _defs_uses(f, c)
+    if not any(nb <= t <= ne for t in us):
+        return None
+    vreg = vic["vreg"]
+    if vreg not in NUM or NUM[vreg] not in av:
+        return None
+    # NColAddWindowToRegAvail then NColSubtractWindowFromRegion on the victim's held ranges
+    av[NUM[vreg]] = _add_avail(av[NUM[vreg]], nb, ne)
+    entl = done.get(vic["vsym"]) or []
+    for ent in entl:
+        if ent and ALIAS.get(ent[0]) == vreg:
+            cut = _subtract([tuple(x) for x in (ent[1] or [])], [(nb, ne)])
+            ent[1] = cut
+    done[vic["vsym"]] = [e for e in entl if e and e[1]]
+    # NColNewTupleRangesFromWindow: f668 = intersection of R's ranges with [nb, ne], flags 0
+    pieces = [(lo, hi, 0) for lo, hi in _intersect([tuple(x) for x in c["ranges"]], [(nb, ne)])]
+    if not pieces:
+        return None
+    c["_covered"] = [(lo, hi) for lo, hi, _x in pieces]
+    c["_covered_p"] = pieces
+    return vreg, vic
+
+
 def simulate(f, prio_of=None, lists=None, prefs_of=None, watch=None):
     """Allocate a function's integer single-range-set candidates with the model only: the order from the model's
     priorities within the traced buckets (ties by the traced position), each by preferences then the order walk,
@@ -2019,6 +2385,10 @@ def simulate(f, prio_of=None, lists=None, prefs_of=None, watch=None):
                          pw={r_: list(v) for r_, v in (pw.items() if pw is not None else [])},
                          done={k: [[g_, list(h_)] for g_, h_ in v] for k, v in done.items()})
         r, extra = pick(f, c, st, av, pw, prefs, extra, done=done)
+        if r is not None and "improve" in walk_of(f) and il_tupmap(f) is not None:
+            imp = _try_improve(f, c, st, av, done, c.get("_covered_p"), _bc_ctx(f), _block_spans(f))
+            if imp is not None:
+                r, _vic = imp
         if watch is not None and c["name"] == watch.get("name"):
             watch["got"] = r
         cov = c.pop("_covered", None)
@@ -3398,7 +3768,7 @@ def il_blocks(tups, swcase=False):
     if swcase:
         cl = [i for i, b in enumerate(blocks)
               if any(t["kind"] == "L" and len(t["words"]) > 9 and t["words"][9] for t in b["tups"])]
-        sws = [i for i, b in enumerate(blocks) if any(t["kind"] == "I" and t["op"] == "OPSWITCH" for t in b["tups"])]
+    sws_all = [i for i, b in enumerate(blocks) if any(t["kind"] == "I" and t["op"] == "OPSWITCH" for t in b["tups"])]
     for i, b in enumerate(blocks):
         ins = [t for t in b["tups"] if t["kind"] == "I"]
         last = ins[-1] if ins else None
@@ -3410,9 +3780,14 @@ def il_blocks(tups, swcase=False):
             if tgt is not None:
                 succ.append(tgt)
         if op in ("OPSWITCH",):
-            succ = cases             # no case list in the dump: the labels no branch names
-            if swcase and cl:
-                succ = [k for k in cl if max([j for j in sws if j < k] or sws) == i]
+            # no case list in the dump: the labels no branch names, each switch's own by block order; 17.00's
+            # word-9 case flag when it is the boolean flag (`cl`), else the unreferenced labels after the switch
+            # up to the next switch (19.38 word 9 is a line/offset value: tok.c expr's two switches share the
+            # unreferenced labels, and giving both to each made rhs$1 live into the first switch).
+            src = cl if swcase and cl else cases
+            own = [k for k in src if (max([j for j in sws_all if j < k]) if [j for j in sws_all if j < k] else
+                                       (sws_all[0] if sws_all else -1)) == i]
+            succ = own if own else cases
         elif op not in ("jmp", "_eret", "ret") and i + 1 < len(blocks):
             succ.append(i + 1)
         b["succ"] = list(dict.fromkeys(succ))
@@ -4612,7 +4987,7 @@ SUBSUME_ADJACENT = True   # il_subsume: the union joins ranges that only touch (
                           # "dead-first" (`deadfirst`): only a dead lifetime's range right before a survivor's
 
 
-def il_subsume(pre, xpre, index=None, adjacent=None):
+def il_subsume(pre, xpre, index=None, adjacent=None, events=None):
     """NColSubsumption (0x1009ab40) + NColCombineLifetimes (0x101475b0) on the IL before it (docs/c2/ncolor.md 12):
     lifetimes in index order; for each copy `mov L <- S` defining the whole L from an untied S at offset 0: no def of
     L inside S's ranges (but at a range end, the copy L <- S itself or a tuple reading S where S dies), and no def of
@@ -4721,6 +5096,8 @@ def il_subsume(pre, xpre, index=None, adjacent=None):
                 surv, dead = S, r
             else:
                 surv, dead = r, S
+            if events is not None:
+                events.append((surv, dead))
             for x, key in ((L[r], "defs"), (L[r], "apps"), (L[S], "uses"), (L[S], "apps")):
                 if t_n in x[key]:
                     x[key].remove(t_n)
@@ -5431,6 +5808,133 @@ IL_SIM = ("foldsim", "e8regs", "zoneswitch", "swlive")
 R12_R15 = ("r12", "r13", "r14", "r15")
 
 
+def _il_pre_union_1938(f, g, x, xpre):
+    """19.38's lifetime ranges after NColSubsumption / NColFoldTooCheap: NColBuildInfo built them on the IL before
+    the two passes (`il_pre`), and NColCombineLifetimes merged the ranges of each absorbed lifetime into its survivor
+    (NColInsertRangeList 0x10143aa4: overlap, or adjacency in one block or across a successor edge). The post-IL dump
+    (`il`) tells which roots were absorbed and under which survivor (il_premap plus the removed copy / fold tuples).
+    Rewrites x's ranges (and the same fields on g's candidates) from those unions; candidates without a pre group stay
+    on the post-IL recomputation."""
+    import collections
+    pre = il_parse(f["il_pre"])
+    post = il_parse(f["il"])
+    preby = {t["n"]: t for t in pre if t["kind"] == "I"}
+    postby = {t["n"]: t for t in post if t["kind"] == "I"}
+    pm = il_premap(pre, post)
+    mp = {r: q for r, q in pm.items() if q in x["cands"]}
+    for r in xpre["cands"]:
+        if r not in mp and r in x["cands"]:
+            mp[r] = r
+    # a root that appears only in removed copy/fold tuples maps to its survivor through those tuples
+    changed = True
+    while changed:
+        changed = False
+        for r in list(xpre["cands"]):
+            if r in mp:
+                continue
+            outs = []
+            for t in pre:
+                if t["kind"] != "I":
+                    continue
+                b = postby.get(t["n"])
+                if not (b and b["op"] == "op87f" and not b["dst"] and not b["src"] and t["op"] != "op87f"):
+                    continue
+                ds, ss = t.get("dstr") or [], t.get("srcr") or []
+                if r not in ds and r not in ss:
+                    continue
+                for q in (ss if r in ds else ds):
+                    if q in mp:
+                        outs.append(mp[q])
+            outs = list(dict.fromkeys(outs))
+            if outs:
+                mp[r] = outs[0] if len(outs) == 1 else tuple(outs)
+                changed = True
+    blocks = il_blocks(post, swcase="swlive" in (f.get("walk") or ()) and False)
+    blk = {}
+    for i, b in enumerate(blocks):
+        for t in b["tups"]:
+            blk[t["n"]] = i
+    def adj(lo, hi):
+        return lo == hi + 1 and lo in blk and hi in blk and \
+            (blk[lo] == blk[hi] or blk[lo] in blocks[blk[hi]]["succ"])
+    events = []
+    il_subsume(pre, xpre, adjacent="dead-first", events=events)
+    def insert(out, v):
+        out = [list(q) for q in out]
+        for db, de in sorted(v):
+            i = 0
+            while i < len(out) and out[i][0] <= db:
+                i += 1
+            if i > 0 and out[i - 1][1] >= db:
+                cur = out[i - 1]
+                cur[0] = min(cur[0], db)
+                cur[1] = max(cur[1], de)
+                j = i
+                while j < len(out):
+                    lo, hi = out[j]
+                    if lo <= cur[1] or adj(lo, cur[1]):
+                        cur[1] = max(cur[1], hi)
+                        out.pop(j)
+                    else:
+                        break
+            else:
+                cur = [db, de]
+                j = i
+                while j < len(out):
+                    lo, hi = out[j]
+                    if lo <= cur[1] or adj(lo, cur[1]):
+                        cur[1] = max(cur[1], hi)
+                        out.pop(j)
+                    else:
+                        break
+                out.insert(i, cur)
+        return [tuple(q) for q in out]
+    def target(r):
+        q = mp.get(r)
+        return q if q is not None else r
+    evrank = {}
+    for k, (surv, dead) in enumerate(events):
+        if target(surv) == target(dead) and dead not in evrank:
+            evrank[dead] = k
+    groups = collections.defaultdict(list)
+    for r, v in xpre["cands"].items():
+        q = mp.get(r)
+        if isinstance(q, tuple):
+            for qq in q:
+                groups[qq].append((r, list(v["ranges"])))
+        elif q is not None:
+            groups[q].append((r, list(v["ranges"])))
+    ix = il_index(pre)
+    def key(r):
+        return (0, evrank[r]) if r in evrank else (1, ix.get(r, 1 << 30))
+    def union(items, surv):
+        out, others = [], []
+        for r, rr in items:
+            if r == surv:
+                out = [tuple(q) for q in rr]
+            else:
+                others.append((key(r), rr))
+        others.sort(key=lambda z: z[0])
+        for _k, rr in others:
+            out = insert(out, rr)
+        return out
+    for c in g["cands"]:
+        sym = c.get("sym")
+        if sym not in groups:
+            continue
+        rr = union(groups[sym], sym)
+        if not rr:
+            continue
+        c["ranges"] = rr
+        c["first"], c["last"] = rr[0][0], rr[-1][1]
+        if c.get("prio_input"):
+            c["prio_input"] = dict(c["prio_input"], first=c["first"], last=c["last"],
+                                   ranges=[tuple(q) for q in rr])
+        if sym in x["cands"]:
+            x["cands"][sym]["ranges"] = rr
+            x["cands"][sym]["first"], x["cands"][sym]["last"] = c["first"], c["last"]
+
+
 def il_model_state(f, use=IL_USE + IL_MODEL):
     """il_state() plus the inputs of part 2 named in `use`: tied / prefwin (il_tied, or il_tied_pre), prefs
     (il_pref_sources: the record gets `prefs_src`, resolved in simulate), useable, anti, order (the record gets
@@ -5456,9 +5960,14 @@ def il_model_state(f, use=IL_USE + IL_MODEL):
     st = g["state"]
     pre = il_parse(f["il_pre"]) if f.get("il_pre") else None
     xpre = il_inputs(g, "il_pre") if pre is not None else None
+    if pre is not None and str(f.get("c2") or "").startswith("19.38"):
+        _il_pre_union_1938(f, g, x, xpre)
     e4 = f.get("fflags") if f.get("fflags") is not None else (f.get("perfunc") or {}).get("e4")
+    c2 = str(f.get("c2") or "")
     if "fpread" in use and e4 is not None:
-        uses_fp = bool(e4 & 0x80)                  # FUNC+0xe4 & 0x80 as read (NColor's entry, NColMdPerFuncInit's)
+        # 17.00/19.29: FUNC+0xe4 & 0x80; 19.38: FUNC+0xfc & 0x2000 (the flag word is at +0xfc there; see
+        # NColMdAdjustPriority 0x1035eefd: test dword [CurFunc+0xfc], 0x2000)
+        uses_fp = bool(e4 & (0x2000 if c2.startswith("19.38") else 0x80))
     else:
         uses_fp = il_uses_float(pre if pre is not None else tups) or il_uses_float(tups)
     if "tied" in use:
@@ -5489,7 +5998,8 @@ def il_model_state(f, use=IL_USE + IL_MODEL):
             rbp = (il_rbp_reserved_read if "rbpread" in use else il_rbp_reserved)(src, st.get("speed", 1))
         rbp = rbp or il_has_try(tups)
         e8 = (f.get("perfunc") or {}).get("e8")
-        drop = R12_R15 if "e8regs" in use and e8 is not None and e8 & 0x1000 else ()
+        # 19.38 removes r12..r15 when TLS+0xd470 != 0 (NColMdPerFuncInit cold 0x1042a52d), not FUNC+0xe8 & 0x1000
+        drop = R12_R15 if "e8regs" in use and e8 is not None and e8 & 0x1000 and not c2.startswith("19.38") else ()
         for c in g["cands"]:
             t = ty.get(c.get("sym"))
             u = il_useable(c, t, frame_rbp=rbp, drop=drop)

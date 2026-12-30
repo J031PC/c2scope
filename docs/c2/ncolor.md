@@ -506,7 +506,8 @@ the CLI and of `il_predict` (the functions' module default stays the earlier wal
 | cover | 4.4 (best_coverage), and the traced regions' kept pieces (c2ncol --cov's `separate`) in replay's cuts | 18 |
 | bound | 4.3 B.3 with NColPhysregInOprList's processed regions | 0 (as read) |
 | pwlink | 4.3's linked window lists (PWLinks; for traced inputs the hidden windows from the traced ties, windows and indices when they give the probe's visible lists) | 1 |
-| remainder | simulate processes the rest of a partly covered region again (without TryToImprove / folds / MakePhysregAvail: worse, -3 sim) | - |
+| remainder | simulate processes the rest of a partly covered region again (without folds / MakePhysregAvail: worse, -3 sim) | - |
+| improve | NColIsLousyCoverage + NColTryToImproveAllocation on a partial BestCoverage region: search a register's gap, adjust the window, steal it over the window (4.9, 12.7); closes the last 19.38 sim misses | 19.38 sim +2 |
 
 **The 84 replay misses of 12.5, by kind** (zlib 1.2.1 /O2, traced inputs; every one is now explained):
 
@@ -550,14 +551,14 @@ inflateBack's block 133 and the model does not (in_desc$1: 145 against 129). tes
 il_predict on the eqif / copies variants: 20 / 20, 12 / 12 (every candidate: 139 / 139, 88 / 88) either way.
 Offline test: `ncolsim_walk_tests` (tests/run_tests.py).
 
-**Not modelled** (as of 4.8; 4.9 closed the first, the `remainder` and `foldext` points): NColRangesToMinTupleRegions (what a split region keeps of its pieces); NColTryToImproveAllocation,
-NColSearchForRegionWithGap and NColMakePhysregAvail (a region without a register: simulate takes the trace's
-regions for it); the remainder of a partly covered region in simulate (`remainder`, measured worse without the
-above); `foldext` still decides with the earlier candidates' traced registers (the folds change the lists of the
-candidates processed after the folded one, which il_model_state computes before simulate runs; deciding them in
-simulate's order means recomputing those lists there); the PGO weights of NColBestCoverage.
+**Not modelled** (as of 4.8; 4.9 closed the first and the `remainder` / `foldext` points; 12.7 closed
+NColTryToImproveAllocation / NColSearchForRegionWithGap): NColRangesToMinTupleRegions (what a split region keeps of
+its pieces); NColMakePhysregAvail (a region without a register: simulate takes the trace's regions for it); `foldext`
+still decides with the earlier candidates' traced registers (the folds change the lists of the candidates processed
+after the folded one, which il_model_state computes before simulate runs; deciding them in simulate's order means
+recomputing those lists there); the PGO weights of NColBestCoverage.
 
-### 4.9 Split regions as read, and the rest of the walk (`walk` keys minreg, swcase, remainder, uniq, loadedmem; 2026-11-22)
+### 4.9 Split regions as read, and the rest of the walk (`walk` keys minreg, swcase, remainder, uniq, loadedmem, improve; 2026-11-22)
 
 **NColRangesToMinTupleRegions (0x100c7bb0; ecx = L, edx = NCOLRANGE array, stack: n, flag) [C].** The entries are
 NColBestCoverage's pieces (f668, 0x18 bytes: begin, end, first / last appearance, weight, word 5 = 1 for a piece that
@@ -632,7 +633,15 @@ it). This was every remaining ilfull sim miss of zlib.
 
 **`remainder`** now (with minreg) gains: zlib sim +1, our sources +2 (it lost 3 with the unminimized rest).
 
-**Numbers** (WALK_FULL = WALK_READ + minreg, swcase, remainder, uniq, loadedmem; IL_SIM, 12.6, in ilfull; each key
+**`improve`** (`_lousy_coverage`, `_search_gap`, `_adjust_window`, `_try_improve`; 12.7): after a partial BestCoverage
+pick, NColIsLousyCoverage checks the deepest loop the region spans against the covering pieces; if lousy,
+NColSearchForRegionWithGap picks the cheapest already-processed region whose register is useable and free over the
+window (def cost with postdominators, FindSrcRegInterf in one block, hot-zone preference), NColAdjustWindow extends
+the window over the hot zone and snaps it to whole blocks, and the region steals that register's window with
+NColAddWindowToRegAvail / NColSubtractWindowFromRegion. On 19.38 this closes `lz_compress head$1` and `merge_runs
+b$1`; tests/data/ncol/split ilfull before 630 / 596 -> after (with the whole walk) 635 / 635.
+
+**Numbers** (WALK_FULL = WALK_READ + minreg, swcase, remainder, uniq, loadedmem, improve; IL_SIM, 12.6, in ilfull; each key
 measured on top of the others and left out in turn: none loses anywhere):
 
 | | replay int | sim | ilfull replay | ilfull sim |
@@ -645,17 +654,16 @@ measured on top of the others and left out in turn: none loses anywhere):
 | the same after | **225** | **225** | **225** | **225** |
 | fixtures (ncol, il, ilpre, xmm, calls, flags, fold, bucket, walk) | equal or better: xmm sim 315 / 315, fold 375 / 375, ncol sim 290 / 291 | | | |
 
-tests/data/ncol/split (vm, tok, sortx, lz, fmt, hmap; 635 candidates): replay 634 -> 635, sim 620 -> 631, ilfull 629 /
-593 -> 635 / 635 (`ncolsim_split_tests`). Traced-input sim is left at 2670 on zlib by inputs read at processing (the
+tests/data/ncol/split (vm, tok, sortx, lz, fmt, hmap; 635 candidates): replay 634 -> 635, sim 620 -> 631, ilfull 630 /
+596 -> 635 / 635 (`ncolsim_split_tests`). Traced-input sim is left at 2670 on zlib by inputs read at processing (the
 traced lists of scan_tree, gen_bitlen, gen_codes), not by the walk.
 
 **Measured worse, not default**: `constfold` (a constant definition folded by the loads' cost test, the constant path
 of NColMdNoFoldBenefit not read): zlib ilfull sim 2690 -> 2680; 42 of 45 such folds are right, but 144 folded
 constants have a register free (another criterion).
 
-**Not modelled**: NColTryToImproveAllocation, NColSearchForRegionWithGap, NColMakePhysregAvail: in zlib and our sources
-(about 3900 regions) one region whose NColDeterminePhysregAvail found nothing gets a register (qsort_int s24, r10) and
-one partly covered region gets another (heapsort_recs t469, r13d): too few to check a model against.
+**Not modelled**: NColMakePhysregAvail: in zlib and our sources (about 3900 regions) one region whose
+NColDeterminePhysregAvail found nothing gets a register (qsort_int s24, r10): too few to check a model against.
 NColMdCanReplaceCandWithMemWithAlignment (NColMdCanReplaceCandWithMem 0x100cb900, a 2.4 KB switch on the opcode, then
 MscCheckSymAlignmentConstraint): the shapes of 12.4. The PGO weights of NColBestCoverage.
 
@@ -1526,7 +1534,9 @@ il_apply_fold_too_cheap): priorities **3189 / 3189**, lists 3188 / 3188. IL_SUB 
 il_subsume merges a float function's copies differently (pos$1 / t3770: 4 candidates' lists), sim 306 against 309.
 
 **Float flag and frame score as read** (`fpread`, `rbpscore`) **[C]**: the flag from `fflags` (else `perfunc`'s FUNC+0xe4,
-else il_uses_float); zlib has no function with it, the fixtures two whose float leaf the optimizer removed. The frame
+else il_uses_float); zlib has no function with it, the fixtures two whose float leaf the optimizer removed. On 19.38 the
+gate is instead FUNC+0xfc & 0x2000 (the export's 19.38 `perfunc`/flag word mapping), not 17.00's FUNC+0xe4 & 0x80;
+`fpread` tests the build's word. The frame
 score from `perfunc` (TLS+0x1196c): zlib inflateBack 559, inflate 186, inflate_table 186 (the three that reserve rbp),
 then compress2 73; computed (il_rbp_score) it matches the probe in 97 / 97 functions and 26 / 26 fixture functions when a
 memory leaf whose +0x2c SYM is not in the dump scores 6 only on an OPLOCALSCALED leaf (an index into a local array: its
@@ -1561,17 +1571,54 @@ IL_SUB's float coalescing; inflateBack have$1's ranges and gen_bitlen base$1's a
 - **`e8regs`** **[C]**: NColMdPerFuncInit (0x10092669) subtracts TLS+0x119b4..0x119c0 (r12..r15 per size) from the
   initial sets instead of adding them when FUNC+0xe8 & 0x1000 (c2ncol's PERFUNC probe, `perfunc.e8`): set in our
   recursive functions (sortx.c qsort_int, tok.c atom / expr; none in zlib) **[I for the meaning]**. Useable sets 836 / 836
-  of our sources (781 without).
+  of our sources (781 without). 19.38's NColMdPerFuncInit does not have this FUNC+0xe8 condition, so the r12-r15 drop
+  is disabled for 19.38 exports.
 - **`zoneswitch`** **[I, measured]**: the zone depth (blockinfo +0x2c) of a loop's blocks that a switch of that loop
   strictly dominates is one less (blocks of inner loops keep it); this replaces the 100-block bound of section 11
   (inflate's and inflateBack's loops have the switch at the header). Zone depth per block: zlib 2431 / 2431 (unchanged),
   our sources 726 / 726 (669 with the bound), held out (fmt.c's 146-block format loop keeps its zone before the switch
   and on its latch path) 296 / 296. NColBuildHotZones itself is not read.
 - **`swlive`**: il_blocks' switch successors by 4.9's case labels for the liveness and the live counts (a value used
-  by a second switch's cases was live into the first: tok.c expr rhs$1).
+  by a second switch's cases was live into the first: tok.c expr rhs$1). When LABEL word 9 is not a 0/1 flag (19.38:
+  an offset/line value), each switch takes the unreferenced labels from its own block position up to the next switch
+  instead of all switches sharing every label; both Python and Rust `il_blocks` do this, and 19.38 switch liveness
+  matches the trace.
 
 zlib: unchanged (ilfull replay 2669 / 2669, sim 2690 / 2690 with WALK_FULL); our sources ilfull replay 705 -> 706, sim
 763 -> 769 (e8regs +4 / +1, zoneswitch +13 sim, swlive +1 / +3).
+
+### 12.7 19.38 closure: pre-subsumption ranges, improve, paths (2026-12-30)
+
+The 19.38 corpus (15 `tests/data/ncol` sources, 198 functions, 1816 candidates; exports saved outside the repo) is now
+100% on every modelled command:
+
+| command | result |
+|---|---|
+| `prio` | **1816 / 1816** |
+| `replay` (traced inputs) | **1639 / 1639 int + 90 / 90 xmm** |
+| `sim` (traced inputs, Python and Rust) | **1729 / 1729** (was 1727 / 1729) |
+| `ilfull` replay | **1639 / 1639 int + 90 / 90 xmm** |
+| `ilfull` sim | **1729 / 1729** (was 1710 / 1729) |
+
+What closed the IL-only gap (all conditional on 19.38 exports where 17.00 differs; 17.00 suites unchanged):
+
+- **Pre-subsumption lifetime ranges (`_il_pre_union_1938`)**: 19.38's NColBuildInfo built ranges on the IL before
+  NColSubsumption / NColFoldTooCheap (`il_pre`); NColCombineLifetimes merged each absorbed lifetime's ranges into its
+  survivor through `NColInsertRangeList` (overlap, or adjacency in one block or across a successor edge). The helper
+  maps pre-subsumption webs to post-IL candidates with `il_premap` plus the removed copy/fold tuples, replays
+  `il_subsume` events in dead-first order to get the absorption order, unions the range lists, and rewrites the
+  candidate ranges, first/last and `prio_input`. The last `NColInsertUse` / fold IL range mismatches disappear.
+- **Partial BestCoverage (`improve`, 4.9)**: NColIsLousyCoverage + NColSearchForRegionWithGap + NColAdjustWindow +
+  NColTryToImproveAllocation; `WALK_FULL` now includes `improve`, Python and Rust.
+- **19.38 flag/liveness details**: float gate FUNC+0xfc & 0x2000 (not 17.00's FUNC+0xe4 & 0x80); `e8regs`' r12-r15
+  drop disabled (its FUNC+0xe8 & 0x1000 test is a 17.00 condition); per-switch label grouping for non-boolean word 9
+  in IL liveness.
+- **Rust parity**: the Rust `c2scope ncolsim` engine ports `improve` and the switch grouping; on the 19.38 corpus its
+  default `prio` / `replay` / `sim` are 1816 / 1639+90 / 1729, and `tests/ncolsim_rs_diff.py --quick` agrees on all
+  132 cases.
+
+Not closed here: 19.29 live verification (no local 19.29 toolchain and PR #39's private 23-fixture dataset is not
+committed); NColMakePhysregAvail, the PGO weights and the constants' fold path remain as listed in 4.9 / 4.8.
 
 ## 13. The split/spill report and the original's frame, side by side (tools/ncolspill.py, 2026-11-23)
 
@@ -1631,7 +1678,8 @@ without a compile.
 tools/c2rs is built; `C2SCOPE_PY=1` or a checkout without the build keeps the Python code. The crate ports what those
 four commands reach with the CLI's records: the priority formula, the order walk with every WALK_FULL rule (extra,
 cut, extend with il_proc_folds' fold test, r15b, strict, used, cover = NColBestCoverage, bound, pwlink, minreg with
-NColSeparateProcessedRegion / NColRangesToMinTupleRegions, swcase, remainder, uniq, loadedmem), the preference-window
+NColSeparateProcessedRegion / NColRangesToMinTupleRegions, swcase, remainder, uniq, loadedmem, improve =
+NColIsLousyCoverage / NColTryToImproveAllocation), the preference-window
 lists (PWLinks, il_prefwin_lists), replay, simulate (traced buckets, the model's priorities) and il_inputs (il_parse,
 il_blocks, the loop / zone depths, _lifetimes). What those commands never reach from an export is not ported:
 `prefs_src` / `prio_of` / `lists` / `_foldsim` records and `constfold` (the il* commands set them), whatif and the
@@ -1640,7 +1688,7 @@ prio raises KeyError 'cands'); `ilin` with no IL record exits 1 printing `Counte
 
 `tests/ncolsim_rs_diff.py` compares stdout, stderr and the exit code: every export under tests/data/ncol*, and work/f4
 (32 files, 178 records), each command per file, all files at once (also `--show 1000`, `--walk ''`, `--walk` WALK_READ),
-and replay / sim per file with the earlier walk: 210 of 210 cases agree (`--quick`, the 128 per-file cases, runs from
+and replay / sim per file with the earlier walk: 216 of 216 cases agree (`--quick`, 132 cases, runs from
 tests/run_tests.py). Wall clock over the 31 exports with candidates at once (one process each, best of 3): prio
 0.35 s -> 0.14 s, replay 1.18 s -> 0.28 s, sim 1.12 s -> 0.30 s, ilin 0.61 s -> 0.22 s; one export 0.10 s ->
 0.02 s (Python's start-up and JSON loading are most of it; the Rust side is mostly JSON loading). A change to these

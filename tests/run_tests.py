@@ -2596,7 +2596,7 @@ def ncolsim_split_tests():
         N.WALK = saved
     check("ncolsim split: replay, sim, ilfull (replay, sim) of tests/data/ncol/split, WALK_READ + IL_FOLD / WALK_FULL + "
           "IL_SIM", (got["before"], got["after"]),
-          (["634 of 635", "620 of 635", "629 of 635", "593 of 635"], ["635 of 635", "631 of 635", "635 of 635", "635 of 635"]))
+          (["634 of 635", "620 of 635", "630 of 635", "596 of 635"], ["635 of 635", "631 of 635", "635 of 635", "635 of 635"]))
     check("ncolsim split: NColSeparateProcessedRegion's kept pieces and rest (min_regions) as probed; zone depth per "
           "block (the size bound / the switch dominance)", (ok, okr, nk, z0, z1, zn), (48, 48, 48, 641, 724, 724))
 

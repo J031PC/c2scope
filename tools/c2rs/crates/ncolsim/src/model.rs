@@ -86,8 +86,8 @@ pub fn walk_has(k: &str) -> bool {
     WALK.get().map(|w| w.iter().any(|x| x == k)).unwrap_or(false)
 }
 
-pub const WALK_FULL: [&str; 14] = ["extra", "cut", "extend", "r15b", "strict", "used", "cover", "bound", "pwlink", "minreg",
-    "swcase", "remainder", "uniq", "loadedmem"];
+pub const WALK_FULL: [&str; 15] = ["extra", "cut", "extend", "r15b", "strict", "used", "cover", "bound", "pwlink", "minreg",
+    "swcase", "remainder", "uniq", "loadedmem", "improve"];
 
 // --------------------------------------------------------------------------------------------- small pieces
 
@@ -1293,10 +1293,9 @@ fn fill_appears(f: &Rec, c: &Cand, pieces: &[(i64, i64, Option<i64>)]) -> (Vec<P
     (out, tot)
 }
 
-fn defs_uses(f: &Rec, c: &Cand) -> (Vec<i64>, Vec<i64>) {
-    let sym = c.sym;
+fn defs_uses_sym(f: &Rec, sym: Option<i64>, apps: &[i64]) -> (Vec<i64>, Vec<i64>) {
     let (mut ds, mut us) = (BTreeSet::new(), BTreeSet::new());
-    for &a in &c.apps {
+    for &a in apps {
         let t = match f.tup(a) {
             Some(t) if t.kind == "I" => t,
             _ => continue,
@@ -1310,6 +1309,10 @@ fn defs_uses(f: &Rec, c: &Cand) -> (Vec<i64>, Vec<i64>) {
         }
     }
     (ds.into_iter().collect(), us.into_iter().collect())
+}
+
+fn defs_uses(f: &Rec, c: &Cand) -> (Vec<i64>, Vec<i64>) {
+    defs_uses_sym(f, c.sym, &c.apps)
 }
 
 fn can_mem_any(u: &Tup, t: i64) -> bool {
@@ -2107,6 +2110,349 @@ pub fn cmd_replay(fns: &mut [Rec], show: usize, out: &mut String) -> i32 {
     0
 }
 
+fn block_spans(st: &State) -> HashMap<i64, (i64, i64)> {
+    let mut sp: HashMap<i64, (i64, i64)> = HashMap::new();
+    let n = st.ntup.min(st.blk.len() as i64 - 1).max(0);
+    for t in 1..=n {
+        let b = st.blk[t as usize];
+        sp.entry(b).and_modify(|v| v.1 = t).or_insert((t, t));
+    }
+    sp
+}
+
+fn loop_at(ctx: &il::Bc, b: Option<i64>) -> Option<(i64, i64, Option<(i64, i64)>)> {
+    let b = b?;
+    if b < 0 || b as usize >= ctx.loop_.len() { return None; }
+    let (f, l) = ctx.loop_[b as usize]?;
+    let mut par = None;
+    if let Some(ii) = ctx.inner[b as usize] {
+        if let Some(pi) = ctx.loops.get(ii).and_then(|x| x.parent) {
+            let h = ctx.loops.get(pi)?.header;
+            if let Some(pp) = ctx.loop_.get(h).cloned().flatten() {
+                par = Some((pp.0 as i64, pp.1 as i64));
+            }
+        }
+    }
+    Some((f as i64, l as i64, par))
+}
+
+fn lousy_coverage(f: &Rec, c: &Cand, pieces_raw: &[(i64, i64, i64)], ctx: &il::Bc, sp: &HashMap<i64, (i64, i64)>) -> Option<(i64, i64)> {
+    let st = f.st();
+    if c.apps.is_empty() || c.ranges.is_empty() || f.tm().is_none() { return None; }
+    let pr: Vec<(i64, i64, Option<i64>)> = pieces_raw.iter().map(|&(a, b, x)| (a, b, Some(x))).collect();
+    let (filled, _) = fill_appears(f, c, &pr);
+    if filled.is_empty() { return None; }
+    let mut best_d = -1i64;
+    let mut best_loop = None;
+    for p in &filled {
+        if p[4] == 0 { continue; }
+        let b = blockof(st, p[0]);
+        let d = b.and_then(|x| if x >= 0 && (x as usize) < ctx.ldepth.len() { Some(ctx.ldepth[x as usize]) } else { None }).unwrap_or(0);
+        if d > best_d {
+            if let Some(lp) = loop_at(ctx, b) {
+                best_d = d;
+                best_loop = Some(lp);
+            }
+        }
+    }
+    let (lo_b, hi_b, _) = best_loop?;
+    if best_d <= 0 { return None; }
+    let lf = sp.get(&lo_b)?.0;
+    let ll = sp.get(&hi_b)?.1;
+    let fst = c.first?;
+    let lst = c.last?;
+    if fst > lf || lst < ll { return None; }
+    let mut ps: Vec<(i64, i64, i64)> = filled.iter().map(|p| (p[0], p[1], p[5])).collect();
+    ps.sort();
+    let mut i = 0usize;
+    while i < ps.len() && ps[i].1 < lf { i += 1; }
+    let mut full = i < ps.len() && ps[i].0 <= lf;
+    let mut j = i;
+    if full {
+        while j < ps.len() && ps[j].1 < ll {
+            let (pe, flag) = (ps[j].1, ps[j].2);
+            let bl = blockof(st, pe).and_then(|b| sp.get(&b).map(|x| x.1));
+            if bl.map(|x| pe != x).unwrap_or(false) {
+                if !c.ranges.iter().any(|&(lo, hi)| hi == pe && lo <= pe) { full = false; break; }
+            } else if flag != 0 { full = false; break; }
+            j += 1;
+        }
+    }
+    if full && (j >= ps.len() || ps[j].0 > ll) { full = false; }
+    if full { return None; }
+    let (ds, us) = defs_uses(f, c);
+    let acc: BTreeSet<i64> = ds.into_iter().chain(us.into_iter()).collect();
+    let mut saved = None;
+    for b in lo_b..=hi_b {
+        let (bf, bl) = match sp.get(&b) { Some(x) => *x, None => continue };
+        let ab: Vec<i64> = acc.iter().cloned().filter(|&t| bf <= t && t <= bl).collect();
+        if ab.is_empty() { continue; }
+        let (fa, la) = (ab[0], *ab.last().unwrap());
+        let cov = ps.iter().any(|&(lo, hi, _)| lo <= bl && hi >= bf && lo <= fa && la <= hi);
+        if !cov { return Some((fa, la)); }
+        saved = Some((fa, la));
+    }
+    saved
+}
+
+#[derive(Clone)]
+struct SearchCand {
+    index: i64,
+    first: i64,
+    apps: Vec<i64>,
+}
+
+struct Gap {
+    vsym: Option<i64>,
+    vreg: &'static str,
+    b: i64,
+    e: i64,
+}
+
+/// ncolsim._postdom_blocks
+fn postdom_blocks(ctx: &il::Bc) -> Vec<HashSet<usize>> {
+    let n = ctx.first.len();
+    let mut pd: Vec<HashSet<usize>> = (0..n).map(|_| (0..n).collect()).collect();
+    if n > 0 {
+        pd[n - 1].clear();
+        pd[n - 1].insert(n - 1);
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n.saturating_sub(1)).rev() {
+            let ss = &ctx.succ[b];
+            let mut nd: HashSet<usize> = HashSet::new();
+            nd.insert(b);
+            if !ss.is_empty() {
+                let first = ss[0];
+                let mut inter = if first < pd.len() { pd[first].clone() } else { HashSet::new() };
+                for &s in &ss[1..] {
+                    if s < pd.len() {
+                        let ps = &pd[s];
+                        inter.retain(|x| ps.contains(x));
+                    } else {
+                        inter.clear();
+                    }
+                }
+                nd.extend(inter);
+            }
+            if nd != pd[b] {
+                pd[b] = nd;
+                changed = true;
+            }
+        }
+    }
+    pd
+}
+
+fn bspan(sp: &HashMap<i64, (i64, i64)>, b: Option<i64>) -> (Option<i64>, Option<i64>) {
+    match b.and_then(|x| sp.get(&x).copied()) {
+        Some((f, l)) => (Some(f), Some(l)),
+        None => (None, None),
+    }
+}
+
+/// ncolsim._search_gap (NColSearchForRegionWithGap)
+fn search_gap(f: &Rec, st: &State, done: &Done, begin: i64, end: i64, u: &HashSet<&'static str>,
+              ctx: &il::Bc, sp: &HashMap<i64, (i64, i64)>, cmap: &HashMap<i64, SearchCand>) -> Option<Gap> {
+    let tm = f.tm();
+    let pd = if tm.is_some() { Some(postdom_blocks(ctx)) } else { None };
+    let mut items: Vec<(i64, i64, Option<i64>)> = vec![];
+    for &vsym in done.keys() {
+        let s = match vsym { Some(s) => s, None => continue };
+        if let Some(vc) = cmap.get(&s) {
+            items.push((vc.index, vc.first, vsym));
+        }
+    }
+    items.sort();
+    let mut best: Option<((i64, i64, i64), Gap)> = None;
+    for (_idx, _fst, vsym) in items {
+        let s = match vsym { Some(s) => s, None => continue };
+        let meta = cmap.get(&s)?;
+        let ents = match done.get(&vsym) {
+            Some(x) if !x.is_empty() => x,
+            _ => continue,
+        };
+        let (ds, us) = defs_uses_sym(f, Some(s), &meta.apps);
+        let mut vapps = meta.apps.clone();
+        vapps.sort();
+        vapps.dedup();
+        let mut vdefs = ds.clone();
+        vdefs.sort();
+        vdefs.dedup();
+        for (vreg0, vranges0) in ents.iter() {
+            let vranges: Vec<Rg> = vranges0.clone();
+            if vranges.is_empty() { continue; }
+            let vreg = match alias(vreg0) { Some(x) if u.contains(x) => x, _ => continue };
+            if !vranges.iter().any(|&(lo, hi)| lo <= begin && end <= hi) { continue; }
+            if ds.iter().chain(us.iter()).any(|&t| begin <= t && t <= end) { continue; }
+            if blockof(st, begin) == blockof(st, end) && tm.is_some() {
+                if let Some(b) = blockof(st, begin) {
+                    if let Some(&(bf, bl)) = sp.get(&b) {
+                        let mut bad = false;
+                        for t in bf..=bl {
+                            if let Some(tu) = f.tup(t) {
+                                if tu.kind == "I" && phys_in(tu.src.iter()).contains(vreg) { bad = true; break; }
+                            }
+                        }
+                        if bad { continue; }
+                    }
+                }
+            }
+            let mut sorted_v = vranges.clone();
+            sorted_v.sort();
+            let mut merged: Vec<Rg> = vec![];
+            for (lo, hi) in sorted_v {
+                if let Some(last) = merged.last_mut() {
+                    if lo <= last.1 + 1 { last.1 = last.1.max(hi); continue; }
+                }
+                merged.push((lo, hi));
+            }
+            let run = match merged.iter().find(|&&(lo, hi)| lo <= begin && end <= hi) { Some(&x) => x, None => continue };
+            let prev: Vec<i64> = vapps.iter().cloned().filter(|&a| a <= begin).collect();
+            let lo0 = prev.last().map(|&a| a + 1).unwrap_or(run.0);
+            let nxt = vapps.iter().cloned().find(|&a| a > begin);
+            let hi0 = nxt.map(|a| a - 1).unwrap_or(run.1);
+            let lo = lo0.max(run.0);
+            let hi = hi0.min(run.1);
+            if lo > begin || hi < end { continue; }
+            let mut cost = 0i64;
+            if tm.is_some() {
+                for &d in &vdefs {
+                    if d > begin { continue; }
+                    let bd = blockof(st, d);
+                    let mut later = false;
+                    for &d2 in &vdefs {
+                        if d < d2 && d2 <= begin {
+                            let b2 = blockof(st, d2);
+                            let post = match (pd.as_ref(), bd, b2) {
+                                (Some(p), Some(bdv), Some(b2v)) => (b2v as usize) < p.len() && p[b2v as usize].contains(&(bdv as usize)),
+                                _ => false,
+                            };
+                            if b2 == bd || post { later = true; break; }
+                        }
+                    }
+                    if !later { cost += 1i64 << depth(st, bd.unwrap_or(0)); }
+                }
+            }
+            let mut zp = 0i64;
+            if let Some((lf_b, ll_b, _)) = loop_at(ctx, blockof(st, begin)) {
+                let zf = sp.get(&lf_b).map(|x| x.0);
+                let zl = sp.get(&ll_b).map(|x| x.1);
+                if let (Some(zf), Some(zl)) = (zf, zl) {
+                    if lo < zf && hi > zl { zp = 1; }
+                }
+            }
+            let score = (zp, -cost, hi - lo);
+            if best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
+                best = Some((score, Gap { vsym, vreg, b: lo, e: hi }));
+            }
+        }
+    }
+    best.map(|(_, g)| g)
+}
+
+/// ncolsim._adjust_window (NColAdjustWindow)
+fn adjust_window(st: &State, begin: i64, end: i64, gap_b: i64, gap_e: i64, ctx: &il::Bc,
+                 sp: &HashMap<i64, (i64, i64)>) -> (i64, i64) {
+    let mut expanded = false;
+    let (mut lo, mut hi) = (begin, end);
+    if let Some((mut cf, mut cl, mut par)) = loop_at(ctx, blockof(st, begin)) {
+        let gb = blockof(st, gap_b);
+        let ge = blockof(st, gap_e);
+        if let (Some(gb), Some(ge)) = (gb, ge) {
+            loop {
+                if !(gb < cf && ge > cl) { break; }
+                let fb = cf - 1;
+                let lb = cl + 1;
+                let (_, lo_) = bspan(sp, Some(fb));
+                let (hi_, _) = bspan(sp, Some(lb));
+                if let Some(x) = lo_ { lo = x; }
+                if let Some(x) = hi_ { hi = x; }
+                if lo_.is_none() || hi_.is_none() { break; }
+                expanded = true;
+                match par.take() {
+                    Some((pf, pl)) => { cf = pf; cl = pl; }
+                    None => break,
+                }
+            }
+        }
+    }
+    if expanded {
+        let mut blo = blockof(st, lo);
+        if let Some(b0) = blo {
+            let mut b = b0;
+            while b > 0 {
+                if let Some(&(pf, pl)) = sp.get(&(b - 1)) {
+                    if pf >= gap_b && pl <= gap_e { b -= 1; blo = Some(b); } else { break; }
+                } else { break; }
+            }
+        }
+        let (bf, _) = bspan(sp, blo);
+        if let Some(x) = bf { lo = x; }
+        let (_, bl) = bspan(sp, blockof(st, hi));
+        if let Some(x) = bl { hi = x; }
+    } else {
+        let (bf, _) = bspan(sp, blockof(st, lo));
+        let (_, bl) = bspan(sp, blockof(st, hi));
+        if let Some(x) = bf { lo = x; }
+        if let Some(x) = bl { hi = x; }
+    }
+    (lo, hi)
+}
+
+/// ncolsim._try_improve (NColTryToImproveAllocation)
+fn try_improve(f: &Rec, c: &mut Cand, st: &State, av: &mut Avail, done: &mut Done,
+               cmap: &HashMap<i64, SearchCand>) -> Option<&'static str> {
+    if !matches!(c.covered.as_ref(), Some(v) if !v.is_empty()) || c.ranges.is_empty() || c.sym.is_none() { return None; }
+    if f.tm().is_none() { return None; }
+    let ctx = f.bc();
+    let sp = block_spans(st);
+    let cp = c.covered_p.clone()?;
+    let (begin, end) = lousy_coverage(f, c, &cp, ctx, &sp)?;
+    let u = useable(c).unwrap_or_else(|| INT_ORDER.iter().cloned().collect());
+    let gap = search_gap(f, st, done, begin, end, &u, ctx, &sp, cmap)?;
+    let (nb, ne) = adjust_window(st, begin, end, gap.b, gap.e, ctx, &sp);
+    let ldepth = |t: i64| -> i64 {
+        if t >= 0 && (t as usize) < st.blk.len() {
+            let b = st.blk[t as usize];
+            if b >= 0 && (b as usize) < ctx.ldepth.len() { ctx.ldepth[b as usize] } else { 0 }
+        } else { 0 }
+    };
+    if ldepth(ne) == ldepth(end) { return None; }
+    let (_ds, us) = defs_uses(f, c);
+    if !us.iter().any(|&t| nb <= t && t <= ne) { return None; }
+    let vreg = gap.vreg;
+    let vn = num(vreg)?;
+    if !av.has(vn) { return None; }
+    let mut lst: Vec<Rg> = av.get(vn).clone();
+    lst.push((nb, ne));
+    lst.sort();
+    let mut merged: Vec<Rg> = vec![];
+    for &(lo, hi) in &lst {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 + 1 { last.1 = last.1.max(hi); continue; }
+        }
+        merged.push((lo, hi));
+    }
+    av.set(vn, merged);
+    let vsym = gap.vsym;
+    if let Some(ents) = done.get_mut(&vsym) {
+        for e in ents.iter_mut() {
+            if alias(e.0) == Some(vreg) {
+                e.1 = subtract(&e.1, &[(nb, ne)]);
+            }
+        }
+        ents.retain(|e| !e.1.is_empty());
+    }
+    let pieces = intersect(&c.ranges, &[(nb, ne)]);
+    if pieces.is_empty() { return None; }
+    c.covered = Some(pieces.clone());
+    c.covered_p = Some(pieces.iter().map(|&(a, b)| (a, b, 0)).collect());
+    Some(vreg)
+}
+
 /// ncolsim.simulate for the CLI's records (no prio_of / lists / prefs_of / foldsim / constfold)
 fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str>> {
     let st = f.st();
@@ -2123,6 +2469,13 @@ fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str
     let mut got: IndexMap<String, Option<&'static str>> = IndexMap::new();
     let mut done: Done = IndexMap::new();
     let ext = walk_has("extend");
+    let mut cmap: HashMap<i64, SearchCand> = HashMap::new();
+    for c in cands.iter() {
+        if let Some(sym) = c.sym {
+            cmap.insert(sym, SearchCand { index: c.index.unwrap_or(1 << 30), first: c.first.unwrap_or(0),
+                apps: c.apps.clone() });
+        }
+    }
     for i in order {
         let c = &mut cands[i];
         av.bank = xbank(c);
@@ -2148,7 +2501,10 @@ fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str
             drop_loaded_mem(f, c);
         }
         let prefs: Vec<Option<&'static str>> = c.prefs0.iter().map(|n| regname(*n)).collect();
-        let (r, extra) = pick(f, c, st, &mut av, &pw, &prefs, None, Some(&done));
+        let (mut r, extra) = pick(f, c, st, &mut av, &pw, &prefs, None, Some(&done));
+        if r.is_some() && walk_has("improve") && f.tm().is_some() {
+            if let Some(rr) = try_improve(f, c, st, &mut av, &mut done, &cmap) { r = Some(rr); }
+        }
         let cov = c.covered.take();
         let cvp = c.covered_p.take();
         got.insert(c.name.clone(), r);

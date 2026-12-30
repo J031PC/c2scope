@@ -268,7 +268,7 @@ pub fn il_blocks(tups: &[Tup], swcase: bool) -> R<Vec<Block>> {
         }
     }
     let cases: Vec<usize> = lab.iter().filter(|(w, _)| !refd.contains(*w)).map(|(_, i)| *i).collect::<BTreeSet<_>>().into_iter().collect();
-    let (mut cl, mut sws) = (vec![], vec![]);
+    let mut cl = vec![];
     if swcase {
         let bad = blocks.iter().any(|b| b.tups.iter().any(|&k| {
             tups[k].kind == "L" && tups[k].words().len() > 9 && tups[k].words()[9] > 1
@@ -276,10 +276,11 @@ pub fn il_blocks(tups: &[Tup], swcase: bool) -> R<Vec<Block>> {
         if !bad {
             cl = blocks.iter().enumerate().filter(|(_, b)| b.tups.iter().any(|&k| tups[k].kind == "L" && tups[k].words().len() > 9 && tups[k].words()[9] != 0))
                 .map(|(i, _)| i).collect();
-            sws = blocks.iter().enumerate().filter(|(_, b)| b.tups.iter().any(|&k| tups[k].kind == "I" && tups[k].op == "OPSWITCH"))
-                .map(|(i, _)| i).collect();
         }
     }
+    let sws_all: Vec<usize> = blocks.iter().enumerate()
+        .filter(|(_, b)| b.tups.iter().any(|&k| tups[k].kind == "I" && tups[k].op == "OPSWITCH"))
+        .map(|(i, _)| i).collect();
     let nb = blocks.len();
     for i in 0..nb {
         let last = blocks[i].tups.iter().rev().find(|&&k| tups[k].kind == "I").map(|&k| &tups[k]);
@@ -296,14 +297,14 @@ pub fn il_blocks(tups: &[Tup], swcase: bool) -> R<Vec<Block>> {
             }
         }
         if op == "OPSWITCH" {
-            succ = cases.clone();
-            if swcase && !cl.is_empty() {
-                succ = cl.iter().cloned().filter(|&k| {
-                    let before: Vec<usize> = sws.iter().cloned().filter(|&j| j < k).collect();
-                    let m = if before.is_empty() { sws.iter().max() } else { before.iter().max() };
-                    m == Some(&i)
-                }).collect();
-            }
+            // each switch's own unreferenced case labels by block order (or 17.00's word-9 case flag when set)
+            let src = if swcase && !cl.is_empty() { &cl } else { &cases };
+            let own: Vec<usize> = src.iter().cloned().filter(|&k| {
+                let before: Vec<usize> = sws_all.iter().cloned().filter(|&j| j < k).collect();
+                let m = if before.is_empty() { sws_all.iter().max() } else { before.iter().max() };
+                m == Some(&i)
+            }).collect();
+            succ = if own.is_empty() { cases.clone() } else { own };
         } else if !matches!(op, "jmp" | "_eret" | "ret") && i + 1 < nb {
             succ.push(i + 1);
         }
