@@ -6300,6 +6300,19 @@ def schedwant_cuts_tests():
 schedwant_cuts_tests()
 
 
+def neartriage_hint_tests():
+    """neartriage.py count class: two shapes that are a declaration, not an edit of the body (tests/data/neartriage_hints)."""
+    D = os.path.join(HERE, "tests", "data", "neartriage_hints")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "orig.s"),
+                        os.path.join(D, "draft.s")], capture_output=True, text=True, cwd=HERE)
+    check("neartriage count: `mov ecx, X` before a call on one side = a thiscall callee; `xor edx, edx` + `or eax, edx` "
+          "after a mask = a 64-bit field", ("only the original loads ecx right before a call" in r.stdout,
+                                            "a test of a 64-bit value" in r.stdout), (True, True))
+
+
+neartriage_hint_tests()
+
+
 def addrwhy17_tests():
     """addrwhy.py on cl 17.00 x64 (docs/c2/symkeys.md 14): tests/data/addr17/scaled.cpp (`[rax+rcx*8]`: NColor's local
     priority gives the loaded base rax first) and unscaled.cpp (`[rdi+rdx+0x10]`: the folded OPADD's sort, K25), each

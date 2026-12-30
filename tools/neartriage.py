@@ -880,6 +880,28 @@ def classify(A, B):
                 npad = mm.pop("npad", 0) + me.pop("npad", 0)
                 if npad:
                     comp["pad"] += npad
+                def reg0(x, r):
+                    return len(x.ops) > 0 and x.ops[0].kind == "r" and fam(x.ops[0].reg) == r
+                # two shapes with a declaration behind them, not an edit of the function's body
+                for S, lone, who, other in ((A, lone_a, "the original", "the draft"), (B, lone_b, "the draft", "the original")):
+                    for k in lone:
+                        nx = [S[q] for q in range(k + 1, min(k + 6, len(S)))]
+                        if S[k].mn == "mov" and reg0(S[k], "c"):
+                            for x in nx:
+                                if x.mn == "call":
+                                    det["count"].append(
+                                        "only %s loads ecx right before a call: there the callee is a member function "
+                                        "(thiscall, also one that never reads `this`); %s declares it without `this`. "
+                                        "A declaration fix (it changes the callee's symbol)" % (who, other))
+                                    break
+                                if x.mn not in ("push", "mov", "lea") or reg0(x, "c"):
+                                    break
+                        if S[k].mn == "xor" and len(S[k].ops) == 2 and reg0(S[k], "d") and S[k].ops[1].kind == "r" and \
+                                fam(S[k].ops[1].reg) == "d" and any(x.mn == "or" and len(x.ops) == 2 and x.ops[1].kind == "r"
+                                                                    and fam(x.ops[1].reg) == "d" for x in nx[:2]):
+                            det["count"].append(
+                                "only %s has `xor edx, edx` + `or REG, edx` after a mask: a test of a 64-bit value "
+                                "(the high half is zero after the mask); %s reads that field as 32 bits" % (who, other))
                 comp["count"] += sum(mm.values()) + sum(me.values())
                 det["count"].append("original only: %s; draft only: %s" % (
                     " ".join("%s%s" % (m, "" if n == 1 else "x%d" % n) for m, n in sorted(mm.items())) or "-",
