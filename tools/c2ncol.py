@@ -2,7 +2,8 @@
 """The register allocator NColor of cl 17.00 (x64, and x86: 17.00-x86 runs it for every function too), traced:
 which register every candidate got, and in which order.  Doc: docs/c2/ncolor.md (x86: section 15)
 
-usage: c2ncol.py SRC --func F [--why] [--absent] [--raw] [--keep DIR] [-- <cl args>]   (--c2 17.00 or 17.00-x86)
+usage: c2ncol.py diff LEFT.json RIGHT.json --func F [--watch var other@last] [--fail-on-change]
+       c2ncol.py SRC --func F [--why] [--absent] [--raw] [--keep DIR] [-- <cl args>]   (--c2 17.00 or 17.00-x86)
 
 NColor is not the x86 back end's graph colourer (Color / Spillcosts / ChoosePhysReg, docs/c2/regalloc.md): it takes
 the candidates (lifetimes of temporaries and variables) one at a time in priority order, and gives each the first
@@ -23,6 +24,10 @@ rewrite); read off the code in work/port1700/ncolor_map.md.
 import os, re, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ncoldiff
+if __name__ == "__main__" and sys.argv[1:2] == ["diff"]:
+    raise SystemExit(ncoldiff.main(sys.argv[2:]))
+
 import c2build   # noqa: E402  (--c2 is taken out of argv here)
 import c2trace   # noqa: E402
 
@@ -753,19 +758,30 @@ def report(cands, given, state=None, absent=None):
         gb = [r["reg"] for r in c["regions"] if _reg_fam(r["reg"]) in given_fams]
         if gb:
             notes.append("given back by NColPostspill (not in %s)" % ", ".join(dict.fromkeys(gb)))
+        priority = ncoldiff.signed(c["prio"])
         out.append("%3d  %-*s  prio %-8s  %4x..%-4x -> %s%s" % (
-            i, w, c["name"], "%d" % c["prio"] if c["prio"] is not None else "?", c["first"], c["last"], regs,
+            i, w, c["name"], "%d" % priority if priority is not None else "?", c["first"], c["last"], regs,
             "  ; " + ", ".join(notes) if notes else ""))
         if state is not None and "apps" in c:
             pt = prio_terms(c, state)
             if pt is None:
                 pi = c.get("prio_input") or c
-                out.append("       local: prio = %d tuples - length %d" % (state["ntup"], pi["last"] - pi["first"]))
+                blk = state.get("blk") or []
+                f_idx, l_idx = pi.get("first"), pi.get("last")
+                is_local = (
+                    isinstance(f_idx, int) and isinstance(l_idx, int)
+                    and 0 <= f_idx < len(blk) and 0 <= l_idx < len(blk)
+                    and blk[f_idx] == blk[l_idx]
+                )
+                if is_local:
+                    out.append("       local: prio = %d tuples - length %d" % (state["ntup"], l_idx - f_idx))
+                else:
+                    out.append("       priority breakdown unavailable")
             else:
                 out.append("       global: " + "  ".join(
                     "B%d:%s%+d" % (b, "%dx(%d-%d)" % (k, state["maxlive"] + 4, live) if k else "live%d" % live, t)
                     + ("<<%d" % (2 * d) if d and state["speed"] else "") for b, k, live, d, t in pt[0])
-                    + "  = %d%s" % (pt[1], "" if pt[1] == c["prio"] else "  (traced %s: model off)" % c["prio"]))
+                    + "  = %d%s" % (pt[1], "" if pt[1] == priority else "  (traced %s: model off)" % priority))
     if absent:
         out.append("  not in the table (locals and parameters with no NColor row):")
         w2 = max([len(nm) for nm, _, _ in absent] + [5])
