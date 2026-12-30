@@ -6360,6 +6360,8 @@ def unit0(img, va, size, mask=None, flags=None, partial=None, od=None):
         # readings that change what c2 takes to overlap (sched.md rule 4): restrict_calls, ptr_loads
         if od or os.environ.get(env_, "1") != "1" or fn_(text) == text:
             continue
+        if tag_ in ("restrict", "rsall") and os.environ.get("C2_BUILD", "").startswith(("13", "3052", "9466", "vc70", "12")):
+            continue                 # (cl before 14.00 has no __restrict: C4235, then errors)
         at = "goto_variants" if lf.goto_shapes else "alt_variants"
         vs, n = [], 0
         for n_, t_ in getattr(lf, at, None) or [("plain", text)]:
