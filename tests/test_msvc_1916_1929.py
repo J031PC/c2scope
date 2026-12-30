@@ -158,10 +158,13 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual((dll["ehop"], dll["ulabop"]), ("881", "8a7"))
         self.assertEqual((dll["snum"], dll["sname"], dll["skind"]), ("4", "8", "c"))
         self.assertEqual((dll["cfname"], dll["snstr"], dll["ssrn"]), ("c", "c", "c"))
-        for required_hook in ("ncol", "ncol_state", "ncol_fn", "ncol_pref", "regs_cand", "symkeys"):
+        for required_hook in ("ncol", "ncol_state", "ncol_fn", "ncol_pref", "regs_cand", "symkeys", "slots"):
             self.assertIn(required_hook, t["hooks"])
-        for forbidden_hook in ("slots", "constfold"):
+        for forbidden_hook in ("constfold",):
             self.assertNotIn(forbidden_hook, t["hooks"])
+        self.assertEqual(t["slots"]["sbv"], {"bits": 64, "next": 0, "words": 4})
+        self.assertEqual(t["slots"]["symsize"], 96)
+        self.assertEqual(t["slots"]["pushed_scale"], 8)
         self.assertNotIn("force", t)
         self.assertNotIn("probes", t)
         # internal NCol* helpers from the PDB module streams (S_LPROC32): in the table by name
@@ -253,8 +256,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
         ]
         for ver in ("19.16", "19.29", "19.38"):
             for script, args, needle in cases:
-                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py", "symkeys.py"):
-                    continue  # c2ncol, c2sched_x64 and symkeys are ported on 19.38
+                if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py", "symkeys.py", "c2slots.py"):
+                    continue  # c2ncol, c2sched_x64, symkeys and c2slots are ported on 19.38
                 if ver == "19.29" and script in ("c2slots.py", "c2ncol.py"):
                     continue  # c2slots and c2ncol are ported on 19.29
                 if ver == "19.29" and script == "c2trace.py" and args[0] in ("regs", "scratch"):
@@ -268,6 +271,14 @@ class Msvc1916And1929Tests(unittest.TestCase):
                     self.assertNotEqual(p.returncode, 0, combined)
                     self.assertNotIn("Traceback", combined)
                     self.assertIn(needle, combined)
+
+    def test_c2slots_1938_sbv_and_frame(self):
+        import c2slots
+        # 19.38 SparseBitVectorBase nodes are {+0 next, +4 base, +8 lo, +0xc hi}
+        bits, trunc = c2slots.lod_bits([[0x1000, 0, 0x5, 0x1], [0, 64, 0x2, 0]],
+                                       {"bits": 64, "next": 0, "words": 4})
+        self.assertEqual(bits, {0, 2, 32, 65})
+        self.assertFalse(trunc)
 
     def test_c2ltcg_sanitizes_question_mark_on_windows(self):
         src = (ROOT / "tools" / "c2ltcg.py").read_text(encoding="utf-8")

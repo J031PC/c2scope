@@ -143,7 +143,9 @@ def build_info():
     return dict(name=c2build.name(), hooks=hooks, roles=roles, sbv=s["sbv"], v13=s.get("v13", False),
                 sym=s.get("sym", SYM9), sorted=s.get("sorted"), gsbit=s.get("gsbit"), gs_join_probe=s.get("gs_join_probe"),
                 besp=s.get("besp", False), dbl8=s.get("dbl8", "0"),
-                regsym_stride=s.get("regsym_stride", 0x64),
+                regsym_stride=s.get("regsym_stride", s.get("symsize", 0x64)),
+                symsize=s.get("symsize", s.get("regsym_stride", 0x64)),
+                pushed_scale=s.get("pushed_scale", 1),
                 alloca_bits=s.get("alloca_bits", [0x1000, 0x100]),
                 rules={k: s.get(k, v) for k, v in RULES.items()})
 
@@ -240,7 +242,9 @@ def parse(log, info):
             continue
         if role == "frame":
             if v[0] == F["name"] and F["frame"] is None:
-                F["frame"] = dict(A=s32(v[1]), F=s32(v[2]), pushed=s32(v[3]), B=s32(v[4]))
+                ps = info.get("pushed_scale") or 1
+                F["frame"] = dict(A=s32(v[1]), F=s32(v[2]), pushed=(s32(v[3]) * ps if v[3] is not None else None),
+                                  B=s32(v[4]))
                 if len(v) >= 12:     # + frame registers of locals / params, RegSym[5] = rsp, dynamic-alignment bit & cap, alloca bits
                     stride = info.get("regsym_stride", 0x64)
                     ab0, ab1 = info.get("alloca_bits", (0x1000, 0x100))
