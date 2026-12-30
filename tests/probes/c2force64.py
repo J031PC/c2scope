@@ -334,6 +334,9 @@ def c2force64_inline_tests():
     _sys.path.insert(0, os.path.join(HERE, "tools"))
     import c2force as C
     ip = C.c2trace.force_point("inline")
+    if not ip:
+        skip("c2force64 inline: the inliner's choice per call site", "c2force's inline kind is not ported to this build")
+        return
     pe = _pe.PE(C.c2trace.c2build.orig_c2(), fast_load=True)
     base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
     md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
