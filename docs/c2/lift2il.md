@@ -1,5 +1,7 @@
 # lift2il: retail x86 code to C++ that recompiles to it
 
+Support matrix: [lift2il-matrix.md](lift2il-matrix.md).
+
 `tools/lift2il.py` lifts a function's machine code to c2's IL at Lower's entry (the dialect `c2il.py` dumps);
 `tools/il2c_lift.py` writes that IL as C++ through `il2c.py`'s emitter. Compiled at the binary's flags, the C++ should
 give the original bytes back. 32-bit x86 only, MSVC 7.1 / 8 / 9 (c2 13.10, 14.00, 15.00).

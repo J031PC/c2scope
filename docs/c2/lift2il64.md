@@ -1,5 +1,7 @@
 # lift2il64: lift2il for x64
 
+Support matrix: [lift2il64-matrix.md](lift2il64-matrix.md).
+
 `tools/lift2il64.py` is lift2il's x64 front end (lift2il.py decodes 32-bit x86 only). It takes a function's
 machine code from a PE32+ built by MSVC, lifts it to the lift2il IL dialect, writes C++ through il2c's Emitter, and
 `check` compiles that C++ and compares it with the original (`tools/x64check.py`). It was written against cl 17.00
