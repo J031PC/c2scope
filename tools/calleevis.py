@@ -66,6 +66,15 @@ def stand_in(dec):
     return "inline __declspec(noinline) %s %s%s(%s)%s { %s }" % (ret, conv, f["name"], args, const, body), None
 
 
+def kind_of(why):
+    """a short class of a refusal, for scripts"""
+    for k, t in (("template-or-operator", "a template"), ("constructor", "a constructor"), ("varargs", "variable arguments"),
+                 ("return-type", "returns "), ("c-name", "no C++ signature"), ("undname", "llvm-undname")):
+        if why.startswith(t):
+            return k
+    return "other"
+
+
 def procs(asm):
     """{decorated name: its instruction lines, operands as written} of a /FAs listing."""
     out = {}
@@ -144,10 +153,20 @@ def main():
     short = re.sub(r"^\?+", "", name).split("@")[0]
     cls = re.match(r"\?\w+@(\w+)@@", name)
     pat = r"(?m)^[^\n;{}()#]*\b%s%s\s*\([^;{]*\)[^;{]*\{" % (re.escape(cls.group(1)) + r"\s*::\s*" if cls else "", re.escape(short))
+    cd = re.match(r"\?\?([01])(\w+)@@", name)            # F is a constructor / destructor: `C::C(`, `C::~C(`
+    if cd:
+        pat = r"(?m)^[^\n;{}()#]*\b%s\s*::\s*%s%s\s*\([^;{]*\)[^;{]*\{" % (cd.group(2), "~" if cd.group(1) == "1" else "", cd.group(2))
     m = re.search(pat, text)
-    if not m:
-        sys.exit("calleevis: cannot find %s's definition in the source (looked for `%s(`)" % (name, short))
-    at = m.start()
+    if m:
+        at = m.start()
+    else:
+        # F has no `Class::name(` of its own in the source (a template's instance, an operator): before the first
+        # member function defined outside its class (the classes above it are complete), else after the last #include
+        m = re.search(r"(?m)^(?!\s|#|//|typedef\b|using\b|extern\b|struct\b|class\b|union\b|enum\b|namespace\b|template\b)"
+                      r"[^\n;{}()#]*\b\w+\s*::\s*~?\w+\s*\([^;{]*\)[^;{]*\{", text)
+        inc = [x.end() for x in re.finditer(r"(?m)^#\s*include[^\n]*\n", text)]
+        at = m.start() if m else inc[-1] if inc else 0
+        print("(%s has no definition of its own in the source: the stand-ins go at line %d)" % (name, text.count("\n", 0, at) + 1))
 
     def variant(cs):
         return text[:at] + "".join("%s\n" % stubs[c] for c in cs) + text[at:]
@@ -194,7 +213,7 @@ def main():
             json.dump(dict(func=name, base=dict(rdiff=base[0], bdiff=base[1]), callees=len(called), with_body=len(have),
                            rows=[{k: v for k, v in r_.items() if k[0] != "_"} for r_ in rows],
                            failed=[dict(label=l_, error=e_) for l_, e_ in failed],
-                           no_stand_in=[dict(callee=und.get(c) or c, why=w_) for c, w_ in no]), f, indent=1)
+                           no_stand_in=[dict(callee=und.get(c) or c, why=w_, kind=kind_of(w_)) for c, w_ in no]), f, indent=1)
     moved = [r_ for r_ in rows if r_["changes"]]
     better = sorted((r_ for r_ in rows if r_["better"]), key=lambda r_: (r_["rdiff"], r_["bdiff"], len(r_["_cs"])))
     print()
