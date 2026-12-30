@@ -6249,7 +6249,7 @@ def calleevis_tests():
     if VERBOSE:
         print(r.stdout[-2000:], r.stderr[-1000:])
     rows = {m.group(3).strip(): (int(m.group(1)), int(m.group(2))) for m in re.finditer(
-        r"^ +(\d+) +(\d+) +\d+  (.*?)(?:  <- changes F)?$", r.stdout, re.M)}
+        r"^ +(\d+) +(\d+) +\d+  (.*?)(?:  <- (?:BETTER|worse))?$", r.stdout, re.M)}
     base = re.search(r"rdiff (\d+), bdiff (\d+) against the original; 2 direct C\+\+ callees, 0 with a body", r.stdout)
     check("calleevis: a stand-in body for S::get gives the original's code, one for S::peek nothing, both at once the same",
           (bool(base) and int(base.group(2)) > 0, rows.get("S::get(int)"), rows.get("S::peek(void) const") == (

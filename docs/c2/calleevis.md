@@ -16,9 +16,16 @@ other functions of the unit change.
 
     ?f@@YAHPAUS@@H@Z: rdiff 8, bdiff 17 against the original; 2 direct C++ callees, 0 with a body in the unit
       rdiff bdiff  others  stand-in body for
-          0     0       0  S::get(int)  <- changes F
+          8    17       -  (none: the source as it is)
+          0     0       0  S::get(int)  <- BETTER
+          0     0       0  all 2 at once  <- BETTER
           8    17       0  S::peek(void) const
-          0     0       0  all 2 at once  <- changes F
+
+Rows are sorted best first. With `--pairs` only the pairs better than both of their members are shown (`-v`: all).
+`--json FILE` writes every row. A callee that returns a class by value gets `T r; return r;` (listed as "did not
+compile" when the class has no default constructor). On two Mount & Blade rows (13.10.3052) it gave the known answers:
+0x5284a0 `Slot::is_ready` alone 52 -> 48 and with `GameKeys::is_down` 0; 0x4556d0 `GameData::is_night` 13 -> 0, two
+callees much worse alone.
 
 Reading it:
 

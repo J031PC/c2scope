@@ -57,6 +57,8 @@ def stand_in(dec):
         body = "return (%s)(%s);" % (ret, val)
     elif SCALAR.match(ret.replace("const ", "").strip()):
         body = "return (%s)(%s);" % (ret, val) if ret != "bool" else "return (%s) != 0;" % val
+    elif re.match(r"^[\w:]+$", ret):          # a class by value: a default-made one (does not compile if it has none)
+        body = "%s r; return r;" % ret
     else:
         return None, "returns %s (no stand-in value for it)" % ret
     conv = "" if f["kind"] == "member" else f["conv"] + " "
@@ -72,7 +74,8 @@ def procs(asm):
         for l in m.group(2).splitlines():           # `  00010<TAB>e8 00 00 00 00<TAB> call<TAB> ?f@@..` (/FAsc) or `<TAB>call ..`
             q = re.match(r"^(?:  [0-9a-f]{5}\t(?:[0-9a-f]{2} ?)+)?\t\s*([a-z]\w*\b.*)$", l)
             if q:
-                ls.append(re.sub(r"\s+", " ", q.group(1).split(";")[0]).strip())
+                # (label numbers move with every line inserted above: `$L71234`, `$LN5@f`, `__real@..` stay out)
+                ls.append(re.sub(r"\$\w+(@\w+)?", "$L", re.sub(r"\s+", " ", q.group(1).split(";")[0]).strip()))
         out[m.group(1)] = ls
     return out
 
@@ -91,6 +94,8 @@ def main():
     ap.add_argument("--pairs", action="store_true")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--keep")
+    ap.add_argument("--json", help="write the rows there (one object per row, the base first)")
+    ap.add_argument("-v", dest="verbose", action="store_true", help="every pair, not only those better than both members")
     a = ap.parse_args(argv)
     text = open(a.src, errors="replace").read()
     orig = tsweep.orig_instrs(a.asm_vs)
@@ -154,33 +159,64 @@ def main():
         todo += [((x, y), "pair") for i, x in enumerate(ks) for y in ks[i + 1:] if len(ks) > 2]
     with ThreadPoolExecutor(a.jobs) as ex:
         res = list(ex.map(lambda t: build("v%03d" % t[0], variant(t[1][0])), enumerate(todo)))
-    print("\n  rdiff bdiff  others  stand-in body for")
-    rows = []
+    # what any insertion at that place does to the neighbours (line numbers, an inline function more): taken out
+    noop = build("noop", text[:at] + "inline __declspec(noinline) int calleevis_noop_(int a0) { return a0; }\n" + text[at:])[2]
+    ref = noop or base[2]
+    nm = lambda c: re.sub(r"^.*? (\S+\(.*)$", r"\1", und.get(c) or c)
+    rows, failed, single = [], [], {}
     for (cs, what), (rd, bd, pr) in zip(todo, res):
-        label = " + ".join(re.sub(r"^.*? (\S+\(.*)$", r"\1", und.get(c) or c) for c in cs) if what != "all %d at once" % len(stubs) \
-            else what
+        label = what if what.startswith("all ") else " + ".join(nm(c) for c in cs)
         if rd is None:
-            print("      -     -       -  %s   (did not compile: %s)" % (label, bd))
+            failed.append((label, bd))
             continue
-        oth = sum(1 for n, ls in base[2].items() if n != name and pr.get(n) != ls)
-        rows.append((rd, bd, cs, what))
-        mark = "  <- changes F" if (rd, bd) != base[:2] else ""
-        print("  %5d %5d  %6d  %s%s%s" % (rd, bd, oth, label, "" if len(cs) < 3 else "", mark))
+        oth = sum(1 for n, ls in ref.items() if n != name and n in pr and pr[n] != ls)
+        if what == "alone":
+            single[cs[0]] = (rd, bd)
+        rows.append(dict(rdiff=rd, bdiff=bd, others=oth, callees=[und.get(c) or c for c in cs], kind=what, label=label,
+                         better=(rd, bd) < base[:2], changes=(rd, bd) != base[:2], _cs=cs))
+    shown = [r_ for r_ in rows if a.verbose or r_["kind"] != "pair" or all(
+        (r_["rdiff"], r_["bdiff"]) < single.get(c, base[:2]) for c in r_["_cs"])]
+    hidden = len(rows) - len(shown)
+    print("\n  rdiff bdiff  others  stand-in body for")
+    print("  %5d %5d       -  (none: the source as it is)" % base[:2])
+    for r_ in sorted(shown, key=lambda r_: (r_["rdiff"], r_["bdiff"], len(r_["_cs"]))):
+        print("  %5d %5d  %6d  %s%s" % (r_["rdiff"], r_["bdiff"], r_["others"], r_["label"],
+                                      "  <- BETTER" if r_["better"] else "  <- worse" if r_["changes"] else ""))
+    for label, err in failed:
+        print("      -     -       -  %s   (did not compile: %s)" % (label, err))
     for c, why in no:
         print("      -     -       -  %s   (no stand-in: %s)" % (und.get(c) or c, why))
-    moved = [r for r in rows if r[:2] != base[:2]]
+    if hidden:
+        print("  (%d pairs no better than both of their members not shown: -v)" % hidden)
+    if a.json:
+        import json
+        with open(a.json, "w") as f:
+            json.dump(dict(func=name, base=dict(rdiff=base[0], bdiff=base[1]), callees=len(called), with_body=len(have),
+                           rows=[{k: v for k, v in r_.items() if k[0] != "_"} for r_ in rows],
+                           failed=[dict(label=l_, error=e_) for l_, e_ in failed],
+                           no_stand_in=[dict(callee=und.get(c) or c, why=w_) for c, w_ in no]), f, indent=1)
+    moved = [r_ for r_ in rows if r_["changes"]]
+    better = sorted((r_ for r_ in rows if r_["better"]), key=lambda r_: (r_["rdiff"], r_["bdiff"], len(r_["_cs"])))
     print()
     if not stubs:
         print("nothing to try: every direct callee has a body in the unit, or none can be given a stand-in")
     elif not moved:
         print("no stand-in changes %s: callee bodies in the unit are not the difference (for these callees)" % short)
     else:
-        best = min(moved)
-        print("callee bodies matter here: %d of %d rows change the function; best rdiff %d bdiff %d (base %d / %d)." % (
-            len(moved), len(rows), best[0], best[1], base[0], base[1]))
-        print("A row that gets closer: the original's unit had that callee's body (write it: its own source, or "
-              "tools/calleebody.py for its memory effects). A row that gets worse: the original had no summary for it. "
-              "`others`: functions of the unit whose code changes with the stand-in (they vote too).")
+        print("callee bodies matter here: %d of %d rows change the function, %d for the better." % (
+            len(moved), len(rows), len(better)))
+        if better:
+            b0 = better[0]
+            print("best: %s -> rdiff %d bdiff %d (base %d / %d)%s. Its body must be visible in the unit, and so must "
+                  "everything that body calls: a real body whose own callees are only declared has no clean summary "
+                  "(the stand-in calls nothing and hides that)." % (
+                      b0["label"], b0["rdiff"], b0["bdiff"], base[0], base[1],
+                      ": the original's code" if (b0["rdiff"], b0["bdiff"]) == (0, 0) else ""))
+        worse = [r_["label"] for r_ in rows if r_["changes"] and not r_["better"] and r_["kind"] == "alone"]
+        if worse:
+            print("worse alone (the original had no summary for them: leave them declared): %s" % ", ".join(worse[:8]))
+        print("`others`: functions of the unit whose code changes with that stand-in (a no-op insertion taken out); "
+              "they vote too.")
     if not a.keep:
         shutil.rmtree(d, ignore_errors=True)
     return 0
