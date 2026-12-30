@@ -161,6 +161,23 @@ def find_real(files, qual, nparams):
     return [d[:3] for d in sorted(out, key=lambda d: d[3])]
 
 
+def decl_of(f, name):
+    """`extern ..;` for the file-scope variable `name` as f, or a header f includes by "..", declares or defines it."""
+    t = _TEXT.get(f) or ""
+    fs = [f] + [os.path.join(os.path.dirname(f), h) for h in re.findall(r'(?m)^#[ \t]*include[ \t]*"([^"]+)"', t)]
+    for g in fs:
+        if g not in _TEXT:
+            try:
+                _TEXT[g] = open(g, errors="replace").read()
+            except OSError:
+                _TEXT[g] = ""
+        m = re.search(r"(?m)^(?:extern[ \t]+|static[ \t]+)?(?!typedef\b|return\b|using\b)([A-Za-z_][^\n;{}()=#]*?[\s*&])%s[ \t]*"
+                      r"((?:\[[^\]\n]*\])*)[ \t]*(?:=[^;]*)?;" % re.escape(name), _TEXT[g])
+        if m:
+            return "extern %s%s%s;" % (m.group(1), name, m.group(2))
+    return None
+
+
 def qual_of(dec):
     """(Class::name or name, number of parameters) of a decorated C++ function name, or None"""
     try:
@@ -326,6 +343,7 @@ def main():
             """the unit with the real bodies of roots and of what they call -> a row"""
             got, order, ends, err = {}, [], [], None      # dec -> (text, file, line); order: callers first
             dropped, tries = {}, [0]
+            pre, asked = [], set()               # declarations the pulled bodies need, each name asked for once
             want = list(roots)
             res_ = None
             while True:
@@ -344,7 +362,7 @@ def main():
                 if not order:
                     return dict(label=tag, bodies=[], ends=ends, rdiff=None, error="no real body found")
                 # callees before their callers: each is compiled, and summarised, before the one that calls it
-                src_ = text[:at] + "".join(got[c][0] + "\n" for c in reversed(order)) + text[at:]
+                src_ = text[:at] + "".join(pre) + "".join(got[c][0] + "\n" for c in reversed(order)) + text[at:]
                 res_ = build("real_%s_%d" % (tag, len(order)), src_)
                 if res_[0] is None:
                     # a body that calls a free function this unit does not declare: that function's body goes first
@@ -359,12 +377,21 @@ def main():
                     # an error inside a pulled body (it names something this unit does not declare): that callee
                     # stays declared, the rest is tried again
                     el = re.search(r"\((\d+)\) ?: (?:fatal )?error (C\d+: [^\r\n]*)", raw.get("real_%s_%d" % (tag, len(order)), ""))
-                    ln, hit = text.count("\n", 0, at) + 1, None
+                    ln, hit = text.count("\n", 0, at) + 1 + len(pre), None
                     for c in reversed(order):
                         n_ = got[c][0].count("\n") + 1
                         if el and ln <= int(el.group(1)) < ln + n_:
                             hit = c
                         ln += n_
+                    un = el and re.match(r"C(?:2065|3861): '(\w+)'", el.group(2))
+                    if hit and un and un.group(1) not in asked:
+                        # a global the body names and this unit does not declare: its declaration from the body's file
+                        asked.add(un.group(1))
+                        dc = decl_of(got[hit][1], un.group(1))
+                        if dc:
+                            pre.append(dc + "\n")
+                            want = []
+                            continue
                     if hit and hit not in roots:
                         order.remove(hit)
                         del got[hit]
@@ -399,6 +426,7 @@ def main():
             row = dict(label=tag, bodies=[dict(callee=c[1:] + "()" if c[0] == "=" else und.get(c) or il2c.undname([c])[c] or c, file=got[c][1], line=got[c][2],
                                                definitions=got[c][3]) for c in order],
                        ends=[dict(callee=(il2c.undname([c])[c] if c.startswith("?") else None) or c.lstrip("="), why=w_) for c, w_ in ends])
+            row["declared"] = [x.strip() for x in pre]
             if err is not None:
                 row.update(rdiff=None, error=err)
             else:
@@ -430,6 +458,8 @@ def main():
             for b_ in r_["bodies"]:
                 print("%24s%s  [%s:%d%s]" % ("", re.sub(r"^.*? (\S+\(.*)$", r"\1", b_["callee"]), os.path.relpath(b_["file"]), b_["line"],
                                            ", first of %d definitions" % b_["definitions"] if b_["definitions"] > 1 else ""))
+            for x in r_.get("declared") or []:
+                print("%24sdeclared for them (from the body's file): %s" % ("", x))
             for e_ in r_["ends"]:
                 print("%24sstays declared: %s (%s)" % ("", re.sub(r"^.*? (\S+\(.*)$", r"\1", e_["callee"]), e_["why"]))
             if r_["rdiff"] is not None and sb and (r_["rdiff"], r_["bdiff"]) > sb and r_["ends"]:
