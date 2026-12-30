@@ -495,12 +495,12 @@ fn first_overlap(av: &[Rg], lo: i64, hi: i64) -> Option<usize> {
 }
 
 fn copy_op(t: &Tup) -> bool {
-    const C: [&str; 13] = ["mov", "movaps", "movapd", "movdqa", "movdqu", "movsdx", "movss", "vmovapd", "vmovaps", "vmovdqa",
+    const C: [&str; 14] = ["mov", "movaps", "movapd", "movdqa", "movdqu", "movsdx", "movsd", "movss", "vmovapd", "vmovaps", "vmovdqa",
         "vmovdqu", "vmovsd", "vmovss"];
     if t.kind != "I" || !C.contains(&t.op.as_str()) {
         return false;
     }
-    if matches!(t.op.as_str(), "movsdx" | "movss" | "vmovsd" | "vmovss") {
+    if matches!(t.op.as_str(), "movsdx" | "movsd" | "movss" | "vmovsd" | "vmovss") {
         let w = t.words();
         return w.len() > 4 && (w[4] & 0x1f000) == 0x5000;
     }
@@ -2342,4 +2342,24 @@ pub fn cmd_ilin(fns: &mut [Rec], show: usize, out: &mut String) -> Result<(), ()
         }
     }
     if any { Ok(()) } else { Err(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_op_accepts_scalar_movsd() {
+        let mk = |op: &str, ty: i64| Tup {
+            kind: "I".to_string(),
+            op: op.to_string(),
+            words: Some(vec![0, 0, 0, 0, ty]),
+            ..Default::default()
+        };
+        assert!(copy_op(&mk("movsd", 0x5008)));
+        assert!(!copy_op(&mk("movsd", 0x1008)));
+        assert!(copy_op(&mk("movsdx", 0x5008)));
+        assert!(copy_op(&mk("movss", 0x5004)));
+        assert!(!copy_op(&mk("movss", 0x1004)));
+    }
 }

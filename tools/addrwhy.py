@@ -52,6 +52,14 @@ import seqmatch  # noqa: E402
 import c2build   # noqa: E402  (--c2 is taken out of argv here)
 import c2trace   # noqa: E402
 
+
+def _has_symkeys():
+    return c2build.table() is None or bool((c2build.get("hooks") or {}).get("symkeys"))
+
+
+def _has_force():
+    return c2build.table() is None or bool(c2build.get("force"))
+
 REG64 = {}
 for _i, _n in enumerate("rax rcx rdx rbx rsp rbp rsi rdi".split()):
     REG64[_n] = _n
@@ -272,7 +280,9 @@ def main64(argv):
             site["verdict"] = "unpaired (no instruction of the original aligned with it)"
         sites.append(site)
 
-    need_sorts = any(s_["scale"] == 1 for s_ in sites) and not a.no_sorts
+    has_symkeys = _has_symkeys()
+    has_force = _has_force()
+    need_sorts = any(s_["scale"] == 1 for s_ in sites) and not a.no_sorts and has_symkeys
     srows = {}
     if need_sorts:
         op = a.asm_vs
@@ -311,8 +321,9 @@ def main64(argv):
                 for ln in ncolsim.explain(f, bn, s_["index"]):
                     out("    why %s\n" % ln)
                 out("  to exchange the registers: base %s -> %s, index %s -> %s\n" % (bn, s_["index"], ixn, s_["base"]))
-                out("    c2force (oracle, not a match): `reg %s %s %s` and `reg %s %s %s`\n" % (
-                    f["func"], ncolsim.short(bn), s_["index"], f["func"], ncolsim.short(ixn), s_["base"]))
+                if has_force:
+                    out("    c2force (oracle, not a match): `reg %s %s %s` and `reg %s %s %s`\n" % (
+                        f["func"], ncolsim.short(bn), s_["index"], f["func"], ncolsim.short(ixn), s_["base"]))
                 if cb["local"] and ci["local"]:
                     out("    source: the base's range must outlast the index's: a value of the base pointer used again "
                         "after the load (a later read of the same local, or an equal-arms `if ((__int64)p & 1) S; "
@@ -331,7 +342,9 @@ def main64(argv):
             rows = [x for xs in srows.values() for x in xs if x.get("addr") and s_["base"] in x.get("addr", "")]
         out("  decision: OptLeftWeightTree's sort of the folded OPADD (pass 2): the operand sorted first is the base\n")
         if not rows:
-            out("  no sort read for this instruction%s\n" % ("" if need_sorts else " (--no-sorts)"))
+            why_no = (" (--no-sorts)" if a.no_sorts else
+                      " (symkeys not ported to %s)" % c2build.cli_name() if not has_symkeys else "")
+            out("  no sort read for this instruction%s\n" % why_no)
             continue
         for x in rows:
             s_.setdefault("sorts", []).append(x)
@@ -345,7 +358,7 @@ def main64(argv):
                 out("    a load operand: codegen places it (the index of a 4- or 8-byte mov) whatever the sort; "
                     "the lever is whether the load is a separate value (symkeys.md 13, item 2)\n")
                 continue
-            if x["K"] != "?":
+            if x["K"] != "?" and has_force:
                 out("    c2force (oracle, not a match): `swap %s %s`\n" % (f["func"], x["K"]))
             if x.get("want"):
                 ns = [n.split(" (")[0] for n in x["want"].split(", ")]
@@ -506,7 +519,9 @@ def main86(argv):
 
     need_color = any(s_.get("vals") and any(who(v)[0] == "color" for v in s_["vals"]) for s_ in sites)
     pops, snap = regs_pops(src, a.func, cl, keep) if need_color else ({}, None)
-    need_sorts = any(s_["scale"] == 1 for s_ in sites) and not a.no_sorts
+    has_symkeys = _has_symkeys()
+    has_force = _has_force()
+    need_sorts = any(s_["scale"] == 1 for s_ in sites) and not a.no_sorts and has_symkeys
     srows = sort_rows(src, a.func, cl, a.asm_vs or ours_s, keep) if need_sorts else {}
 
     w = sys.stdout.write
@@ -547,7 +562,8 @@ def main86(argv):
                     else:
                         lines.append("# %s: no directive (%s)" % (v, "not a pick or a Color web"))
                 w("  to exchange the registers: base %s -> %s, index %s -> %s\n" % (v1, g2, v2, g1))
-                w("    c2force (oracle, not a match): %s\n" % "; ".join("`%s`" % x for x in lines))
+                if has_force:
+                    w("    c2force (oracle, not a match): %s\n" % "; ".join("`%s`" % x for x in lines))
                 if any(k == "pick" for k in (k1, k2)):
                     w("    (later rotation picks move with them: the cursor follows the picks)\n")
                     w("    source: rasim scratch %s %s (the edits that give the picks: an extra / removed temp "
@@ -572,7 +588,7 @@ def main86(argv):
                 w("    %s\n" % kn)
             if x["why"]:
                 w("    (%s)\n" % x["why"])
-            if x["K"] != "?":
+            if x["K"] != "?" and has_force:
                 w("    c2force (oracle, not a match): `swap %s %s`\n" % (fname, x["K"]))
             if x.get("want"):
                 ns = [n.split(" (")[0] for n in x["want"].split(", ")]

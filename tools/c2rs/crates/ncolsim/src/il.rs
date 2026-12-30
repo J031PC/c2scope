@@ -999,7 +999,7 @@ fn foldable_def(d: &Tup) -> bool {
     if d.op == "lea" {
         return d.srck.first() == Some(&Some(5)) && (ty & 0xfff) == 8;
     }
-    if matches!(d.op.as_str(), "mov" | "movapd" | "movaps" | "movdqa") || (matches!(d.op.as_str(), "movsdx" | "movss") && (ty & 0xfff) < 0x10) {
+    if matches!(d.op.as_str(), "mov" | "movapd" | "movaps" | "movdqa") || (matches!(d.op.as_str(), "movsdx" | "movsd" | "movss") && (ty & 0xfff) < 0x10) {
         return d.srck.first() != Some(&Some(1));
     }
     false
@@ -1143,5 +1143,22 @@ mod tests {
             Some(v) => std::env::set_var("C2_BUILD", v),
             None => std::env::remove_var("C2_BUILD"),
         }
+    }
+
+    #[test]
+    fn foldable_def_accepts_scalar_movsd() {
+        let mk = |op: &str, ty: i64, srck: Option<i64>| Tup {
+            kind: "I".to_string(),
+            op: op.to_string(),
+            src: vec!["s0".to_string()],
+            words: Some(vec![0, 0, 0, 0, ty]),
+            srck: vec![srck],
+            ..Default::default()
+        };
+        assert!(foldable_def(&mk("movsd", 0x5008, Some(6))));
+        assert!(!foldable_def(&mk("movsd", 0x5010, Some(6))));
+        assert!(!foldable_def(&mk("movsd", 0x5008, Some(1))));
+        assert!(foldable_def(&mk("movsdx", 0x5008, Some(6))));
+        assert!(foldable_def(&mk("movss", 0x5004, Some(6))));
     }
 }

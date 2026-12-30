@@ -22,8 +22,19 @@ WALK_READ = "extra,cut,extend,r15b,strict,used,cover,bound,pwlink"
 def exports():
     if "--exports" in sys.argv:
         return [p for p in sys.argv[sys.argv.index("--exports") + 1:] if not p.startswith("-")]
-    r = subprocess.run(["rg", "--files", "--no-ignore", "tests", "work"], capture_output=True, text=True, cwd=HERE)
-    return sorted(p for p in r.stdout.split() if re.search(r"ncol", p, re.I) and re.search(r"\.json(\.gz)?$", p)
+    if shutil.which("rg"):
+        r = subprocess.run(["rg", "--files", "--no-ignore", "tests", "work"], capture_output=True, text=True, cwd=HERE)
+        found = r.stdout.split()
+    else:
+        found = []
+        for root_name in ("tests", "work"):
+            base = os.path.join(HERE, root_name)
+            if not os.path.isdir(base):
+                continue
+            for dirpath, _dirnames, filenames in os.walk(base):
+                for fn in filenames:
+                    found.append(os.path.relpath(os.path.join(dirpath, fn), HERE).replace(os.sep, "/"))
+    return sorted(p for p in found if re.search(r"ncol", p, re.I) and re.search(r"\.json(\.gz)?$", p)
                   and not p.startswith("work/cache/") and "ncol_x86" not in p)   # x86 exports: Python only
                                                                                       # (ncolsim.main, ncolor.md 15)
 
@@ -41,7 +52,7 @@ def main():
     paths = []
     for p in exports():
         if p.endswith(".gz"):
-            q = os.path.join(tmp, p.replace("/", "_")[:-3])
+            q = os.path.join(tmp, re.sub(r"[:/\\]+", "_", p)[:-3])
             with open(q, "wb") as fp:
                 fp.write(gzip.open(os.path.join(HERE, p)).read())
             paths.append((p, q))
