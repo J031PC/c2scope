@@ -995,6 +995,9 @@ def main(argv=None):
     ap.add_argument("--diag", action="store_true")
     ap.add_argument("--depth", type=int, default=2)
     ap.add_argument("--max-compiles", type=int, default=16)
+    ap.add_argument("--emit-c2force", metavar="FILE", help="write c2force lines for the wants that are not met: cjoin for "
+                    "with:A,B, csplit for apart:A,B (a forced equivalent when no source lever is found; c2force checks "
+                    "each against c2's own tests)")
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--no-verify", action="store_true")
     ap.add_argument("--min-size", type=int, default=8)
@@ -1056,6 +1059,26 @@ def main(argv=None):
         if a.diag:
             return 0
 
+    if a.emit_c2force:
+        sz1 = {i: x["size"] for i, x in s["elems"].items()}
+        ls, split = [], set()
+        for w in wants:
+            if w.met(res["offs"], frame0, sz1):
+                continue
+            if w.kind == "with":
+                ls.append("cjoin %s %s %s" % (func, CS.ename(s, w.a), CS.ename(s, w.b)))
+            elif w.kind == "apart":
+                # the one of the two that shares with others in ours leaves its colour (once per element)
+                x = w.a if w.a not in split else w.b
+                if x not in split:
+                    split.add(x)
+                    ls.append("csplit %s %s" % (func, CS.ename(s, x)))
+        with open(a.emit_c2force, "w") as f:
+            f.write("# slotwant --emit-c2force: the wants not met, as colour directives. csplit lines first.\n")
+            f.write("".join(l + "\n" for l in sorted(ls, key=lambda l: not l.startswith("csplit"))))
+        print("# %d c2force line(s) written to %s (try: c2force.py SRC --func F --asm-vs ORIG.s --directives %s -- FLAGS; "
+              "a line refused `conflict` / `size` is a liveness or size difference, i.e. a source question)" % (
+                  len(ls), a.emit_c2force, a.emit_c2force))
     print("\n## wants (%d)" % len(wants))
     focus = set()
     for w in wants:
@@ -1087,6 +1110,11 @@ def main(argv=None):
     ORIG_PART.update({i: o for i, (o, n, tt) in om.items() if n >= 2 and 2 * n > tt and s["elems"][i]["size"] >= a.min_size
                       and not s["elems"][i]["param"]})
     base_s, rows = search(s, res, wants, frame0, ofr, focus, a.depth, top=a.top)
+    print("\n(uses:X=N in the model = the packer's reference count of X: one per operand of an instruction that names "
+          "the slot, counted when the stack is packed, i.e. after the optimiser and before the late flow merges, with "
+          "no loop weight. One more = one more instruction reading or writing that slot there: a reload of a spilled "
+          "`this` is one, a member access through a register is none. Equal sizes are visited by uses descending: "
+          "docs/c2/slots.md 1-3.)")
     print("\n## model: edits that meet more wants (base: weight %d of %d met, %d of %d elements share slots as in the "
           "original, frame %s)" % (base_s[0], sum(w.w for w in wants), base_s[1], len(ORIG_PART), frame0))
     for sc, eds, r, fr in rows:

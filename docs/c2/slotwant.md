@@ -133,3 +133,16 @@ Mount & Blade (cl 13.10.3077, `src/game/agent/agent_logic.cpp`, the full unit: 4
 - A size lever changes the program (a smaller buffer): it is a hypothesis about the original's type, to check
   against what the code stores there.
 - Derived pair wants are as good as the alignment; on big functions many are noise. Name the few that matter.
+
+## From wants to c2force (`--emit-c2force FILE`)
+
+When the wants are right and no source lever is found (the elements are compiler temporaries, or the model's edit is a
+`uses:` count nobody can write), `--emit-c2force FILE` writes the wants that are not met as colour directives:
+`cjoin FUNC A B` for `with:A,B`, `csplit FUNC A` for `apart:A,B`. Run them with `c2force.py SRC --func F --asm-vs
+ORIG.s --directives FILE -- FLAGS`. c2force applies each only where c2's own test passes: a `cjoin` refused `conflict`
+or `size` says the original's liveness or sizes differ, which is a source question again. A forced result is an
+equivalent, never a match.
+
+`uses:X=N` in the model table is the packer's reference count of X (slots.md rules 1-3): one per instruction operand
+that names the slot when the stack is packed, after the optimiser and before the late flow merges, without loop
+weight. Among elements of one size the one with more uses is visited first.
