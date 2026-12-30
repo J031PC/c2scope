@@ -2347,21 +2347,27 @@ def short(name):
 def trace_hooks():
     """c2ncol --export's hook list, with the IL dump (il_spec's second spec) on the function-entry event."""
     import os, c2build, c2ncol
-    os.environ.setdefault("C2TRACE_ILRAW", "12")      # the IL of NColor's entry with each leaf's symbol (T S: the
+    cfg = c2ncol.ncol_cfg()
+    raw = str(cfg["ilraw"]) if cfg else "12"
+    os.environ.setdefault("C2TRACE_ILRAW", raw)       # the IL of NColor's entry with each leaf's symbol (T S: the
     os.environ.setdefault("C2TRACE_ILSYMW", "11")     # type word, for the lists: NRun's f['il_fn'])
+    os.environ.setdefault("C2TRACE_ILPAS", "28")
     hk = list(c2ncol.hooks())
     hk[c2ncol.CAND] += "," + ",".join(c2ncol.why_specs())
-    st = c2build.hooks("ncol_state", None) % dict(nblk=c2ncol.NBLK, ntup=c2ncol.NTUP, ninfo=13 * c2ncol.NBLK)
+    ninfo = (cfg["block_dwords"] if cfg else 13) * c2ncol.NBLK
+    st = c2build.hooks("ncol_state", None) % dict(nblk=c2ncol.NBLK, ntup=c2ncol.NTUP, ninfo=ninfo)
     st += "," + ",".join(c2ncol.state_export_specs())
-    st += ",t%s>0>8>0>0x1c%%" % c2ncol.curfunc()   # the IL after prioritization (f['il']) and before NColSubsumption (PRE_HOOK,
-    os.environ.setdefault("C2TRACE_ILPAS", "28")        # f['il_pre']): il_predict on a variant whose blocks changed
+    st += ",t%s>0>8>0>0x1c%%" % c2ncol.curfunc()   # the IL after prioritization (f['il']) and before NColSubsumption
     hk.append(st)
     il = c2build.hooks("il_spec", None)
     hk.append(c2build.hooks("ncol_fn", None) + ("," + il.split(",", 1)[1] if il and "," in il else ""))
     hk.append(c2build.hooks("ncol_pref", None))
     if c2ncol.is_x86():                   # x86: the probes inside NColor's x64-target code are not ported
         return hk
-    hk.append(c2ncol.PRE_HOOK)
+    if cfg:                               # 19.29 / 19.38: the build table's own PRE / REGSET / PERFUNC probes
+        hk += [cfg["pre_hook"], cfg["regset_hook"], cfg["perfunc_hook"]]
+        return hk
+    hk.append(c2ncol.PRE_HOOK)            # 17.00 x64
     if len(hk) == c2ncol.REGSET:          # the calls' clobber sets and NColMdPerFuncInit's inputs (frame score,
         hk.append(c2ncol.REGSET_HOOK)     # FUNC+0xe4) as c2ncol --export --il logs them (records: regsets, perfunc)
         hk.append(c2ncol.PERFUNC_HOOK)
@@ -2435,7 +2441,12 @@ class NRun:
         elif X86_ARCH:
             set_arch("x64")
         self.func = self.f["func"]
-        self.f["il_fn"] = il_fn_lines(text, self.func)
+        ilfn = il_fn_lines(text, self.func)
+        if c2ncol.is_modern_x64():
+            import c2build, ncolil
+            reg_alias = ncolil.canonical_reg_alias((c2build.get("regnames") or {}).values())
+            ilfn = ncolil.normalize_phys_regs(ncolil.normalize_raw_il(ilfn, c2build.name()), reg_alias)
+        self.f["il_fn"] = ilfn
         asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")
         self.asm = asm
         try:

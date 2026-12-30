@@ -281,7 +281,8 @@ def main64(argv):
         srows = sort_rows(src, a.func, cl or ["/O2"], op, keep)
 
     out = sys.stdout.write
-    out("#### %s: two-register addresses, and the decision behind base and index (cl 17.00 x64)\n" % f["func"])
+    out("#### %s: two-register addresses, and the decision behind base and index (cl %s x64)\n" %
+        (f["func"], c2build.cli_name()))
     out("# nTuples %s; register order for a local: %s\n" % ((f.get("state") or {}).get("ntup"), " ".join(INT_ORDER[:7])))
     for s_ in sites:
         out("\n+0x%x  %s\n" % (s_["off"], s_["text"]))

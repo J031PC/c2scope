@@ -290,6 +290,20 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual(b["walk"], "101c1948=ebp>-8,esi,edi,ebp>-0x34,ebp>-0x38")
         self.assertEqual(b["size"], "101c1b9d=edx,eax")
 
+    def test_ncolsim_trace_hooks_1938_use_build_probes(self):
+        import ncolsim, c2ncol
+        cfg = json.loads((ROOT / "tools" / "c2builds" / "19.38.33145-x64.json").read_text(encoding="utf-8"))["ncol"]
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("C2TRACE_ILRAW", None)
+                hk = ncolsim.trace_hooks()
+                self.assertEqual(os.environ.get("C2TRACE_ILRAW"), str(cfg["ilraw"]))
+            self.assertNotIn(c2ncol.PRE_HOOK, hk)
+            self.assertIn(cfg["pre_hook"], hk)
+            self.assertIn(cfg["regset_hook"], hk)
+            self.assertIn(cfg["perfunc_hook"], hk)
+            self.assertIn(str(cfg["block_dwords"] * c2ncol.NBLK), hk[c2ncol.STATE])
+
     def test_c2ltcg_sanitizes_question_mark_on_windows(self):
         src = (ROOT / "tools" / "c2ltcg.py").read_text(encoding="utf-8")
         self.assertIn('os.name == "nt"', src)
