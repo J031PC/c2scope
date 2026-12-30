@@ -54,12 +54,14 @@
   "casen": "c",
   "casenx": "0",
   "labtup": "2a",
-  "labsym": "2c",
+  "labsym": "28",
   "brcc": "b",
   "fcoff": "20",
   "fc64": "1",
   "ehop": "881",
-  "ulabop": "8a7"
+  "ulabop": "8a7",
+  "fename": "1",
+  "qcc": "b"
  },
  "globals": {
   "_TupOpcodeName": "100f63b0",
@@ -2046,7 +2048,8 @@
    "10245f5c=esi,esi>0x40,ebx",
    "101fa56b=td3f0>0>0>0xc$,esi>0xb0,esi>0x70,t115b0>0,esi>0xc4,esi>0x7c,esi>0x80,t10ea8>0,esi>0x58,esi>0x48,esi>0xfc,esi>0x100",
    "1024983e=td3f0>0>0>0xc$,td3f0>0>0x70"
-  ]
+  ],
+  "il_xspec": "=td3f0>0>0>0xc$,td3f0>0>8>0>0x1c%+"
  },
  "slots": {
   "sbv": {

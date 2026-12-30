@@ -37,8 +37,13 @@ the tuple stream of the function being compiled (_CurFunc -> FUNC.fg -> first bl
                                (OPREG / OPLOCAL / DATAADDR operands and the symbol of a memory operand), then the
                                bases they are views of; the fields are under SYMTAB below
 
-Only the I lines exist with --plain (the dump as it was before the notes; other c2 builds until their tables say
-`%+` in il_spec). --grep keeps only instruction (I, A, C, P) lines whose text matches (plus a per-pass header);
+Only the I lines exist with --plain (the dump as it was before the notes). The default is the extended dump (`%+`):
+14.00 and 13.10/15.00's il_spec already ends in `%+`; x64 builds keep `il_spec` plain for tools that parse plain
+lines, and 19.38's table supplies the extended dump for this command as `il_xspec` (the other x64 builds print the
+plain dump until their tables get one). `<line>` is the compiler's own tuple line offset (the word at lline: +0x14
+on 14.00, +0x1c on 19.38), not an absolute file line; 19.38's front end counts an Allman `{` on its own line
+differently from 17.00 (compiler convention, see port-1938.md).
+--grep keeps only instruction (I, A, C, P) lines whose text matches (plus a per-pass header);
 --count prints one line per pass with the number of matching I lines, which is the quickest way to see which pass
 changes something. --diff prints, per function, a unified diff of the IL between each consecutive pair of the
 listed passes (tuple addresses, line and length fields dropped unless --addr), i.e. what the passes from A up to
@@ -80,9 +85,17 @@ DEFAULT = ("@dop2_PreLowerGlobalOpts@4 @dop2_Codegen@4 @dop2_PostLowerPreRegAllo
            "@Globregs@4 @Color@4 @dop2_CodegenUpdate@4 @dop2_PostCodegenFlowOpts@4 @dop2_CodegenFinish@4 "
            "@LateGlobalOptimize@16 @dop2_FinalFlowOpts@4 @FgCodeMotion@4 @FgCoalesceLabels@4 @dop2_PreEncode@4 "
            "@MscClean@4 @MdmSuperHack@4 @dop2_EncodeAndRelated@4 @EncEmitFunc@4").split()
-SPEC = "=g10d123ac>0>0>4$,g10d123ac>0>8>0>0x1c%+"       # %+ = the extended dump (c2trace.dll's dumpilx)
+_SPEC14 = "=g10d123ac>0>0>4$,g10d123ac>0>8>0>0x1c%+"    # %+ = the extended dump (c2trace.dll's dumpilx)
 DEFAULT = c2trace.c2build.hooks("il_default", DEFAULT)    # another c2 build: its pass names and _CurFunc
-SPEC = c2trace.c2build.hooks("il_spec", SPEC)             # (extended only if its table's il_spec ends in %+)
+SPEC = c2trace.c2build.hooks("il_spec", _SPEC14)           # tools (c2ncol / c2sched_x64 / c2merges) parse these lines
+
+
+def cli_spec():
+    """The IL dump spec for `c2trace.py il`: the table's optional `il_xspec`, else its `il_spec` (14.00's `_SPEC14`).
+    x64 builds keep `il_spec` plain for the tools whose parsers take plain lines, and `il_xspec` carries the extended
+    `%+` dump."""
+    h = c2trace.c2build.get("hooks") or {}
+    return h.get("il_xspec") or h.get("il_spec") or _SPEC14
 # --funcraw: the 14.00 FUNC / global addresses; another build: its table's hooks "il_func"
 FUNC14 = {"curfunc": "10d123ac", "flags": "ac", "ebp": "10d0fa08", "ebx": "10d0fa00"}
 FNW = 0x30           # --funcraw: FUNC / attribute words dumped (0..0xbc: holds the flags word and A+0xb3)
@@ -405,7 +418,9 @@ def main(argv):
     at = [p for p in (a.diff or a.at).split(",") if p]
     if a.diff and len(at) < 2:
         sys.exit("--diff needs at least two passes: --diff PASS_A,PASS_B")
-    spec = SPEC[:-1] if a.plain and SPEC.endswith("%+") else SPEC
+    spec = cli_spec()
+    if a.plain and spec.endswith("%+"):
+        spec = spec[:-1]
     fspec = spec
     if a.funcraw:      # the F specs between the name and the IL dump (no second compile)
         head, _, tail = spec.rpartition(",")

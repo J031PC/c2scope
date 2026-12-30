@@ -3,7 +3,7 @@
 //! an x64 Region17 (replay17 + sim17.rs); the moves of a Region17 (a DAG rebuilt from moved IL each) are computed in
 //! Python and passed in. The text is analyse()'s, line for line.
 
-use crate::sim17::{simulate, Sel};
+use crate::sim17::{simulate_max, Sel};
 use crate::x86::{Edge, Fail, Node, Region};
 use rayon::prelude::*;
 use serde_json::Value;
@@ -41,6 +41,7 @@ pub struct R17 {
     pub model: String,
     pub fusion: bool,
     pub prolog: crate::sim17::Prolog,
+    pub prolog_max: i64,
 }
 
 impl R17 {
@@ -96,7 +97,8 @@ impl R17 {
             out.push(x);
         }
         out.sort_by_key(|x| x.lex);
-        (simulate(&out, 3, false, true, &self.model, self.fusion, self.prolog).unwrap_or_default(), prio)
+        (simulate_max(&out, 3, false, true, &self.model, self.fusion, self.prolog, self.prolog_max)
+            .unwrap_or_default(), prio)
     }
 }
 
@@ -149,7 +151,8 @@ pub fn analyse(req: &Value, out: &mut String) -> Result<(), Fail> {
             .map(|x| (int(x.get("lex")).unwrap_or(0), Sel::from_value(x), int(x.get("flags")).unwrap_or(0))).collect();
         reg = Reg::X64(R17 { sel, nn: int(req.get("nn")).unwrap_or(0), model: req["model"].as_str().unwrap_or("k8").to_string(),
                               fusion: req.get("fusion").and_then(|v| v.as_bool()).unwrap_or(false),
-                              prolog: crate::sim17::prolog(req.get("prolog")) });
+                              prolog: crate::sim17::prolog(req.get("prolog")),
+                              prolog_max: crate::sim17::prolog_max(req.get("prolog_max")) });
     } else {
         let mut n = HashMap::new();
         for nd in req["nodes"].as_array().cloned().unwrap_or_default() {

@@ -39,6 +39,11 @@ pub fn prolog(v: Option<&Value>) -> Prolog {
     [g(0), g(1), g(2)]
 }
 
+/// The prologue limit: 19.29's 25, 19.38's 23 (SchmdCheckPrologConstraint 0x102e1cf4, 0x17).
+pub fn prolog_max(v: Option<&Value>) -> i64 {
+    int(v).unwrap_or(PROLOG_MAX)
+}
+
 fn int(v: Option<&Value>) -> Option<i64> {
     v.and_then(|x| x.as_i64().or_else(|| x.as_f64().map(|f| f as i64)).or_else(|| x.as_bool().map(|b| b as i64)))
 }
@@ -139,10 +144,35 @@ struct Pe {
     live: bool,
 }
 
+/// The scheduling-time edge changes `simulate` makes with `breaks`: the (producer, consumer) pairs SchmdBreakDep
+/// removes and the (producer, next control point) pairs DagMakeForwardControlDep adds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EdgeLog {
+    pub removed: Vec<(i64, i64)>,
+    pub added: Vec<(i64, i64)>,
+}
+
 /// c2sched_x64.simulate(region, issue_rate, traced_bonus, breaks, model, fusion) -> lexical indices (None: a node
 /// is None). fusion: the macro-fusion hold stays on under the Atom model (19.38; 17.00 disables it for Atom).
 pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str, fusion: bool,
                 prolog: Prolog) -> Option<Vec<i64>> {
+    simulate_impl(sel, issue_rate, traced_bonus, breaks, model, fusion, prolog, PROLOG_MAX, None)
+}
+
+/// c2sched_x64.simulate with a build's prologue limit (19.38: 23, 19.29: 25).
+pub fn simulate_max(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str, fusion: bool,
+                    prolog: Prolog, pmax: i64) -> Option<Vec<i64>> {
+    simulate_impl(sel, issue_rate, traced_bonus, breaks, model, fusion, prolog, pmax, None)
+}
+
+/// c2sched_x64.simulate(..., edge_log=LOG): the same, also filling the scheduling-time edge changes.
+pub fn simulate_log(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str, fusion: bool,
+                    prolog: Prolog, edge_log: Option<&mut EdgeLog>) -> Option<Vec<i64>> {
+    simulate_impl(sel, issue_rate, traced_bonus, breaks, model, fusion, prolog, PROLOG_MAX, edge_log)
+}
+
+fn simulate_impl(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str, fusion: bool,
+                 prolog: Prolog, pmax: i64, edge_log: Option<&mut EdgeLog>) -> Option<Vec<i64>> {
     let mut pro = prolog;
     let atom = model == "atom";
     let hold = !atom || fusion;
@@ -185,6 +215,8 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
     lexorder.sort_by_key(|n| by[n].lex);
     let mut issued_set: HashSet<i64> = HashSet::new();
     let mut out = vec![];
+    let mut removed: Vec<(i64, i64)> = vec![];
+    let mut added: Vec<(i64, i64)> = vec![];
     let mut cycle: i64 = 0;
     let jcc: HashSet<i64> = keys.iter().cloned().filter(|n| by[n].op == "_jcc" && matches!(by[n].opc, None | Some(0xff))).collect();
     let can_pair = |port: &HashMap<i64, i64>, a: i64, b: i64| atom_can_pair(port[&a], port[&b]);
@@ -279,7 +311,7 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
             let mut pick: Option<(i64, i64)> = None;
             for &n in &ready {
                 let s = by[&n];
-                if pro[1] < pro[0] && !s.pro && pro[0] + pro[2] >= PROLOG_MAX {
+                if pro[1] < pro[0] && !s.pro && pro[0] + pro[2] >= pmax {
                     continue;
                 }
                 let u = s.u.filter(|&u| u != 0).unwrap_or(0);
@@ -350,6 +382,9 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
                         *npred.get_mut(&n).unwrap() -= 1;
                         *nbreak.get_mut(&n).unwrap() -= (kb != 0) as i64;
                         let p = p0;
+                        if edge_log.is_some() && kb != 0 {
+                            removed.push((p, n));
+                        }
                         *nlive.get_mut(&p).unwrap() -= 1;
                         if nlive[&p] == 0 {
                             let lp = by[&p].lex;
@@ -359,6 +394,9 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
                                 .filter(|m| *m != n && !issued_set.contains(m));
                             if let Some(cp) = cp {
                                 extra.get_mut(&p).unwrap().push((cp, 0));
+                                if edge_log.is_some() {
+                                    added.push((p, cp));
+                                }
                                 *npred.get_mut(&cp).unwrap() += 1;
                                 preds.get_mut(&cp).unwrap().push(Pe { p, kb: 0, live: true });
                                 *nlive.get_mut(&p).unwrap() += 1;
@@ -416,6 +454,10 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
             *v -= 1;
         }
     }
+    if let Some(log) = edge_log {
+        log.removed = removed;
+        log.added = added;
+    }
     Some(out)
 }
 
@@ -442,6 +484,21 @@ mod tests {
         assert_eq!(simulate(&region(0xc), 3, false, true, "k8", false, [0; 3]), Some(vec![1, 3, 4, 2, 5]));
     }
 
+    /// SchmdBreakDep on a breakable edge (kind 5) whose consumer issues first: the edge is removed and the
+    /// producer left without successors (DagMakeForwardControlDep) gets a control edge to the next control point.
+    #[test]
+    fn break_dep_logs_removed_edge_and_forward_control_edge() {
+        let region = vec![
+            sel(1, "lea", 0x100, 1, vec![(2, (5 << 16) | 1)]),
+            sel(2, "mov", 0x900, 0, vec![(3, 0)]),
+            sel(3, "_jcc", 0x10, 0x20, vec![]),
+        ];
+        let mut log = EdgeLog::default();
+        let out = simulate_log(&region, 3, false, true, "atom", true, [0; 3], Some(&mut log));
+        assert_eq!(out, Some(vec![2, 1, 3]));
+        assert_eq!(log, EdgeLog { removed: vec![(1, 2)], added: vec![(1, 3)] });
+    }
+
     /// 19.29: with 24 prologue instructions, one of them (lex 3) still waiting, only one other is issued before it.
     #[test]
     fn prologue_limit() {
@@ -452,5 +509,8 @@ mod tests {
         };
         assert_eq!(simulate(&region(), 3, false, true, "k8", false, [0; 3]), Some(vec![1, 2, 3]));
         assert_eq!(simulate(&region(), 3, false, true, "k8", false, [24, 23, 0]), Some(vec![1, 3, 2]));
+        // 19.38's limit is 23 (0x17): 20 old prologue instructions + 3 others already reached it, so only the
+        // waiting prologue instruction (lex 3) may issue
+        assert_eq!(simulate_max(&region(), 3, false, true, "k8", false, [20, 19, 3], 23), Some(vec![3, 1, 2]));
     }
 }

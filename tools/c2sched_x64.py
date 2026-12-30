@@ -42,12 +42,18 @@ def is_1938():
 #   bnd    register number of bnd0 (k0, zmm0, ymm0, ymm0h and xmm0 are 104, 120, 152, 184 and 200 on both)
 #   widen  RVA of the per-opcode words of the partial-vector anti-edge rule (_widen_1938); None: no such rule
 #   facts  the probes also log what the function's flags and prologue decide (hooks(); port-1929.md 5.4): the speed
-#          flag (TLS+0xe220, 0 under /O1), the macro-fusion switch (MOD+0xfdc bit 13: no hold) and, per issued node,
-#          whether it is a prologue instruction (node +0x3e bit 2) and the counters of the prologue limit
-#          (TLS+0x12d40 / 44 / 48: prologue instructions, issued of them, others issued; PROLOG_MAX)
+#          flag (19.29 TLS+0xe220 / 19.38 TLS+0xd42c, 0 under /O1), the macro-fusion switch (19.29 MOD+0xfdc /
+#          19.38 MOD+0x1000, bit 13: no hold) and, per issued node, whether it is a prologue instruction (node +0x3e
+#          bit 2) and the counters of the prologue limit (19.29 TLS+0x12d40/44/48, 19.38 TLS+0x118d4/d8/dc, limit 23)
+#   prolog_max / prolog_after: the build's limit (19.38: 23) and that the probe logs after SchmdSchedulingInstr
+#          counted the node (parse brings the counters back to before the issue)
 _MODERN = {
     "19.29.30159-x64": dict(atom=0x10065a20, form=0x705 - 0x4f6, bnd=616, widen=None, facts=True),
-    "19.38.33145-x64": dict(atom=0x1006ca68, form=0x7a5 - 0x4f6, bnd=424, widen=0x890f0),
+    # 19.38: SchmdCheckPrologConstraint 0x102e1cf4 (TLS+0x118d4 / d8 / dc, limit 0x17 = 23);
+    # SchmdSchedulingInstr 0x102e224f counts the issued node before the probe; speed flag TLS+0xd42c,
+    # macro-fusion switch MOD+0x1000 bit 0x2000 (SchmdShouldDelayForMacroFusion 0x102e1eb7).
+    "19.38.33145-x64": dict(atom=0x1006ca68, form=0x7a5 - 0x4f6, bnd=424, widen=0x890f0, facts=True,
+                            prolog_max=23, prolog_after=True),
 }
 
 
@@ -231,7 +237,8 @@ def hooks(ready, il=False):
         # is 1 on this build); the scheduler selects _OpSchedInfoK8/Atom from it in SchmdInitialize.
         op = (c2build.table().get("dll") or {}).get("opname") or "100f63b0"
         h = [
-            "@Schedule@8=td3f0>0>0>0xc$,t118e8>0",                 # 0 a function; model index (0 K8, 1 Atom)
+            # 0 a function; model index (0 K8, 1 Atom), speed flag (TLS+0xd42c), MOD+0x1000 (bit 13: no fusion hold)
+            "@Schedule@8=td3f0>0>0>0xc$,t118e8>0,td42c>0,tb20>0>0x1000",
             "102e1899=ecx",                                         # 1 SchSchedGraph: a region (graph)
             # 2 a node issued (SchSelectInstrs+0x12d: esi = node): name, height|lex, static, dyn, est, cycle,
             # unit (local), latency, flags, npred, line, node, successors, unit word, opcode, src/dst kinds,
@@ -243,6 +250,7 @@ def hooks(ready, il=False):
         ]
         if il:
             h[2] = h[2].replace("esi>0xc*24:0xc:0x14", "esi>0xc*90:0xc:0x14") + ",esi>0xc*90:0xc:0x10"
+        h[2] += ",esi>0x3e,t118d4>0,t118d8>0,t118dc>0"      # always the last four (parse; after SchmdSchedulingInstr)
         # 3 the ready list after SchResortReadyList (SchSelectInstrs+0x49, ebx = TLS block): (lex, dyn) per node,
         # next at +0x10; ready count at +0x10ef0
         h.append("102e1a73=ebx>0x10ee8*40:0x34:0x28:0x10,ebx>0x10ef0" if ready or il else None)
@@ -262,6 +270,9 @@ def hooks(ready, il=False):
             # 8 a register-set destination (kind 10) walked by DagBuildGraph (0x102b33d3: esi = leaf, [ebp-8] =
             # node): lex, sparse bit vector chunks (base, low) and (base, high); node {next, base, lo, hi}
             h.append("102b33d3=ebp>-8>0x34,esi>0x20>0*16:4:8:0,esi>0x20>0*16:4:0xc:0")
+            # 9 ItfPartialInterf(leaf, leaf): most set-membership checks are inlined copies of ItfIsMemberOfPas
+            # (probe 7 misses them); kind, +0x20, +0x24 of both leaves (19.38's 17.00-4 offsets) and the answer
+            h.append("10190eb0=ecx>8,ecx>0x20,ecx>0x24,edx>8,edx>0x20,edx>0x24/xeax")
         return [x for x in h if x]
     if c2build.name() == "19.29.30159-x64":
         # cl 19.29 (VS2019 16.11, Hostx86/x64): tuples / leaves at 17.00's offsets, DAGNODE and SYM as in 19.38;
@@ -535,8 +546,14 @@ def parse(text):
         elif th in reg and kind == SEL:
             hx = lambda x: int(x, 16) if x not in ("?", "") else None
             pro = None
-            if m and m.get("facts"):             # node flags +0x3e; the prologue counters before this issue
+            if m and m.get("facts"):             # node flags +0x3e; the prologue counters of this issue
                 v, pro = v[:-4], [hx(x) for x in v[-4:]]
+                if pro and None not in pro and m.get("prolog_after") and pro[2] is not None and pro[3] is not None:
+                    # 19.38 probes after SchmdSchedulingInstr counted the node: bring the counters back to before it
+                    if pro[0] & 4:
+                        pro[2] -= 1
+                    else:
+                        pro[3] -= 1
             hi = hx(v[1])
             reg[th]["sel"].append(dict(op=v[0].strip('"'), height=hi & 0xffff, lex=hi >> 16, static=hx(v[2]),
                                        dyn=hx(v[3]), est=hx(v[4]), cycle=hx(v[5]), unit=hx(v[6]),
@@ -558,8 +575,11 @@ def parse(text):
                     for w in x["srcw"]:
                         if len(w) >= 4 and w[3] >= m["form"]:
                             w[3] -= m["form"]
-            if pro and None not in pro and pro[2] < pro[1]:      # prologue instructions are still waiting
+            if pro and None not in pro and pro[0] is not None and pro[1] is not None and pro[2] is not None \
+                    and pro[3] is not None and pro[2] < pro[1]:  # prologue instructions are still waiting
                 reg[th].setdefault("prolog", pro[1:])
+                if m.get("prolog_max") is not None and "prolog_max" not in reg[th]:
+                    reg[th]["prolog_max"] = m["prolog_max"]
                 if pro[0] & 4:
                     x["pro"] = True
             et = 21 if len(v) > 21 else 17
@@ -710,6 +730,14 @@ def diff_main(argv):
             post_all = [t for b in post_blks for t in b["tuples"]]
             post_addrs = {t["addr"] for t in post_all}
             pre_addrs = {t["addr"] for b in pre_blks for t in b["tuples"]}
+            pre_by = {t["addr"]: t for b in pre_blks for t in b["tuples"]}
+            post_by = {t["addr"]: t for b in post_blks for t in b["tuples"]}
+            changed = [dict(addr=addr, op=post_by[addr]["op"], pre_op=pre_by[addr]["op"],
+                            pre_dst=pre_by[addr]["dst"], post_dst=post_by[addr]["dst"],
+                            pre_src=pre_by[addr]["src"], post_src=post_by[addr]["src"])
+                       for addr in sorted(pre_addrs & post_addrs)
+                       if (pre_by[addr]["dst"], pre_by[addr]["src"]) !=
+                          (post_by[addr]["dst"], post_by[addr]["src"])]
             brows, tot_com, tot_inv, tot_mov, tot_disp, rblks = [], 0, 0, 0, 0, 0
             for bi, pb in enumerate(pre_blks):
                 pset = {t["addr"] for t in pb["tuples"]}
@@ -742,20 +770,24 @@ def diff_main(argv):
             fns.append(dict(func=fn, blocks=len(brows), reordered_blocks=rblks, common_tuples=tot_com,
                             inversions=tot_inv, moved_tuples=tot_mov, displaced_tuples=tot_disp,
                             added_tuples=len(post_addrs - pre_addrs), removed_tuples=len(pre_addrs - post_addrs),
+                            operand_changes=len(changed), changed_tuples=changed,
+                            added_addrs=sorted(post_addrs - pre_addrs), removed_addrs=sorted(pre_addrs - post_addrs),
                             block_details=brows))
 
     rep = dict(build=c2build.name(), src=os.path.basename(a.src), opsched_k8="0x%x" % va, opcount=opcount,
                functions=fns)
     print("# c2sched_x64 diff (%s): %s  (_OpSchedInfoK8=0x%x, opcount=0x%x/%d)" % (
         rep["build"], rep["src"], va, opcount, opcount))
-    print("# summary: %d functions, %d/%d blocks reordered, %d common tuples, %d inversions, %d moved tuples" % (
+    print("# summary: %d functions, %d/%d blocks reordered, %d common tuples, %d inversions, %d moved tuples, "
+          "%d operand changes" % (
         len(fns), sum(f["reordered_blocks"] for f in fns), sum(f["blocks"] for f in fns),
         sum(f["common_tuples"] for f in fns), sum(f["inversions"] for f in fns),
-        sum(f["moved_tuples"] for f in fns)))
+        sum(f["moved_tuples"] for f in fns), sum(f["operand_changes"] for f in fns)))
     for f in fns:
-        print("## %s: %d/%d blocks reordered, common=%d inv=%d moved=%d displaced=%d (+%d/-%d)" % (
+        print("## %s: %d/%d blocks reordered, common=%d inv=%d moved=%d displaced=%d (+%d/-%d) changes=%d" % (
             f["func"], f["reordered_blocks"], f["blocks"], f["common_tuples"], f["inversions"],
-            f["moved_tuples"], f["displaced_tuples"], f["added_tuples"], f["removed_tuples"]))
+            f["moved_tuples"], f["displaced_tuples"], f["added_tuples"], f["removed_tuples"],
+            f["operand_changes"]))
         for b in f["block_details"]:
             if not b["inversions"] and not a.verbose:
                 continue
@@ -769,6 +801,14 @@ def diff_main(argv):
                         "cb" if k8["dec_cb"] else k8["dec"], k8["unit_mask"])) if k8 else "opc=?"
                     print("    tuple=%s %-10s %2d->%-2d (%+2d)  [K8: %s]  %s <- %s" % (
                         mt["addr"], mt["op"], mt["pre_idx"], mt["post_idx"], mt["delta"], k8s, mt["dst"], mt["src"]))
+        if a.verbose:
+            for ch in f["changed_tuples"]:
+                print("    operand=%s %-10s  %s <- %s  (was %s <- %s)" % (
+                    ch["addr"], ch["op"], ch["post_dst"], ch["post_src"], ch["pre_dst"], ch["pre_src"]))
+            for addr in f["added_addrs"]:
+                print("    added tuple=%s" % addr)
+            for addr in f["removed_addrs"]:
+                print("    removed tuple=%s" % addr)
     if a.json_out:
         with open(a.json_out, "w", encoding="utf-8") as f:
             json.dump(rep, f, indent=2)
@@ -934,7 +974,7 @@ def fusible(s, cc=None):
     return cc is None or 1 <= cc <= FUSE_CC[op]
 
 
-def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8", hold=None):
+def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8", hold=None, edge_log=None):
     """The order SchSchedGraph issues the region's nodes in, from the traced DAG (successor edges, latencies,
     static priorities, units) by the rules of docs/c2/sched17.md 1.6 / 1.8. Decoder pairing (+8) is taken from the
     trace (dyn - static at issue). breaks: also the breakable dependences (6.x): an edge whose latency word has a
@@ -944,7 +984,9 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
     = max(busy, throughput), no macro-fusion hold unless hold=True: 19.38 keeps the macro-fusion hold on its
     Atom model, where 17.00 disabled it). region["prolog"] (19.29: [prologue instructions, issued of them, others
     issued] before the region): while prologue instructions (`pro`) wait, another one is issued only when the
-    prologue ones and the others issued so far are fewer than PROLOG_MAX. -> [lexical index, ...]"""
+    prologue ones and the others issued so far are fewer than PROLOG_MAX. edge_log (a dict): fill "removed" with
+    the (producer, consumer) node pairs SchmdBreakDep removes and "added" with the (producer, control point) pairs
+    DagMakeForwardControlDep adds while scheduling. -> [lexical index, ...]"""
     sel = region["sel"]
     atom = model == "atom"
     if hold is None:
@@ -965,6 +1007,7 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
                 nbreak[to] += kb != 0
                 preds[to].append([s["node"], kb, True])
     pro = list(region.get("prolog") or (0, 0, 0))
+    pmax = region.get("prolog_max") or PROLOG_MAX
     est = {n: 0 for n in by}
     dyn = {n: by[n]["static"] for n in by}
     if atom:
@@ -980,6 +1023,7 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
     lexorder = sorted(by, key=lambda n: by[n]["lex"])
     issued_set = set()
     out, cycle = [], 0
+    removed, added = [], []
     jcc = {n for n in by if by[n]["op"] == "_jcc" and by[n].get("opc", 0xff) in (0xff, None)}
 
     def key(n):
@@ -1094,7 +1138,7 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
             ready.sort(key=key)
             pick = None
             for n in ready:
-                if pro[1] < pro[0] and not by[n].get("pro") and pro[0] + pro[2] >= PROLOG_MAX:
+                if pro[1] < pro[0] and not by[n].get("pro") and pro[0] + pro[2] >= pmax:
                     continue
                 u = by[n]["u"] or 0
                 d = max(busy.get(u, 0), 0)
@@ -1118,6 +1162,8 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
                         npred[n] -= 1
                         nbreak[n] -= pe[1] != 0
                         p = pe[0]
+                        if edge_log is not None and pe[1]:
+                            removed.append((p, n))
                         nlive[p] -= 1
                         if nlive[p] == 0:
                             # DagMakeForwardControlDep: a producer left without successors gets a control edge
@@ -1128,6 +1174,8 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
                                 cp = None        # never the issuing node: its predecessor list would grow under this loop
                             if cp is not None:
                                 extra[p].append((cp, 0))
+                                if edge_log is not None:
+                                    added.append((p, cp))
                                 npred[cp] += 1
                                 preds[cp].append([p, 0, True])
                                 nlive[p] += 1
@@ -1157,6 +1205,9 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
         cycle += 1
         for u in busy:
             busy[u] -= 1
+    if edge_log is not None:
+        edge_log["removed"] = removed
+        edge_log["added"] = added
     return out
 
 
@@ -2641,13 +2692,31 @@ def compare_dag(fns, show=0, alias=True):
             for s in r["sel"]:
                 for (to, lat), ty in zip(s["succ"], s["etype"]):
                     te[(s["lex"], lexof.get(to, exit_lex))] = (ty, lat & 0xffff)
-            pe = {}
             order = {x["lex"]: i for i, x in enumerate(r["sel"])}
+            pe, pe_kb = {}, {}
             for s in pr.values():
                 for (to, lat), ty in zip(s["succ"], s["etype"]):
-                    if lat >> 16 and order.get(to, 1 << 30) < order.get(s["lex"], 0):
-                        continue      # a breakable edge the traced order broke (the consumer went first)
                     pe[(s["lex"], to)] = (ty, lat & 0xffff)
+                    pe_kb[(s["lex"], to)] = lat >> 16
+            # SchmdBreakDep removes the dependent edge when its consumer issues first, and DagMakeForwardControlDep
+            # gives a producer left without successors a control edge to the next control point; the trace logs the
+            # DAG at each node's issue, so its edges are the ones after those scheduling-time changes.
+            elog = {}
+            sim_pr = simulate(dict(sel=list(pr.values()), prolog=r.get("prolog"), prolog_max=r.get("prolog_max")),
+                              breaks=True, model=model, hold=r.get("fusion"), edge_log=elog)
+            if "removed" in elog:
+                for e in elog["removed"]:
+                    pe.pop(e, None)
+                for p, cp in elog["added"]:
+                    if (p, cp) in pe:
+                        ty, la = pe[(p, cp)]
+                        pe[(p, cp)] = (ty | 0x80000, la)
+                    else:
+                        pe[(p, cp)] = (0x80000, 0)
+            else:       # no node ids in the export: drop what the traced order broke
+                for e, kb in pe_kb.items():
+                    if kb and order.get(e[1], 1 << 30) < order.get(e[0], 0):
+                        pe.pop(e, None)
             c["regions"] += 1
             c["edges traced"] += len(te)
             c["edges predicted"] += len(pe)
@@ -2664,7 +2733,7 @@ def compare_dag(fns, show=0, alias=True):
                 c["static"] += p["static"] == s["static"]
                 c["height"] += p["height"] == s["height"]
             ok_tr = simulate(r, model=model, hold=r.get("fusion")) == [s["lex"] for s in r["sel"]]
-            ok_pr = simulate(dict(sel=list(pr.values()), prolog=r.get("prolog")), breaks=True, model=model, hold=r.get("fusion")) == [s["lex"] for s in r["sel"]]
+            ok_pr = sim_pr == [s["lex"] for s in r["sel"]]
             c["order traced dag"] += ok_tr
             c["order predicted dag"] += ok_pr
             if te != pe or ok_tr != ok_pr:

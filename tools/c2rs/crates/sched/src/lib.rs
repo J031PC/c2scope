@@ -59,7 +59,8 @@ pub fn check17(fns: &Value, show: usize) -> Option<String> {
                 return None;
             }
             let fusion = r.get("fusion").and_then(|v| v.as_bool()).unwrap_or(false);
-            let sim = match sim17::simulate(&sel, 3, false, false, &model, fusion, sim17::prolog(r.get("prolog"))) {
+            let sim = match sim17::simulate_max(&sel, 3, false, false, &model, fusion, sim17::prolog(r.get("prolog")),
+                                                sim17::prolog_max(r.get("prolog_max"))) {
                 Some(s) => s,
                 None => continue,
             };

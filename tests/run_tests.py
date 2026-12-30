@@ -2616,14 +2616,14 @@ def sched17_predict_tests():
         fns += S.load_export(p)
     c, _ = S.compare_dag(fns)
     check("sched17 predict: traced edges reproduced from the IL (+ alias facts)",
-          (c["edges both"], c["edges traced"], c["edges predicted"]), (1241, 1242, 1241))
+          (c["edges both"], c["edges traced"], c["edges predicted"]), (1242, 1242, 1242))
     check("sched17 predict: node latency, unit, height, static priority from the IL and OpSchedInfoK8",
           (c["lat"], c["unit"], c["height"], c["static"], c["nodes"]), (565, 565, 565, 565, 565))
     check("sched17 predict: DAG exact / issue order with the predicted DAG / with the traced DAG",
-          (c["dag exact"], c["order predicted dag"], c["order traced dag"], c["regions"]), (91, 92, 92, 92))
+          (c["dag exact"], c["order predicted dag"], c["order traced dag"], c["regions"]), (92, 92, 92, 92))
     c, _ = S.compare_dag(fns, alias=False)
     check("sched17 predict, IL only (PAS guess): edges, static priorities, issue order",
-          (c["edges both"], c["static"], c["order predicted dag"]), (1235, 557, 91))
+          (c["edges both"], c["static"], c["order predicted dag"]), (1236, 557, 91))
     # the IL leaf parser: register families, a memory leaf with base / index / PAS
     r = S._c2_1700()["regs"]
     check("sched17 predict: register families (eax in rax, ah at 8, cc_zf in cc)",
@@ -2658,11 +2658,11 @@ def sched17_atom_tests():
         return
     c, _ = S.compare_dag(fns)
     check("sched17 atom predict: traced edges reproduced from the IL (+ alias facts)",
-          (c["edges both"], c["edges traced"], c["edges predicted"]), (1836, 1840, 1836))
+          (c["edges both"], c["edges traced"], c["edges predicted"]), (1840, 1840, 1840))
     check("sched17 atom predict: node latency, unit, height, static priority from the IL and OpSchedInfoAtom",
           (c["lat"], c["unit"], c["height"], c["static"], c["nodes"]), (877, 877, 877, 877, 877))
     check("sched17 atom predict: DAG exact / issue order with the predicted DAG / with the traced DAG",
-          (c["dag exact"], c["order predicted dag"], c["order traced dag"], c["regions"]), (128, 132, 127, 132))
+          (c["dag exact"], c["order predicted dag"], c["order traced dag"], c["regions"]), (132, 132, 127, 132))
     # a 32-bit _imul3 (callbacks): port 0, throughput 1, latency 5, the multiply unit
     v = S.sel_tuple(dict(opc=0xf6, ttype=0x1004, srck=[1, 7], dstk=[1], srcw=[[0x1004, 0, 0, 0], [0x1004, 5, 0, 0]],
                          dstw=[[0x1004, 0]]))
@@ -2681,7 +2681,7 @@ def sched17_atom_break_tests():
     fns = S.load_export(os.path.join(HERE, "tests", "data", "sched17", "atom", "breaks", "trees.json"))
     c, _ = S.compare_dag(fns)
     check("sched17 atom breaks: gen_codes + gen_bitlen: regions, DAG exact, order with the predicted / traced DAG",
-          (c["regions"], c["dag exact"], c["order predicted dag"], c["order traced dag"]), (28, 27, 28, 28))
+          (c["regions"], c["dag exact"], c["order predicted dag"], c["order traced dag"]), (28, 28, 28, 28))
     fn = {f["func"]: f for f in fns}
     r = fn["gen_codes"]["regions"][1]
 
@@ -2728,9 +2728,9 @@ def sched17_alias_il_tests():
         c, _ = S.compare_dag(fns, alias="il")
         got.append((tuple(right), (c["edges both"], c["static"], c["order predicted dag"], c["dag exact"])))
     check("sched17 alias il: answers right / wrong (pas, member) and predict (edges, static, order, DAG exact), K8",
-          got[0], ((43, 6, 40, 1), (1241, 563, 92, 89)))
+          got[0], ((43, 6, 40, 1), (1242, 563, 92, 89)))
     check("sched17 alias il: the same on the Atom exports",
-          got[1], ((84, 6, 43, 1), (1836, 875, 132, 125)))
+          got[1], ((84, 6, 43, 1), (1840, 875, 132, 129)))
     # the rules on a hand-made region: s->a / s->b through one pointer, q[0] through another argument, a local
     # array t[] whose address is never taken
     t = [S.il_tuple(dict(opc=0, kind=0, tflags=1, cc=0, type=0, lex=k + 1, src=[], dst=[], il=il)) for k, il in
@@ -2746,11 +2746,12 @@ def sched17_alias_il_tests():
 
 def sched17_1938_tests():
     """tools/c2sched_x64.py on cl 19.38 x64 (docs/c2/port-1938.md): tests/data/sched17/1938/*.json.gz are
-    `c2sched_x64.py --il --export` of tests/data/ncol's c1, sum and xmm/xmm.c under --c2 19.38 /O2 (Atom default).
-    Offline: the 19.38 facts are in the export (fusion on every region, raw_opc/widen per node, kill sets
-    translated to the 17.00 model's register families, opcode remap); the replay holds macro-fusion on Atom and
-    the prediction from the IL reproduces the traced DAG (opcode remap fallback, kill translation, partial-vector
-    anti-edge root widening)."""
+    `c2sched_x64.py --il --export` of tests/data/ncol's c1, sum, xmm/xmm.c, split/sortx.c and x87stack.cpp (/O2
+    and /O1) under --c2 19.38 (Atom default). Offline: the 19.38 facts are in the export (fusion on every region,
+    speed flag, prologue counters / limit 23, raw_opc/widen per node, kill sets translated to the 17.00 model's
+    register families, inlined membership answers from ItfPartialInterf, opcode remap); the replay holds
+    macro-fusion on Atom and the prediction from the IL reproduces the traced DAG (opcode remap fallback, kill
+    translation, partial-vector anti-edge root widening, SchmdBreakDep edges)."""
     import gzip, io, contextlib, tempfile
     os.environ.setdefault("C2_BUILD", "14.00")
     import c2sched_x64 as S
@@ -2794,6 +2795,34 @@ def sched17_1938_tests():
         got = S.check(fns, 0)
     check("sched17 19.38: every region issued in the model's order (Atom replay with the macro-fusion hold)", got,
           (70, 70))
+    extra_paths = {}
+    for n in ("sortx", "prolog", "size_o1"):
+        p = os.path.join(d, n + ".json")
+        with open(p, "wb") as f:
+            f.write(gzip.open(os.path.join(HERE, "tests", "data", "sched17", "1938", n + ".json.gz")).read())
+        extra_paths[n] = p
+    ps = extra_paths["sortx"]
+    sfns = S.load_export(ps)
+    pfns = S.load_export(extra_paths["prolog"])
+    ofns = S.load_export(extra_paths["size_o1"])
+    with contextlib.redirect_stdout(io.StringIO()):
+        sgot = S.check(sfns, 0)
+    check("sched17 19.38: sortx regions issued in the model's order (Atom replay with the macro-fusion hold)",
+          sgot, (96, 96))
+    pall = [(f, r) for f in pfns for r in f["regions"]]
+    oall = [(f, r) for f in ofns for r in f["regions"]]
+    check("sched17 19.38: Atom regions with hold; prologue counters, limit 23 and /O1 speed flag",
+          (len(pall), {f.get("model") for f, _ in pall + oall}, {r["fusion"] for _, r in pall + oall},
+           sum("prolog" in r for _, r in pall) > 0, {r.get("prolog_max") for _, r in pall if "prolog" in r},
+           {r.get("speed") for _, r in pall}, {r.get("speed") for _, r in oall}),
+          (29, {"atom"}, {True}, True, {23}, {None}, {False}))
+    long = [r for f in pfns for r in f["regions"] if "prolog" in r and len(r["sel"]) > S.PROLOG_MAX]
+    lex = lambda r: [s["lex"] for s in r["sel"]]                                       # noqa: E731
+    run = lambda r, **k: S.simulate(dict(r, **k), breaks=True, model="atom", hold=True)   # noqa: E731
+    check("sched17 19.38: the prologue limit (23) decides the order of the long first regions",
+          (len(long), [run(r) == lex(r) for r in long], [run(r, prolog=None) == lex(r) for r in long],
+           [run(r, prolog_max=25) == lex(r) for r in long]),
+          (3, [True, True, True], [True, False, False], [True, False, False]))
     rb = S.rust_engine()
     if rb:
         same = True
@@ -2804,12 +2833,26 @@ def sched17_1938_tests():
                 S.check(S.load_export(paths[n]), 0)
             same = same and r.returncode == 0 and r.stdout == buf.getvalue()
         check("sched17 19.38: the Rust engine prints the Python replay result (fusion hold)", same, True)
+        same = []
+        for n in ("sortx", "prolog", "size_o1"):
+            r = subprocess.run([rb, "sched17", "check", extra_paths[n]], capture_output=True, text=True)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                S.check(S.load_export(extra_paths[n]), 0)
+            same.append(r.returncode == 0 and r.stdout == buf.getvalue())
+        check("sched17 19.38: the Rust engine prints the Python replay result (sortx, prolog, /O1)", same,
+              [True, True, True])
         import schedwant as SW, types
         f = next(f for f in fns if any(r.get("fusion") and len(r["sel"]) >= 8 for r in f["regions"]))
         r = next(r for r in f["regions"] if r.get("fusion") and len(r["sel"]) >= 8)
         reg = SW.Region17(S, r, f.get("model", "atom"), S.fn_alias_info(f))
         req = SW.rust_request(reg, reg.order, types.SimpleNamespace(depth=1, top=1, edges=False))
         check("sched17 19.38: the Rust sched want request carries the fusion hold", req.get("fusion"), True)
+        fl = next(f for f in pfns if any(r is long[0] for r in f["regions"]))
+        regp = SW.Region17(S, long[0], "atom", S.fn_alias_info(fl))
+        reqp = SW.rust_request(regp, regp.order, types.SimpleNamespace(depth=1, top=1, edges=False))
+        check("sched17 19.38: the Rust sched want request carries the prologue limit",
+              (reqp.get("prolog"), reqp.get("prolog_max")), (list(long[0]["prolog"]), 23))
     if not S.have_c2_1700():
         print("  sched17 19.38 predict: skipped (reads OpSchedInfoAtom from the 17.00 c2.dll, which is not set up here)")
         return
@@ -2820,6 +2863,39 @@ def sched17_1938_tests():
            c["order predicted dag"], c["order traced dag"]),
           (70, 806, 806, 806, 806, 70, 470, 470, 470, 470, 470, 70, 70))
     check("sched17 19.38 predict: no differing region", [(x[0], x[1]) for x in bad], [])
+    sc, sbad = S.compare_dag(sfns)
+    check("sched17 19.38 predict: sortx traced edges, DAG exact, node fields and issue order from the IL (Atom)",
+          (sc["regions"], sc["edges both"], sc["edges traced"], sc["edges predicted"], sc["edges same type+lat"],
+           sc["dag exact"], sc["nodes"], sc["lat"], sc["unit"], sc["height"], sc["static"],
+           sc["order predicted dag"], sc["order traced dag"]),
+          (96, 712, 712, 712, 712, 96, 494, 494, 494, 494, 494, 96, 96))
+    check("sched17 19.38 predict: sortx no differing region", [(x[0], x[1]) for x in sbad], [])
+    # the two edges added while scheduling (SchmdBreakDep -> DagMakeForwardControlDep): sift region 8 and
+    # heapsort_recs region 9 fold the kind-5 lea edge 5 -> 6 when 6 issues first; 5 is left without successors and
+    # gets a control edge to the next control point (the jcc, lex 8); trace logs the DAG at each node's issue.
+    added = []
+    for fn, k in (("sift", 8), ("heapsort_recs", 9)):
+        f = next(f for f in sfns if f["func"] == fn)
+        r = f["regions"][k]
+        m = f.get("model", "k8")
+        nodes = S.predict_dag(r, True, m, S.fn_alias_info(f))
+        elog = {}
+        S.simulate(dict(sel=S.predicted_sel(r, nodes, m), prolog=r.get("prolog")), breaks=True, model=m,
+                   hold=r.get("fusion"), edge_log=elog)
+        added.append((fn, elog["removed"], elog["added"]))
+    check("sched17 19.38 predict: SchmdBreakDep removes lea -> mov kind-5 and adds the forward control edge to jcc",
+          added, [("sift", [(5, 6)], [(5, 8)]), ("heapsort_recs", [(5, 6)], [(5, 8)])])
+    for label, pf, want in (
+            ("x87stack /O2 (prologue limit 23, inlined membership answers)", pfns,
+             (29, 873, 873, 873, 873, 29, 349, 349, 349, 349, 349, 29, 29)),
+            ("x87stack /O1 (speed flag)", ofns,
+             (24, 623, 623, 623, 623, 24, 265, 265, 265, 265, 265, 24, 24))):
+        pc, pbad = S.compare_dag(pf)
+        check("sched17 19.38 predict: %s: edges, DAG exact, node fields and issue order from the IL (Atom)" % label,
+              (pc["regions"], pc["edges both"], pc["edges traced"], pc["edges predicted"], pc["edges same type+lat"],
+               pc["dag exact"], pc["nodes"], pc["lat"], pc["unit"], pc["height"], pc["static"],
+               pc["order predicted dag"], pc["order traced dag"]), want)
+        check("sched17 19.38 predict: %s: no differing region" % label, [(x[0], x[1]) for x in pbad], [])
 
 
 def sched17_1929_tests():

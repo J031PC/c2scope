@@ -245,10 +245,11 @@ DLL_SRC = r'''/* c2trace.dll: in-process function-entry/exit tracer for c2.dll (
  *   ilmax <n>     cap on tuples per '%' IL dump (default 2000000; env C2TRACE_ILMAX on the Python side)
  *   set <name> <hex>  another c2 build (tools/c2build.py): base = preferred image base, regname / opname = the
  *                 _RegName / _TupOpcodeName tables, opcount = entries in the latter, blk / len / mem = tuple layout
- *                 (extended dump only: ext / extin / labtup / labsym / brcc / casen / casenx / fcoff / fc64 / fcp / ssrn /
+ *                 (extended dump only: ext / extin / labtup / labsym / brcc / qcc / casen / casenx / fcoff / fc64 / fcp / ssrn /
  *                 ehop / ulabop, see dumpilx; its tuple and leaf fields follow the plain dump's lop / lkind / lsrc ..);
- *                 fename 1 = the plain dump
- *                 prints a CODEADDR leaf (call target) by the front-end name at sym+4 (13.10; logs "# fename 1")
+ *                 fename 1 = the plain dump prints a CODEADDR leaf by the front end's symbol: a label
+ *                 (sym+labtup is a LABEL tuple) as L<tuple>, any other as the name at sym+ssrn (13.10, 19.38;
+ *                 logs "# fename 1")
  *   op <hex> <name>   name of an opcode the build's own table lacks (after `set opcount`)
  *   set ilpas <off>  memory leaves also print "@<hex word at leaf+off>" (the PAS index; loadcse.py); logs "# ilpas"
  *   set fpdump 1 writes "# fpdump 1" (this DLL has the '&' dump); set bbin / bbstk: its BB offsets (13.10: 48, 60)
@@ -634,19 +635,19 @@ static void symname(DWORD x) {
     if (rd(x + SNAME) && rstr(rd(rd(x + SNAME) + SNSTR), c, sizeof c)) out("%s", c);
     else out("%c%d", k == 3 ? 't' : k == 0xd ? 'k' : 's', rd(x + SNUM));
 }
-static int LEXT = 0x30, LLABT = 0x33, LBRCC = 0x0a, LFC = 0x18, FCDBG = 0, CASEDBG = 0;   /* extended dump layout, below */
+static int LEXT = 0x30, LLABT = 0x33, LBRCC = 0x0a, LQCC = -1, LFC = 0x18, FCDBG = 0, CASEDBG = 0;   /* extended dump layout, below */
 static int SSRN = 4;           /* `set ssrn <off>`: the name pointer in a front-end symbol (CODEADDR leaf, label; the VC6
                                 * back ends 12.00.8966 / 13.00.9044: 0x18) */
 static int FCP = 0;            /* `set fcp 1`: an FCONST leaf holds a pointer to its 80-bit value at `fcoff` (VC6) */
-static int FENAME = 0;         /* `set fename 1` (13.10): CODEADDR leaves print the front-end symbol's name at sym+4 */
+static int FENAME = 0;         /* `set fename 1` (13.10, 19.38): CODEADDR leaves print a label as L<tuple>, else the name at ssrn */
 static int ILPAS = 0;          /* `set ilpas <off>` (env C2TRACE_ILPAS): memory leaves also print "@<word at leaf+off>",
                                 * the INDIR points-at-set index (14.00: +0x1c); 0 = off, the dump is unchanged */
-static int cdname(DWORD s) {   /* a call / tail-jump target: its symbol is the front end's, name pointer at +4, `ssrn` ([sym+0]
-                                * is not a name record there: 13.10 printed another symbol's name or s0) */
+static int cdname(DWORD s) {   /* a CODEADDR leaf: its symbol is the front end's, name pointer at `ssrn` ([sym+0] is not a
+                                * name record there); a label's SSR+`labtup` is its LABEL tuple */
     char c[80]; DWORD p, t;
     if (!s) return 0;
     t = rd(s + LLABT);
-    if (t && kindof(t) == 27) return 0;                 /* a label (branch target): keep the old text */
+    if (t && kindof(t) == 27) { out("L%x", t); return 1; }   /* branch target: the L line's tuple */
     p = rd(s + SSRN);
     if (!p || !rstr(p, c, sizeof c) || !(c[0] == '_' || c[0] == '?' || c[0] == '@' || isalpha((BYTE)c[0]))) return 0;
     out("%s", c); return 1;
@@ -831,7 +832,9 @@ static void xnotes(DWORD t, BYTE k, DWORD op) {
     int side, i, any = 0; DWORD l, s, r, e;
 #define NOTE (any++ ? out(" ") : out(" ; "))
     if (k == 18 && (rb(t + LBRCC) & 0xf)) { NOTE; out("cc=%s", ccname[rb(t + LBRCC) & 0xf]); }
-    if (k == 17) { BYTE q = rb(t + LEXT); if (!q) q = rb(t + LBRCC) & 0xf; if (q <= 16) { NOTE; out("cc=%s", ccname[q]); } }
+    if (k == 17) { BYTE q = LQCC >= 0 ? rb(t + LQCC) & 0xf : rb(t + LEXT);
+                   if (LQCC < 0 && !q) q = rb(t + LBRCC) & 0xf;
+                   if (q <= 16) { NOTE; out("cc=%s", ccname[q]); } }
     if (k == 19) { NOTE; out("intrin=%d", rd(t + XI) & 0xffff); }
     for (side = 0; side < 2; side++)
         for (i = 0, l = rd(t + (side ? LDST : LSRC)); l && i < 16; i++, l = rd(l + LNEXT)) {
@@ -7066,6 +7069,7 @@ static void setvar(const char *nm, DWORD v) {
     else if (!strcmp(nm, "fcdbg")) FCDBG = (int)v;
     else if (!strcmp(nm, "casedbg")) CASEDBG = (int)v;
     else if (!strcmp(nm, "brcc")) LBRCC = (int)v;
+    else if (!strcmp(nm, "qcc")) LQCC = (int)v;
     else if (!strcmp(nm, "extin")) LEXTI = (int)v;
     else if (!strcmp(nm, "labsym")) LLABS = (int)v;
     else if (!strcmp(nm, "casen")) LCASE = (int)v;
@@ -9079,8 +9083,8 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
         byfunc_said(open(cfg).read(), text)
     if "\nset fename 1" in "\n" + open(cfg).read() and "# fename 1" not in text[:4096]:
         sys.stderr.write("c2trace: the c2trace.dll that ran this compile predates `set fename` (a compile server's copy: "
-                         "redeploy %s there, or C2TRACE_REMOTE=0): call-target names in the plain IL dump are the old, "
-                         "wrong ones\n" % TBIN)
+                         "redeploy %s there, or C2TRACE_REMOTE=0): call-target and label names in the plain IL dump "
+                         "are the old, wrong ones\n" % TBIN)
     if c2build.get("dll", {}).get("ssrn") and "# c2trace" in text[:4096] and "# ssrn " not in text[:4096]:
         sys.stderr.write("c2trace: %s is older than this build's table (no `set ssrn`): the IL dump lacks callee names and "
                          "constants, and c2force's checks read less; reinstall it: C2_BUILD=%s uv run tools/c2trace.py "

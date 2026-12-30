@@ -155,7 +155,10 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual(dll["ilpas_off"], "24")  # memory leaf PAS index sits in lpay2 (+0x24)
         self.assertEqual((dll["ext"], dll["brcc"], dll["fcoff"], dll["fc64"]), ("38", "b", "20", "1"))
         self.assertEqual((dll["casen"], dll["casenx"]), ("c", "0"))  # case node: low/high/label at +0xc, next at +0
+        self.assertEqual(dll["labsym"], "28")  # LABEL tuple -> its SSR (19.29's +0x2c shifted -4)
+        self.assertEqual((dll["fename"], dll["qcc"]), ("1", "b"))  # plain CODEADDR labels/names; OPQUESTION cc at +0xb
         self.assertEqual((dll["ehop"], dll["ulabop"]), ("881", "8a7"))
+        self.assertEqual(t["hooks"]["il_xspec"], t["hooks"]["il_spec"][:-1] + "%+")  # c2trace il: extended c2il dump
         self.assertEqual((dll["snum"], dll["sname"], dll["skind"]), ("4", "8", "c"))
         self.assertEqual((dll["cfname"], dll["snstr"], dll["ssrn"]), ("c", "c", "c"))
         for required_hook in ("ncol", "ncol_state", "ncol_fn", "ncol_pref", "regs_cand", "symkeys", "slots"):
@@ -185,6 +188,53 @@ class Msvc1916And1929Tests(unittest.TestCase):
         self.assertEqual(rn["439"], "cc")
         self.assertEqual(rn["450"], "fcc")
         self.assertTrue((ROOT / "docs" / "c2" / "port-1938.md").exists())
+
+    def test_1938_il_dump_spec_and_plain_codeaddr(self):
+        """19.38 c2trace il uses il_xspec (extended %+), while il_spec stays plain for the tools; the plain dump's
+        CODEADDR leaves resolve labels as L<tuple> and callee names at ssrn (fename), and OPQUESTION reads cc at qcc."""
+        import contextlib, io
+        import c2il
+        t = json.loads((ROOT / "tools" / "c2builds" / "19.38.33145-x64.json").read_text(encoding="utf-8"))
+        self.assertEqual(t["hooks"]["il_xspec"], t["hooks"]["il_spec"][:-1] + "%+")
+        self.assertTrue(t["hooks"]["il_spec"].endswith("%"))
+        self.assertFalse(t["hooks"]["il_spec"].endswith("%+"))
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
+            self.assertEqual(c2il.cli_spec(), t["hooks"]["il_xspec"])
+        for ver, fn in (("17.00", "17.00.61030-x64"), ("19.29", "19.29.30159-x64")):
+            tt = json.loads((ROOT / "tools" / "c2builds" / (fn + ".json")).read_text(encoding="utf-8"))
+            with mock.patch.dict(os.environ, {"C2_BUILD": ver}):
+                self.assertEqual(c2il.cli_spec(), tt["hooks"]["il_spec"])
+                self.assertFalse(c2il.cli_spec().endswith("%+"))
+        with mock.patch.dict(os.environ, {"C2_BUILD": "14.00"}):
+            self.assertTrue(c2il.cli_spec().endswith("%+"))
+
+        src_path = str(ROOT / "tests" / "data" / "ncol" / "c1.c")
+        log = ('E 0 0 0 0 0 0 0 0 0 0 0 | "f"\n'
+               'T B 10\n'
+               'T I 20 OPBRANCH 3 0 | <- L11:1008 t1:9000 -> ; cc=le s0=L11\n'
+               'T L 11\n')
+        seen = []
+
+        def fake_run(src, hooks, cl, keep=None, func=None):
+            seen.append(hooks)
+            return None, [{"name": "@dop2_PreLowerGlobalOpts@4"}], 0, "", log
+
+        with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}), \
+                mock.patch.object(c2il.c2trace, "run_trace", fake_run):
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = c2il.main(["--func", "f", "--at", "@dop2_PreLowerGlobalOpts@4", src_path, "--", "/O2"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(seen[-1][0].endswith("%+"))
+            self.assertIn("s0=L11", buf.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                c2il.main(["--plain", "--func", "f", "--at", "@dop2_PreLowerGlobalOpts@4", src_path, "--", "/O2"])
+            self.assertTrue(seen[-1][0].endswith("%"))
+            self.assertFalse(seen[-1][0].endswith("%+"))
+
+        source = (ROOT / "tools" / "c2trace.py").read_text(encoding="utf-8")
+        self.assertIn('if (t && kindof(t) == 27) { out("L%x", t); return 1; }', source)
+        self.assertIn("BYTE q = LQCC >= 0 ? rb(t + LQCC) & 0xf : rb(t + LEXT);", source)
 
     def test_1700_baseline_table_untouched(self):
         with open(ROOT / "tools" / "c2builds" / "17.00.61030-x64.json", encoding="utf-8") as f:
