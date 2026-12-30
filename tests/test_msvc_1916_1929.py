@@ -258,8 +258,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
             for script, args, needle in cases:
                 if ver == "19.38" and script in ("c2ncol.py", "c2sched_x64.py", "symkeys.py", "c2slots.py", "c2merges.py"):
                     continue  # c2ncol, c2sched_x64, symkeys, c2slots and c2merges are ported on 19.38
-                if ver == "19.29" and script in ("c2slots.py", "c2ncol.py"):
-                    continue  # c2slots and c2ncol are ported on 19.29
+                if ver == "19.29" and script in ("c2slots.py", "c2ncol.py", "c2sched_x64.py"):
+                    continue  # c2slots, c2ncol and c2sched_x64 are ported on 19.29
                 if ver == "19.29" and script == "c2trace.py" and args[0] in ("regs", "scratch"):
                     continue  # NColor hooks exist on 19.29 now
                 with self.subTest(ver=ver, script=script, arg=args[0]):
@@ -369,8 +369,8 @@ class Msvc1916And1929Tests(unittest.TestCase):
                 h_slot = neartriage.next_step({"class": "slots", "sub": "layout"}, ctx)
                 self.assertIn("c2slots.py", h_slot)
                 h_io = neartriage.next_step({"class": "issue-order"}, ctx)
-                self.assertIn("c2trace.py", h_io)
-                self.assertIn("c2sched_x64", h_io)
+                self.assertIn("c2sched_x64.py", h_io)
+                self.assertNotIn("not ported", h_io)
             with mock.patch.dict(os.environ, {"C2_BUILD": "19.38"}):
                 h38_io = neartriage.next_step({"class": "issue-order"}, ctx)
                 self.assertIn("c2sched_x64.py", h38_io)
@@ -383,6 +383,10 @@ class Msvc1916And1929Tests(unittest.TestCase):
                 h16_slot = neartriage.next_step({"class": "slots", "sub": "layout"}, ctx)
                 self.assertIn("c2trace.py", h16_slot)
                 self.assertNotIn("c2slots.py", h16_slot)
+                h16_io = neartriage.next_step({"class": "issue-order"}, ctx)
+                self.assertIn("c2trace.py", h16_io)
+                self.assertIn("c2sched_x64", h16_io)
+                self.assertIn("not ported", h16_io)
             with mock.patch.dict(os.environ, {"C2_BUILD": "17.00"}):
                 h17 = neartriage.next_step({"class": "registers", "sub": "scratch"}, ctx)
                 self.assertIn("c2ncol.py", h17)

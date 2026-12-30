@@ -2822,21 +2822,96 @@ def sched17_1938_tests():
     check("sched17 19.38 predict: no differing region", [(x[0], x[1]) for x in bad], [])
 
 
+def sched17_1929_tests():
+    """tools/c2sched_x64.py on cl 19.29 x64 (docs/c2/port-1929.md 5.4): tests/data/sched17/1929/*.json.gz are
+    `c2sched_x64.py --il --export` under --c2 19.29 of ncol's c1, sum and xmm/xmm.c (/O2), newops1929.c (/O2
+    /arch:AVX512), c2f17/cn.c (/O1) and c2f17/x87stack.cpp (/O2). Offline: the replay with the macro-fusion hold,
+    the prologue limit (PROLOG_MAX) and, under /O1, the speed flag; without either fact regions come out wrong."""
+    import gzip, io, contextlib, tempfile
+    os.environ.setdefault("C2_BUILD", "14.00")
+    import c2sched_x64 as S
+    m = S._MODERN["19.29.30159-x64"]
+    check("sched17 19.29: register-set kill ids -> the 17.00 model families (bnd0 is 616, not 424)",
+          [S._kill_reg_1938(r, m["bnd"]) for r in (120, 152, 184, 200, 104, 616, 619, 424)],
+          [112, 112, 112, 112, 500, 520, 523, 424])
+    d = tempfile.mkdtemp()
+    fns, paths = {}, {}
+    for n in ("c1", "sum", "xmm", "newops", "size_o1", "prolog"):
+        paths[n] = os.path.join(d, n + ".json")
+        with open(paths[n], "wb") as f:
+            f.write(gzip.open(os.path.join(HERE, "tests", "data", "sched17", "1929", n + ".json.gz")).read())
+        fns[n] = S.load_export(paths[n])
+    allr = [(f, r) for n in fns for f in fns[n] for r in f["regions"]]
+    check("sched17 19.29: Atom regions with the hold; prologue counters, /O1 mark and no partial-vector widening",
+          (len(allr), {f.get("model") for f, _ in allr}, {r["fusion"] for _, r in allr},
+           sum("prolog" in r for f in fns["prolog"] for r in f["regions"]) > 0,
+           {r.get("speed") for f in fns["size_o1"] for r in f["regions"]},
+           any(n.get("widen") for _, r in allr for n in r["nodes"])),
+          (169, {"atom"}, {True}, True, {False}, False))
+    long = [r for f in fns["prolog"] for r in f["regions"] if "prolog" in r and len(r["sel"]) > S.PROLOG_MAX]
+    lex = lambda r: [s["lex"] for s in r["sel"]]                                       # noqa: E731
+    run = lambda r, **k: S.simulate(dict(r, **k), breaks=True, model="atom", hold=True)   # noqa: E731
+    check("sched17 19.29: the prologue limit decides the order of the long first regions",
+          (len(long), [run(r) == lex(r) for r in long], [run(r, prolog=None) == lex(r) for r in long]),
+          (3, [True, True, True], [True, False, False]))
+    for n in ("c1", "sum", "xmm", "newops", "size_o1"):
+        with contextlib.redirect_stdout(io.StringIO()):
+            got = S.check(fns[n], 0)
+        want = {"c1": 11, "sum": 13, "xmm": 33, "newops": 5, "size_o1": 78}[n]
+        check("sched17 19.29: %s: every region issued in the model's order" % n, got, (want, want))
+    rb = S.rust_engine()
+    if rb:
+        same = []
+        for n in fns:
+            r = subprocess.run([rb, "sched17", "check", paths[n]], capture_output=True, text=True)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                S.check(S.load_export(paths[n]))
+            same.append(r.returncode == 0 and r.stdout == buf.getvalue())
+        check("sched17 19.29: the Rust engine prints the Python replay result (hold, prologue limit)", same, [True] * 6)
+        import schedwant as SW, types
+        reg = SW.Region17(S, long[0], "atom", None)
+        req = SW.rust_request(reg, reg.order, types.SimpleNamespace(depth=1, top=1, edges=False))
+        check("sched17 19.29: the Rust sched want request carries the prologue limit",
+              (req.get("prolog"), sum(bool(x.get("pro")) for x in req["sel"])),
+              (list(long[0]["prolog"]), long[0]["prolog"][0]))
+    if not S.have_c2_1700():
+        print("  sched17 19.29 predict: skipped (reads OpSchedInfoAtom from the 17.00 c2.dll, which is not set up here)")
+        return
+    for n, want in (("c1", (11, 32, 32, 32, 11, 11)), ("sum", (13, 91, 91, 91, 13, 13)), ("xmm", None),
+                    ("size_o1", (78, 514, 514, 514, 78, 78)), ("prolog", (29, 883, 883, 883, 29, 29)),
+                    # vzeroupper reads a register set, whose members no probe logs: 5 edges lack their true bit
+                    ("newops", (5, 71, 71, 66, 4, 5))):
+        c, _ = S.compare_dag(fns[n])
+        got = (c["regions"], c["edges both"], c["edges traced"], c["edges same type+lat"], c["dag exact"],
+               c["order predicted dag"])
+        if want is None:
+            want = (33, c["edges traced"], c["edges traced"], c["edges traced"], 33, 33)
+        check("sched17 19.29 predict: %s: edges, DAG and issue order from the IL" % n,
+              got + (c["edges predicted"] == c["edges traced"],
+                     c["nodes"] == c["lat"] == c["unit"] == c["height"] == c["static"]), want + (True, True))
+
+
 def sched17_schedwant_tests():
-    """schedwant.py on the x64 scheduler (C2_BUILD=17.00 K8/Atom, 19.38 Atom; docs/c2/sched.md, sched17.md 6.3): our own compile of
+    """schedwant.py on the x64 scheduler (C2_BUILD=17.00 K8/Atom, 19.29 / 19.38 Atom; docs/c2/sched.md, sched17.md 6.3): our own compile of
     tests/data/sched17/schedwant17b.c is the original, schedwant17.c the same function with q[0] = y above the
     store to s->b. Auto mode finds the region through our listing, the replay is the traced order, and the one
     perturbation that gives the original's order is that statement moved back (move:2>6); with the K8 and the
     Atom model. Against its own listing every region is in the original's order."""
-    if _c2b.get("arch") != "x64" or _c2b.name() not in ("17.00.61030-x64", "19.38.33145-x64"):
+    if _c2b.get("arch") != "x64" or _c2b.name() not in ("17.00.61030-x64", "19.29.30159-x64",
+                                                             "19.38.33145-x64"):
         skip("schedwant x64: a moved store found again (K8, Atom)",
-             "17.00/19.38 x64 only (19.16/19.29 probes are not ported)")
+             "17.00/19.29/19.38 x64 only (19.16 probes are not ported)")
+        return
+    if not os.path.exists(_c2b.orig_c2()):
+        skip("schedwant x64: a moved store found again (K8, Atom)",
+             "the %s toolchain is not set up here" % _c2b.name())
         return
     d = tempfile.mkdtemp()
     a = os.path.join(HERE, "tests", "data", "sched17", "schedwant17.c")
     b = os.path.join(HERE, "tests", "data", "sched17", "schedwant17b.c")
     sw = [sys.executable, os.path.join(HERE, "tools", "schedwant.py")]
-    models = (("atom", ["/O2"]),) if _c2b.name().startswith("19.38") else \
+    models = (("atom", ["/O2"]),) if _c2b.name().startswith(("19.29", "19.38")) else \
              (("k8", ["/O2"]), ("atom", ["/O2", "/favor:ATOM"]))
     for model, flags in models:
         kb, ka = os.path.join(d, "b" + model), os.path.join(d, "a" + model)
@@ -3108,6 +3183,7 @@ sched17_predict_tests()
 sched17_atom_tests()
 sched17_alias_il_tests()
 sched17_1938_tests()
+sched17_1929_tests()
 sched17_schedwant_tests()
 ncolsim_il_tests()
 ncolsim_ilmodel_tests()

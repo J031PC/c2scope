@@ -25,6 +25,18 @@ pub struct Sel {
     pub srcsk: Vec<Option<i64>>,
     /// a branch's condition code (tuple +0xf & 0x1f), when the IL probe logged it
     pub cc: Option<i64>,
+    /// 19.29: a prologue instruction (Prolog)
+    pub pro: bool,
+}
+
+/// 19.29's prologue limit: prologue instructions, issued of them, others issued before the region. While prologue
+/// instructions wait, another one is issued only when the first and the last add up to fewer than PROLOG_MAX.
+pub type Prolog = [i64; 3];
+pub const PROLOG_MAX: i64 = 25;
+
+pub fn prolog(v: Option<&Value>) -> Prolog {
+    let g = |k: usize| v.and_then(|x| int(x.get(k))).unwrap_or(0);
+    [g(0), g(1), g(2)]
 }
 
 fn int(v: Option<&Value>) -> Option<i64> {
@@ -52,6 +64,7 @@ impl Sel {
             srcsk: x.get("srcsk").and_then(|v| v.as_array()).map(|a| a.iter().map(|k| int(Some(k))).collect())
                 .unwrap_or_default(),
             cc: int(x.get("cc")),
+            pro: x.get("pro").and_then(|v| v.as_bool()).unwrap_or(false),
         }
     }
 }
@@ -128,7 +141,9 @@ struct Pe {
 
 /// c2sched_x64.simulate(region, issue_rate, traced_bonus, breaks, model, fusion) -> lexical indices (None: a node
 /// is None). fusion: the macro-fusion hold stays on under the Atom model (19.38; 17.00 disables it for Atom).
-pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str, fusion: bool) -> Option<Vec<i64>> {
+pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool, model: &str, fusion: bool,
+                prolog: Prolog) -> Option<Vec<i64>> {
+    let mut pro = prolog;
     let atom = model == "atom";
     let hold = !atom || fusion;
     let issue_rate = if atom { 2 } else { issue_rate };
@@ -264,6 +279,9 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
             let mut pick: Option<(i64, i64)> = None;
             for &n in &ready {
                 let s = by[&n];
+                if pro[1] < pro[0] && !s.pro && pro[0] + pro[2] >= PROLOG_MAX {
+                    continue;
+                }
                 let u = s.u.filter(|&u| u != 0).unwrap_or(0);
                 let bu = *busy.get(&u).unwrap_or(&0);
                 let d = bu.max(0);
@@ -317,6 +335,7 @@ pub fn simulate(sel: &[Sel], issue_rate: usize, traced_bonus: bool, breaks: bool
             let pos = ready.iter().position(|&x| x == n).unwrap();
             ready.remove(pos);
             out.push(by[&n].lex);
+            pro[if by[&n].pro { 1 } else { 2 }] += 1;
             issued.push(n);
             issued_set.insert(n);
             if breaks && npred[&n] > 0 {
@@ -405,7 +424,7 @@ mod tests {
     use super::*;
 
     fn sel(lex: i64, op: &str, stat: i64, flags: i64, succ: Vec<(i64, i64)>) -> Sel {
-        Sel { node: Some(lex), lex, stat, dyn_: Some(stat), succ, op: op.into(), u: Some(0), lat: 1, opc: None, flags, dec: Some(Some(1)), port: None, thr: None, srck: None, srcsk: vec![], cc: None }
+        Sel { node: Some(lex), lex, stat, dyn_: Some(stat), succ, op: op.into(), u: Some(0), lat: 1, opc: None, flags, dec: Some(Some(1)), port: None, thr: None, srck: None, srcsk: vec![], cc: None, pro: false }
     }
 
     /// An anti edge broken at issue leaves the store without successors, so it gets a control edge to the jcc; a
@@ -419,7 +438,19 @@ mod tests {
             sel(4, "dec", 0x800000, dec_flags, vec![(5, 1)]),
             sel(5, "_jcc", 0x10, 0x20, vec![]),
         ];
-        assert_eq!(simulate(&region(0), 3, false, true, "k8", false), Some(vec![1, 3, 2, 4, 5]));
-        assert_eq!(simulate(&region(0xc), 3, false, true, "k8", false), Some(vec![1, 3, 4, 2, 5]));
+        assert_eq!(simulate(&region(0), 3, false, true, "k8", false, [0; 3]), Some(vec![1, 3, 2, 4, 5]));
+        assert_eq!(simulate(&region(0xc), 3, false, true, "k8", false, [0; 3]), Some(vec![1, 3, 4, 2, 5]));
+    }
+
+    /// 19.29: with 24 prologue instructions, one of them (lex 3) still waiting, only one other is issued before it.
+    #[test]
+    fn prologue_limit() {
+        let region = || {
+            let mut v = vec![sel(1, "mov", 0x900, 0, vec![]), sel(2, "mov", 0x800, 0, vec![]), sel(3, "mov", 0x100, 0, vec![])];
+            v[2].pro = true;
+            v
+        };
+        assert_eq!(simulate(&region(), 3, false, true, "k8", false, [0; 3]), Some(vec![1, 2, 3]));
+        assert_eq!(simulate(&region(), 3, false, true, "k8", false, [24, 23, 0]), Some(vec![1, 3, 2]));
     }
 }

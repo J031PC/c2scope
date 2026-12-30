@@ -37,9 +37,19 @@ pub fn check17(fns: &Value, show: usize) -> Option<String> {
             // c2sched_x64._sel_cc: a branch's condition code from the IL probe's node, when the sel entry lacks it
             let ccs: std::collections::HashMap<i64, i64> = r["nodes"].as_array().map(|a| a.iter()
                 .filter_map(|n| Some((n.get("lex")?.as_i64()?, n.get("cc")?.as_i64()?))).collect()).unwrap_or_default();
-            for s in sel.iter_mut() {
+            // .. and the symbol kinds of its first two sources (symw word 2, low byte)
+            let sks: std::collections::HashMap<i64, Vec<Option<i64>>> = r["nodes"].as_array().map(|a| a.iter()
+                .filter_map(|n| Some((n.get("lex")?.as_i64()?, n.get("symw")?.as_array().filter(|w| !w.is_empty())?.iter().take(2)
+                    .map(|w| w.as_array().filter(|w| w.len() >= 11).and_then(|w| w[2].as_i64()).map(|k| k & 0xff)).collect())))
+                .collect()).unwrap_or_default();
+            for (s, x) in sel.iter_mut().zip(r["sel"].as_array().into_iter().flatten()) {
                 if s.cc.is_none() {
                     s.cc = ccs.get(&s.lex).cloned();
+                }
+                if x.get("srcsk").is_none() {
+                    if let Some(k) = sks.get(&s.lex) {
+                        s.srcsk = k.clone();
+                    }
                 }
             }
             if sel.len() < 2 {
@@ -49,7 +59,7 @@ pub fn check17(fns: &Value, show: usize) -> Option<String> {
                 return None;
             }
             let fusion = r.get("fusion").and_then(|v| v.as_bool()).unwrap_or(false);
-            let sim = match sim17::simulate(&sel, 3, false, false, &model, fusion) {
+            let sim = match sim17::simulate(&sel, 3, false, false, &model, fusion, sim17::prolog(r.get("prolog"))) {
                 Some(s) => s,
                 None => continue,
             };
