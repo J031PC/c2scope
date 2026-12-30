@@ -1206,7 +1206,7 @@ def _next_step(res, ctx):
                               "%sc2trace.py il %s --func %s --at @NColor@4,@Encode@4 -- %s   (c2ncol is not ported to "
                               "this build)" % (u, S, F, FL)),
                 "issue-order": ("%sc2sched_x64.py %s --func %s --ready -- %s" % (u, S, F, FL)
-                                if c2build.get("probes") or c2build.name() == "19.38.33145-x64" else
+                                if c2build.get("probes") or c2build.name() in ("19.29.30159-x64", "19.38.33145-x64") else
                                 "%sc2trace.py il %s --func %s --at @Schedule@8,@Encode@4 -- %s   (c2sched_x64 is not "
                                 "ported to this build)" % (u, S, F, FL)),
                 "slots": ("%sc2slots.py %s --func %s -- %s" % (u, S, F, FL)

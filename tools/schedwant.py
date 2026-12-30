@@ -770,7 +770,7 @@ def rust_request(reg, want, a):
         sel = []
         for x in reg.sel.values():
             y = {k: x[k] for k in ("lex", "node", "static", "dyn", "succ", "op", "u", "lat", "opc", "flags",
-                                       "srck", "srcsk", "cc") if k in x}
+                                       "srck", "srcsk", "cc", "pro") if k in x}
             y["succ"] = [list(e) for e in x["succ"]]
             if reg.model == "atom":
                 y["port"] = x["port"] if "port" in x else S.atom_port(S.sel_tuple(x))
@@ -781,6 +781,8 @@ def rust_request(reg, want, a):
         req.update(arch="x64", sel=sel, nn=reg.nn, model=reg.model)
         if reg.hold:
             req["fusion"] = True
+        if reg.prolog:
+            req["prolog"] = list(reg.prolog)
     else:
         ops = sorted({n.get("op", 0) for n in reg.N.values()}) if reg.cycles else []
         req.update(arch="x86", brk=[list(e) for e in reg.brk], ekind=[[x, y, k] for (x, y), k in reg.ekind.items()],
@@ -1034,7 +1036,7 @@ class Region17:
 
     def __init__(self, S, r, model, info):
         self.S, self.model, self.r, self.info = S, model, r, info
-        self.hold = r.get("fusion")
+        self.hold, self.prolog = r.get("fusion"), r.get("prolog")
         self.order = [s["lex"] for s in r["sel"]]
         self.txt = {n["lex"]: (n["il"].split(None, 2)[2] if n.get("il") and n["il"] != "L" else "label | ")
                     for n in r.get("nodes") or []}
@@ -1044,7 +1046,7 @@ class Region17:
         if r.get("nodes") and all("etype" in s for s in r["sel"]):
             nodes = S.predict_dag(r, True, model, info)
             ps = S.predicted_sel(r, nodes, model)
-            if S.simulate(dict(sel=ps), breaks=True, model=model, hold=self.hold) == self.order:
+            if S.simulate(dict(sel=ps, prolog=self.prolog), breaks=True, model=model, hold=self.hold) == self.order:
                 self.how, sel = "predicted from the IL", ps
                 self.entry = [(0, e["to"], e["lat"] | e.get("brk", 0) << 16, e["type"] | _eflags(e)) for e in
                               nodes[0]["succ"]]
@@ -1062,7 +1064,7 @@ class Region17:
                 sel.append(x)
             have = {to for s in sel for to, _ in s["succ"]}
             self.entry = [(0, s["lex"], 0, 0x80000) for s in sel if s["lex"] not in have]
-            ok = S.simulate(dict(sel=sel), breaks=True, model=model, hold=self.hold) == self.order
+            ok = S.simulate(dict(sel=sel, prolog=self.prolog), breaks=True, model=model, hold=self.hold) == self.order
             self.how = "traced" + ("" if ok else " (replay differs)")
         self.nn = max(self.nn, len(sel))
         self.sel = {s["lex"]: s for s in sel}
@@ -1150,7 +1152,7 @@ class Region17:
                 if ((a == xs and b in cs) or (b == xs and a in cs)) and e["type"] & 7 and not e["type"] & ~7:
                     continue
                 edges.append((a, b, e["lat"] | e.get("brk", 0) << 16, e["type"] | _eflags(e)))
-        o, _ = replay17(S, self.model, ps, edges, len(nodes) - 2, hold=self.hold)
+        o, _ = replay17(S, self.model, ps, edges, len(nodes) - 2, hold=self.hold, prolog=self.prolog)
         return [back[t] for t in o] if o else None
 
     def name(self, t):
@@ -1159,10 +1161,10 @@ class Region17:
     def replay(self, edges, nsd=None):
         """SchComputeStaticPriority over this edge list (heights backward from the exit, the critical path from the
         entry, nsucc = out-edges + nsd), then c2sched_x64.simulate with breakable edges. -> (order, static)"""
-        return replay17(self.S, self.model, self.sel, edges, self.nn, nsd, hold=self.hold)
+        return replay17(self.S, self.model, self.sel, edges, self.nn, nsd, hold=self.hold, prolog=self.prolog)
 
 
-def replay17(S, model, sel, edges, nn, nsd=None, hold=None):
+def replay17(S, model, sel, edges, nn, nsd=None, hold=None, prolog=None):
     """Static priorities (1.5) of the nodes `sel` ({lex: issue-probe / predicted_sel entry}) over `edges` (from,
     to, latency word, type; 0 = entry, nn + 1 = exit), B / L / S kept from each entry; then the replay.
     -> (order, {lex: static})"""
@@ -1193,7 +1195,7 @@ def replay17(S, model, sel, edges, nn, nsd=None, hold=None):
                  etype=[ty & ~(LATE | FWD) for b, lat, ty in succ.get(t, ())])
         out.append(x)
     out.sort(key=lambda x: x["lex"])
-    return S.simulate(dict(sel=out), breaks=True, model=model, hold=hold) or [], prio
+    return S.simulate(dict(sel=out, prolog=prolog), breaks=True, model=model, hold=hold) or [], prio
 
 
 def final_offsets17(log, func, hk):

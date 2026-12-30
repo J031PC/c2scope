@@ -2,7 +2,7 @@
 """The x64 scheduler of cl 17.00 (x86_amd64 c2.dll), traced: in which order and why each region's instructions
 were issued.  Doc: docs/c2/sched17.md (the map: work/port1700/sched_map.md).
 
-usage: c2sched_x64.py SRC --func F [--ready] [--check] [--predict] [--il] [--raw] [-- <cl args>]     (--c2 17.00/19.38)
+usage: c2sched_x64.py SRC --func F [--ready] [--check] [--predict] [--il] [--raw] [-- <cl args>]     (--c2 17.00/19.29/19.38)
        c2sched_x64.py diff SRC [--func F] [--verbose] [--json OUT] [--keep DIR] [-- <cl args>]       (--c2 17.00/19.16/19.29/19.38)
        c2sched_x64.py EXPORT.json [--predict]          (an --export file: no compile)
   --check: replay every region with the model (tools/c2sched_x64.py simulate) against the traced issue order
@@ -27,7 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2build   # noqa: E402
 import c2trace   # noqa: E402
 
-FN, REGION, SEL, READY, GRAPH, NODE, PASI, MEMB, KILL = range(9)
+FN, REGION, SEL, READY, GRAPH, NODE, PASI, MEMB, KILL, PART = range(10)
 OPNAME = "100226e8"
 
 
@@ -35,13 +35,34 @@ def is_1938():
     return c2build.name().startswith("19.38")
 
 
+# The VS2019 / VS2022 schedulers (docs/c2/port-1929.md, port-1938.md): the same source with the same DAGNODE, SYM and
+# SparseBitVector layouts, on tuples / leaves that sit at 17.00's offsets in 19.29 and 4 bytes lower in 19.38.
+#   atom   OpSchedInfoAtom (SchmdInitialize)
+#   form   a memory leaf's address-form pseudo-opcode minus 17.00's: the opcode tables' size difference
+#   bnd    register number of bnd0 (k0, zmm0, ymm0, ymm0h and xmm0 are 104, 120, 152, 184 and 200 on both)
+#   widen  RVA of the per-opcode words of the partial-vector anti-edge rule (_widen_1938); None: no such rule
+#   facts  the probes also log what the function's flags and prologue decide (hooks(); port-1929.md 5.4): the speed
+#          flag (TLS+0xe220, 0 under /O1), the macro-fusion switch (MOD+0xfdc bit 13: no hold) and, per issued node,
+#          whether it is a prologue instruction (node +0x3e bit 2) and the counters of the prologue limit
+#          (TLS+0x12d40 / 44 / 48: prologue instructions, issued of them, others issued; PROLOG_MAX)
+_MODERN = {
+    "19.29.30159-x64": dict(atom=0x10065a20, form=0x705 - 0x4f6, bnd=616, widen=None, facts=True),
+    "19.38.33145-x64": dict(atom=0x1006ca68, form=0x7a5 - 0x4f6, bnd=424, widen=0x890f0),
+}
+
+
+def modern():
+    """The words above for the selected build; None on 17.00."""
+    return _MODERN.get(c2build.name())
+
+
 _OPC38 = None
-SYN_BASE = 0x1000              # synthetic model opcode for an unmapped 19.38 opcode: SYN_BASE + its 19.38 index
-_SYN_ROWS = dict(atom={}, k8={})   # synthetic model opcode -> 19.38 OpSchedInfoAtom / OpSchedInfoK8 row
+SYN_BASE = 0x1000              # synthetic model opcode for an unmapped 19.29 / 19.38 opcode: SYN_BASE + its own index
+_SYN_ROWS = dict(atom={}, k8={})   # synthetic model opcode -> that build's OpSchedInfoAtom / OpSchedInfoK8 row
 
 
 def _opc_1938(opc):
-    """19.38 tuple opcode -> a 17.00 opcode with the same scheduler model row (or a synthetic model opcode
+    """19.38 (or 19.29) tuple opcode -> a 17.00 opcode with the same scheduler model row (or a synthetic model opcode
     SYN_BASE + the 19.38 opcode, with its own 19.38 model rows, when there is none). 19.38's name table has
     duplicates (two movsd / movss / movd / movq, pslld, unpcklps, ...) and renamed entries (17.00 movsdx is 19.38
     movsd); after the k-th same-name occurrence an extra occurrence takes the 17.00 opcode `_name` or same-name
@@ -54,7 +75,7 @@ def _opc_1938(opc):
         import struct, pefile, json
         here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         empty_key = "__proto__"
-        ATOM38, ATOM17 = 0x1006ca68, 0x10023ac0    # OpSchedInfoAtom in 19.38.33145-x64 / 17.00.61030-x64
+        ATOM38, ATOM17 = modern()["atom"], 0x10023ac0    # OpSchedInfoAtom in this build / 17.00.61030-x64
 
         def image(path):
             pe = pefile.PE(path, fast_load=True)
@@ -81,9 +102,7 @@ def _opc_1938(opc):
         t17 = json.load(open(os.path.join(here, "tools", "c2builds", "17.00.61030-x64.json")))
         im38, b38 = image(c2build.orig_c2())
         n38 = names(im38, b38, int(t38["dll"]["opname"], 16), int(t38["dll"]["opcount"], 16))
-        c17 = [os.path.join(here, "work", "vs2012", "bin", "c2_x64_1700.dll"),
-               os.path.join(here, "work", "toolchain", "c2-17.00.61030-x64", "VC", "Bin", "c2.dll")]
-        p17 = next((c for c in c17 if os.path.exists(c)), None)
+        p17 = _c2_1700_path()
         if p17 is None:
             _OPC38 = {}
         else:
@@ -162,12 +181,15 @@ def _widen_1938(opc):
     """19.38 DagBuildGraph 0x102b2f1a / 0x102b35dc: for a destination register SYM whose class bits are 0xe000 /
     0xf000 / 0x10000 (vector partial/full registers), the anti-edge check (destination against stored uses, 2b2f42)
     replaces it by its root SYM when the per-opcode word at 0x100890f0 + 8*opcode lacks bit 0x100000.  True/output
-    edges and the stored definitions keep the partial SYM. -> True when that root replacement applies."""
+    edges and the stored definitions keep the partial SYM. -> True when that root replacement applies.
+    19.29 has no such rule (DagMakeAntiOutputDeps 0x1027a1a0 compares the destination's own SYM)."""
+    if not modern()["widen"]:
+        return False
     if "widen" not in _C2_38:
         import struct, pefile
         pe = pefile.PE(c2build.orig_c2(), fast_load=True)
         img = pe.get_memory_mapped_image()
-        tab = 0x890f0
+        tab = modern()["widen"]
 
         def f(op):
             o = tab + 8 * op
@@ -179,8 +201,8 @@ def _widen_1938(opc):
     return _C2_38["widen"](opc)
 
 
-def _kill_reg_1938(r):
-    """A bit in a 19.38 register set (SparseBitVector, DagAddRegsetDef) -> the driven 17.00 model's register
+def _kill_reg_1938(r, bnd=424):
+    """A bit in a 19.29 / 19.38 register set (SparseBitVector, DagAddRegsetDef) -> the driven 17.00 model's register
     number: a zmm/ymm/xmm 512-bit root is vector family 112+N (17.00 ymmN, size 256; 19.38 has zmm0..31, 17.00's
     model only 16 classes, so zmm16..31 get unique synthetic ids), k0..7 and bnd0..3 get synthetic ids that cannot
     overlap GP/vector/mmx registers."""
@@ -197,8 +219,8 @@ def _kill_reg_1938(r):
         return 112 + n if n < 16 else 600 + n
     if 104 <= r <= 111:      # k0..k7
         return 500 + (r - 104)
-    if 424 <= r <= 427:      # bnd0..bnd3
-        return 520 + (r - 424)
+    if bnd <= r <= bnd + 3:      # bnd0..bnd3
+        return 520 + (r - bnd)
     return r
 
 
@@ -240,6 +262,45 @@ def hooks(ready, il=False):
             # 8 a register-set destination (kind 10) walked by DagBuildGraph (0x102b33d3: esi = leaf, [ebp-8] =
             # node): lex, sparse bit vector chunks (base, low) and (base, high); node {next, base, lo, hi}
             h.append("102b33d3=ebp>-8>0x34,esi>0x20>0*16:4:8:0,esi>0x20>0*16:4:0xc:0")
+        return [x for x in h if x]
+    if c2build.name() == "19.29.30159-x64":
+        # cl 19.29 (VS2019 16.11, Hostx86/x64): tuples / leaves at 17.00's offsets, DAGNODE and SYM as in 19.38;
+        # docs/c2/port-1929.md.  SchmdInitialize always selects the Atom model (TLS+0x12d54 = 1).
+        op = (c2build.table().get("dll") or {}).get("opname") or "100e28b8"
+        h = [
+            # 0 a function; model index (1 Atom), speed flag, MOD options (bit 13: no macro-fusion hold)
+            "@Schedule@8=te1e4>0>0>0xc$,t12d54>0,te220>0,tb10>0>0xfdc",
+            "1027ebc8=ecx",                                         # 1 SchSchedGraph: a region (graph)
+            # 2 a node issued (SchSelectInstrs+0x128: esi = node), the fields of the 19.38 probe
+            f"1027eeb7=esi>0x1c>8~{op}$,esi>0x32,esi>0x24,esi>0x28,esi>0x2c,ebp>-8,ebp>-0x14,esi>0x3c,"
+            "esi>0x3d,esi>0x36,esi>0x1c>0x20,esi,esi>0xc*24:0xc:0x14,esi>0x30,esi>0x1c>8,"
+            "esi>0x1c>0x30*8:0xc:0xc:4,esi>0x1c>0x34*8:0xc:0xc:4,esi>0x1c>0x10,"
+            "esi>0x1c>0x30*4:0x10:0x28:4,esi>0x1c>0x30*4:0x2c:8:4,esi>0x1c>0x34*2:0x10:0x28:4",
+        ]
+        if il:
+            h[2] = h[2].replace("esi>0xc*24:0xc:0x14", "esi>0xc*90:0xc:0x14") + ",esi>0xc*90:0xc:0x10"
+        # 3 the ready list after SchResortReadyList (SchSelectInstrs+0x4d, ebx = TLS block)
+        h[2] += ",esi>0x3e,t12d40>0,t12d44>0,t12d48>0"      # always the last four (parse)
+        h.append("1027eddc=ebx>0x122a8*40:0x34:0x28:0x10,ebx>0x122b0" if ready or il else None)
+        if il:
+            # 4 DagBuildGraph entry: edx = first tuple, s1 = tail tuple
+            h.append("1027996f=edx,s1")
+            # 5 each tuple node as created (DagBuildGraph+0x132: ebx = tuple, edi = node)
+            h.append("10279aa1=ebx>8,ebx>0xc,ebx>0x10,edi,edi>0x34,"
+                     "ebx>0x30*8:0xc:0x1c:4,ebx>0x34*8:0xc:0x1c:4,ebx!,"
+                     "ebx>0x30*8:0x24:0x28:4,ebx>0x34*8:0x24:0x28:4,"
+                     "ebx>0x30>0x24#11,ebx>0x30>4>0x24#11,ebx>0x30>4>4>0x24#11,"
+                     "ebx>0x34>0x24#11,ebx>0x34>4>0x24#11,"
+                     "ebx>0x30*8:0x2c:8:4,ebx>0x34*8:0x2c:8:4")
+            # 6, 7 alias facts: ItfPasInterf, ItfIsMemberOfPas
+            h.append("101bb7b0=ecx,edx/xeax")
+            h.append("101b9a00=ecx,edx/xeax")
+            # 8 a register-set destination (kind 10) walked by DagMakeAntiOutputDeps (+0x46f: ebx = leaf, [ebp-0x14] =
+            # node): lex, sparse bit vector chunks (base, low) and (base, high); node {next, base, lo, hi}
+            h.append("1027a5df=ebp>-0x14>0x34,ebx>0x24>0*16:4:8:0,ebx>0x24>0*16:4:0xc:0")
+            # 9 ItfPartialInterf(leaf, leaf): most of its set-membership tests are inlined copies of
+            # ItfIsMemberOfPas, which probe 7 never sees: kind, +0x24, +0x28 of both leaves and the answer
+            h.append("101baab0=ecx>0xc,ecx>0x24,ecx>0x28,edx>0xc,edx>0x24,edx>0x28/xeax")
         return [x for x in h if x]
     if c2build.name() != "17.00.61030-x64":   # the probe VAs below are 17.00's; on another build they land in data
         sys.exit("c2sched_x64: build %s is not ported (hardcoded 17.00 SchSelectInstrs/DagBuildGraph probes; "
@@ -359,8 +420,24 @@ def pairs(t):
     return [x[k:k + 2] for k in range(0, len(x) - 1, 2)]
 
 
+def _membership(v):
+    """ItfPartialInterf's two leaves (kind, +0x24, +0x28 each) -> (variable SYM, points-at set) when one is an
+    address-taken variable (kind 2) and the other a memory (6) or memory-set (11) leaf, else (None, None)."""
+    w = [int(x, 16) if x not in ("?", "") else None for x in v[:6]]
+    if None in w:
+        return None, None
+    a, b = (w[0] & 0xff, w[1], w[2]), (w[3] & 0xff, w[4], w[5])
+    for x, y in ((a, b), (b, a)):
+        if x[0] == 2 and y[0] in (6, 11):
+            return x[1], y[2] if y[0] == 6 else y[1]
+    return None, None
+
+
 def parse(text):
     fns, cur, reg, th = [], {}, {}, 0
+    m = modern()
+    part = PART if m and m.get("facts") else None      # elsewhere hook 9 is the caller's own (schedwant.py)
+    opt = {}                                 # per thread: (speed flag, macro-fusion hold) of the function (19.29)
     graph, lastnode, stack = {}, {}, {}      # per thread: the DAG being built (DagBuildGraph, also run by head/tail merging)
     for ln in text.splitlines():
         if ln.startswith("# thread "):
@@ -376,8 +453,12 @@ def parse(text):
         if ln.startswith("X ") and "|" in ln:
             head, _, rest = ln.partition("|")
             kind = int(head.split()[3])
-            if kind in (PASI, MEMB) and stack.get(th):
+            if (kind in (PASI, MEMB) or kind == part) and stack.get(th):
                 k2, a, b = stack[th].pop()
+                if kind == part:      # the membership answers only: (variable, points-at set)
+                    if th in graph and k2 == kind and a is not None:
+                        graph[th]["memb"].append((a, b, int(c2trace._split(rest)[0], 16)))
+                    continue
                 if th in graph and k2 == kind:
                     graph[th]["pas" if kind == PASI else "memb"].append((a, b, int(c2trace._split(rest)[0], 16)))
             continue
@@ -389,11 +470,14 @@ def parse(text):
         if kind in (PASI, MEMB):
             stack.setdefault(th, []).append((kind, int(v[0], 16), int(v[1], 16)))
             continue
+        if kind == part:
+            stack.setdefault(th, []).append((kind,) + _membership(v))
+            continue
         if kind == KILL and th in graph:
             lo, hi = pairs(v[1]), pairs(v[2])
             regs = [b + i for (b, w), (_, w2) in zip(lo, hi) for i in range(64) if (w | w2 << 32) >> i & 1]
-            if is_1938():
-                regs = [_kill_reg_1938(r) for r in regs]
+            if m:
+                regs = [_kill_reg_1938(r, m["bnd"]) for r in regs]
             graph[th]["kill"].append((int(v[0], 16) & 0xffff, regs))
             continue
         if kind == GRAPH:
@@ -404,11 +488,11 @@ def parse(text):
             kd = hx(v[1])
             hq = lambda x: int(x, 16) if x not in ("?", "") else None
             raw0 = hx(v[0])
-            lastnode[th] = dict(opc=(_opc_1938(raw0) if is_1938() else raw0),
+            lastnode[th] = dict(opc=(_opc_1938(raw0) if m else raw0),
                                 kind=kd & 0xff, tflags=kd >> 8 & 0xff, cc=kd >> 24 & 0x1f,
                                 type=hx(v[2]) & 0xffff, node=hx(v[3]), lex=hx(v[4]) & 0xffff,
                                 src=leafwords(v[5]), dst=leafwords(v[6]), il=None)
-            if is_1938():
+            if m:
                 lastnode[th]["raw_opc"] = raw0
                 lastnode[th]["widen"] = _widen_1938(raw0)
             if len(v) > 9:     # leaf +0x24 / +0x28 words; SYM kind / flags of src 0..2, dst 0..1
@@ -416,14 +500,14 @@ def parse(text):
                 lastnode[th]["dst2"] = pairs(v[9])
                 lastnode[th]["symw"] = [[hq(w) for w in x.strip("[]").split()] if x.startswith("[") else None
                                         for x in v[10:15]]
-                if is_1938():  # modern SYM words -> the 17.00 indices the readers use
+                if m:  # modern SYM words -> the 17.00 indices the readers use
                     for i, sw in enumerate(lastnode[th]["symw"]):
                         if sw and len(sw) >= 11:
                             w = sw
                             lastnode[th]["symw"][i] = [w[0], w[2], w[3], w[5], 0, 0, 0, 0, w[1], w[9], w[10]]
             if len(v) > 16 and v[15].startswith("["):     # leaf (+0x2c, +8) words: a memory leaf's form
                 def _nf(ps):
-                    return [[a, (b - 0x2AF if b >= 0x2AF else b)] for a, b in ps] if is_1938() else ps
+                    return [[a, (b - m["form"] if b >= m["form"] else b)] for a, b in ps] if m else ps
                 lastnode[th]["src3"] = _nf(pairs(v[15]))
                 lastnode[th]["dst3"] = _nf(pairs(v[16]))
             graph[th]["nodes"].append(lastnode[th])
@@ -432,10 +516,16 @@ def parse(text):
             cur[th] = dict(func=v[0].strip('"'), regions=[])
             if len(v) > 1 and v[1] not in ("?", ""):     # MOD+0x398 bit 6: the Atom model (SchmdInitialize)
                 mv = int(v[1], 16)
-                cur[th]["model"] = "atom" if ((mv != 0) if is_1938() else (mv & 0x40)) else "k8"
+                cur[th]["model"] = "atom" if ((mv != 0) if m else (mv & 0x40)) else "k8"
+            if m and m.get("facts") and len(v) > 3:
+                opt[th] = (v[2] not in ("?", "") and int(v[2], 16) != 0,
+                           not (v[3] not in ("?", "") and int(v[3], 16) & 0x2000))
             fns.append(cur[th])
         elif th in cur and kind == REGION:
-            reg[th] = dict(sel=[], ready=[], fusion=is_1938())
+            speed, fusion = opt.get(th, (True, bool(m)))
+            reg[th] = dict(sel=[], ready=[], fusion=fusion)
+            if not speed:
+                reg[th]["speed"] = False         # /O1: some address breaks are refused (dep_is_breakable)
             if th in graph:      # the IL of this region's DAG (the graph SchSchedGraph is given was built last)
                 g = graph.pop(th)
                 reg[th]["nodes"] = g["nodes"]
@@ -444,6 +534,9 @@ def parse(text):
             cur[th]["regions"].append(reg[th])
         elif th in reg and kind == SEL:
             hx = lambda x: int(x, 16) if x not in ("?", "") else None
+            pro = None
+            if m and m.get("facts"):             # node flags +0x3e; the prologue counters before this issue
+                v, pro = v[:-4], [hx(x) for x in v[-4:]]
             hi = hx(v[1])
             reg[th]["sel"].append(dict(op=v[0].strip('"'), height=hi & 0xffff, lex=hi >> 16, static=hx(v[2]),
                                        dyn=hx(v[3]), est=hx(v[4]), cycle=hx(v[5]), unit=hx(v[6]),
@@ -453,7 +546,7 @@ def parse(text):
                                              zip(*[iter(v[12].strip("[]").split())] * 2)] if len(v) > 12 and
                                        v[12].startswith("[") else [],
                                        u=(hx(v[13]) & 0xffff) if len(v) > 13 and hx(v[13]) is not None else None,
-                                       opc=(_opc_1938(hx(v[14])) if is_1938() else hx(v[14])) if len(v) > 14 else None,
+                                       opc=(_opc_1938(hx(v[14])) if m else hx(v[14])) if len(v) > 14 else None,
                                        srck=kinds(v[15]) if len(v) > 15 else [], dstk=kinds(v[16]) if len(v) > 16 else []))
             x = reg[th]["sel"][-1]
             if len(v) > 20 and v[18].startswith("["):    # tuple type word, leaf words (the Atom callbacks)
@@ -461,10 +554,14 @@ def parse(text):
                 a, b = pairs(v[18]), pairs(v[19])
                 x["srcw"] = [p + q for p, q in zip(a, b)]          # (+0x10, +0x28, +0x2c, +8) per source
                 x["dstw"] = pairs(v[20])                            # (+0x10, +0x28) per destination
-                if is_1938():
+                if m:
                     for w in x["srcw"]:
-                        if len(w) >= 4 and w[3] >= 0x2AF:
-                            w[3] -= 0x2AF
+                        if len(w) >= 4 and w[3] >= m["form"]:
+                            w[3] -= m["form"]
+            if pro and None not in pro and pro[2] < pro[1]:      # prologue instructions are still waiting
+                reg[th].setdefault("prolog", pro[1:])
+                if pro[0] & 4:
+                    x["pro"] = True
             et = 21 if len(v) > 21 else 17
             if len(v) > et and v[et].startswith("[") and et == len(v) - 1:   # --il: successor edge types
                 x["etype"] = [int(b, 16) for a, b in zip(*[iter(v[et].strip("[]").split())] * 2)]
@@ -475,14 +572,23 @@ def parse(text):
 
 
 def _sel_cc(fns):
-    """Each issued node's condition code (tuple +0xf & 0x1f, the IL probe's node `cc`) on its sel entry, for the
-    macro-fusion test (fusible); regions traced without --il have no nodes and keep none."""
+    """Each issued node's condition code (tuple +0xf & 0x1f, the IL probe's node `cc`) and the symbol kinds of its
+    first two sources (`srcsk`) on its sel entry, for the macro-fusion test (fusible), and its prologue mark on its
+    IL node (predicted_sel); regions traced without --il have no nodes and keep none."""
     for f in fns:
         for r in f["regions"]:
-            cc = {n["lex"]: n.get("cc") for n in r.get("nodes") or []}
+            nd = {n["lex"]: n for n in r.get("nodes") or []}
             for x in r["sel"]:
-                if x.get("cc") is None and cc.get(x["lex"]) is not None:
-                    x["cc"] = cc[x["lex"]]
+                n = nd.get(x["lex"])
+                if n is None:
+                    continue
+                if x.get("cc") is None and n.get("cc") is not None:
+                    x["cc"] = n["cc"]
+                if "srcsk" not in x and n.get("symw"):
+                    x["srcsk"] = [w[2] & 0xff if w and len(w) >= 11 and w[2] is not None else None
+                                  for w in n["symw"][:2]]
+                if x.get("pro"):
+                    n["pro"] = True
     return fns
 
 
@@ -702,7 +808,7 @@ def main(argv):
         return 0
     if c2build.get("arch") != "x64":
         sys.exit("c2sched_x64: the x64 scheduler of cl 17.00: run with --c2 17.00 (x86 builds: c2trace.py sched)")
-    if c2build.name() not in ("17.00.61030-x64", "19.38.33145-x64"):
+    if c2build.name() != "17.00.61030-x64" and not modern():
         sys.exit("c2sched_x64: build %s is not ported (uses hardcoded 17.00.61030-x64 SchSelectInstrs/DagBuildGraph "
                  "probes; use `c2sched_x64.py diff --c2 %s` or `c2trace.py il --c2 %s --at @Schedule@8,@Encode@4` for "
                  "pass-level scheduling diff)" % (c2build.name(), c2build.cli_name(), c2build.cli_name()))
@@ -762,11 +868,11 @@ def load_export(path):
     d = json.load(open(path))
     _install_oprows(d.get("oprows"))
     fns = d["functions"]
-    fusion = str(d.get("c2", "")).startswith("19.38")
+    fusion = str(d.get("c2", "")) in _MODERN
     for f in fns:
         for r in f["regions"]:
             if fusion:
-                r["fusion"] = True
+                r.setdefault("fusion", True)
             for x in r["sel"]:
                 x["succ"] = [tuple(e) for e in x["succ"]]
     return _sel_cc(fns)
@@ -800,6 +906,7 @@ def predict_report(fns, show=8):
 
 # ---------------------------------------------------------------------------------------------- the replay model
 FUSIBLE = {"cmp", "test", "add", "sub", "and", "inc", "dec"}
+PROLOG_MAX = 25                                 # 19.29's SchSelectInstrs (0x1027f032), region["prolog"]
 CAPS = {0: 10, 1: 4, 2: 5, 3: 5, 4: 5}          # SchmdGetK8FuncUnit's caps per unit (sched17.md 1.6)
 FUSE_CC = {"inc": 6, "dec": 6, "add": 10, "cmp": 10, "sub": 10, "and": 16, "test": 16}
 
@@ -835,7 +942,9 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
     the consumer issues first, and a node waits while a producer of an anti break (kind >= 0x10) could issue by
     the next cycle. model "atom": the Atom path (sched17.md 7: SchAtomPairing, SchAtomGetFuncUnit, 2 issues, busy
     = max(busy, throughput), no macro-fusion hold unless hold=True: 19.38 keeps the macro-fusion hold on its
-    Atom model, where 17.00 disabled it). -> [lexical index, ...]"""
+    Atom model, where 17.00 disabled it). region["prolog"] (19.29: [prologue instructions, issued of them, others
+    issued] before the region): while prologue instructions (`pro`) wait, another one is issued only when the
+    prologue ones and the others issued so far are fewer than PROLOG_MAX. -> [lexical index, ...]"""
     sel = region["sel"]
     atom = model == "atom"
     if hold is None:
@@ -855,6 +964,7 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
                 kb = lat >> 16 & 0x1f if breaks else 0
                 nbreak[to] += kb != 0
                 preds[to].append([s["node"], kb, True])
+    pro = list(region.get("prolog") or (0, 0, 0))
     est = {n: 0 for n in by}
     dyn = {n: by[n]["static"] for n in by}
     if atom:
@@ -984,6 +1094,8 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
             ready.sort(key=key)
             pick = None
             for n in ready:
+                if pro[1] < pro[0] and not by[n].get("pro") and pro[0] + pro[2] >= PROLOG_MAX:
+                    continue
                 u = by[n]["u"] or 0
                 d = max(busy.get(u, 0), 0)
                 full = atom_unit_busy(n, slot, issued) if atom else busy.get(u, 0) >= CAPS.get(u, 10)
@@ -996,6 +1108,7 @@ def simulate(region, issue_rate=3, traced_bonus=False, breaks=False, model="k8",
             n, d = pick
             ready.remove(n)
             out.append(by[n]["lex"])
+            pro[1 if by[n].get("pro") else 2] += 1
             issued.append(n)
             issued_set.add(n)
             if breaks and npred[n] > 0:          # SchmdBreakDep: the edges from unissued producers go away
@@ -1356,10 +1469,16 @@ def atom_true_lat(pt, ct, plat, reg):
 _C2 = {}
 
 
-def have_c2_1700():
+def _c2_1700_path():
+    """The 17.00 x64 c2.dll the model rows are read from (C2_TOOLCHAIN_DIR counts), or None."""
     here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return any(os.path.exists(c) for c in (os.path.join(here, "work", "vs2012", "bin", "c2_x64_1700.dll"),
-               os.path.join(here, "work", "toolchain", "c2-17.00.61030-x64", "VC", "Bin", "c2.dll")))
+    return next((c for c in (os.path.join(here, "work", "vs2012", "bin", "c2_x64_1700.dll"),
+                             os.path.join(c2build.toolchain(build="17.00.61030-x64"), "VC", "Bin", "c2.dll"))
+                 if os.path.exists(c)), None)
+
+
+def have_c2_1700():
+    return _c2_1700_path() is not None
 
 
 _RN = {}
@@ -1406,10 +1525,7 @@ def _c2_1700():
     """OpSchedInfoK8 rows and the register names of c2 17.00 x64, read from the DLL (whatever C2_BUILD is)."""
     if not _C2:
         import struct, pefile
-        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        cands = [os.path.join(here, "work", "vs2012", "bin", "c2_x64_1700.dll"),
-                 os.path.join(here, "work", "toolchain", "c2-17.00.61030-x64", "VC", "Bin", "c2.dll")]
-        path = next((c for c in cands if os.path.exists(c)), None)
+        path = _c2_1700_path()
         if path is None:
             raise FileNotFoundError("c2sched_x64: the 17.00 x64 c2.dll is not set up (c2stage_vs2012.py, then "
                                     "c2build.py setup --c2 17.00)")
@@ -1521,7 +1637,7 @@ def il_tuple(n):
     physical register number of a REG leaf, pas / base / index of a memory leaf)."""
     il = n.get("il")
     t = dict(opc=n["opc"], kind=n["kind"], instr=bool(n["tflags"] & 1), op="", dst=[], src=[], cc=n["cc"],
-             type=n["type"], raw_opc=n.get("raw_opc"), widen=bool(n.get("widen")))
+             type=n["type"], raw_opc=n.get("raw_opc"), widen=bool(n.get("widen")), pro=bool(n.get("pro")))
     if not il or il == "L":
         return t
     head, _, ops = il.partition(" | ")
@@ -2221,7 +2337,7 @@ def predict_dag(region, alias=True, model="k8", info=None):
     for nd in nodes[:-1]:
         fwd[0] = nd["lex"]
         for e in list(nd["succ"]):
-            dep_is_breakable(nodes, e, mk, model)
+            dep_is_breakable(nodes, e, mk, model, region.get("speed", True))
         if nd["lex"] and len(nd["pred"]) == nd["nbreak"]:
             # DagMakeBackwardControlDep 0x100e71d0 (MSVC-2012-Decomp dag/control.cpp): only breakable predecessors:
             # a control edge from the nearest earlier control point, made with DagMakeOrUpdateDep (an edge already
@@ -2310,13 +2426,15 @@ def _aform(l):
     return AF_ISD if l.get("index") is not None else None
 
 
-def dep_is_breakable(nodes, e, mk, model="k8"):
+def dep_is_breakable(nodes, e, mk, model="k8", speed=True):
     """SchmdDepIsBreakable 0x100e67b0, every case (sched17.md 1.6.1): an edge between an instruction that moves an
     address register by a constant (add / sub / inc / dec imm, mul by a scale, lea) and a memory access through
     that register can be broken by rewriting the access's address. Marks the edge's break kind (latency word bits
     16..20; >= 0x10: an anti edge, the consumer moves the register), counts it in the consumer's nbreak, and for a
     true edge gives the consumer the producer's own true / control predecessors (it will read the register's older
-    value). The speed flag TLS+0xdd08 (set at /O2) is taken as set."""
+    value). speed: the speed flag (17.00 TLS+0xdd08, set at /O2, and taken as set there; 19.29 TLS+0xe220, logged).
+    Without it a lea's address is never folded, and a displacement is not added to an access that has neither one
+    nor a symbol (0x1027fd8d, 0x1027ff0b, 0x10280021)."""
     p, c = nodes[e["frm"]], nodes[e["to"]]
     if p["flags"] & 0x20 or c["flags"] & 0x20 or p["t"] is None or c["t"] is None:
         return False
@@ -2361,7 +2479,7 @@ def dep_is_breakable(nodes, e, mk, model="k8"):
                 return False      # the last case reaches 0x100e6c4b with no kind written (not modelled)
             kind, delta = 4, 0
         elif op == 0x114:                                 # lea (0x100e68ce): kind 5, 7 or 9
-            if m.get("w2c"):                              # the consumer's address has a symbol part (+0x2c)
+            if m.get("w2c") or not speed:                 # the consumer's address has a symbol part (+0x2c)
                 return False
             a = next((l for l in pt["src"] if l["kind"] == 5), None)
             if a is None or (a.get("base") == RSP and a.get("index") is None):
@@ -2390,6 +2508,8 @@ def dep_is_breakable(nodes, e, mk, model="k8"):
             return False
         # 0x100e6c4b, every true kind
         dp = _disp(m)
+        if not speed and delta and not dp and not m.get("w2c"):
+            return False
         if abs(dp) < 0x80 and abs(dp + delta) >= 0x80:
             return False
         if e["type"] & 6:
@@ -2467,6 +2587,8 @@ def dep_is_breakable(nodes, e, mk, model="k8"):
         # 0x100e6a5f: through rsp only when the new displacement stays >= 0; not also an output edge
         if (sym == RSP and _disp(m) + delta < 0) or e["type"] & 4:
             return False
+        if not speed and delta and not _disp(m) and not m.get("w2c"):
+            return False
         e["brk"] = kind
         c["nbreak"] += 1
         return True
@@ -2491,6 +2613,8 @@ def predicted_sel(region, nodes=None, model="k8"):
                         succ=[(e["to"], e["lat"] | e.get("brk", 0) << 16) for e in nd["succ"]],
                         etype=[e["type"] for e in nd["succ"]], late=[e.get("late", False) for e in nd["succ"]],
                         fwd=[e.get("fwd", False) for e in nd["succ"]]))
+        if t.get("pro"):
+            out[-1]["pro"] = True
         if "port" in nd:
             out[-1].update(port=nd["port"], thr=nd["thr"])
     return out
@@ -2540,7 +2664,7 @@ def compare_dag(fns, show=0, alias=True):
                 c["static"] += p["static"] == s["static"]
                 c["height"] += p["height"] == s["height"]
             ok_tr = simulate(r, model=model, hold=r.get("fusion")) == [s["lex"] for s in r["sel"]]
-            ok_pr = simulate(dict(sel=list(pr.values())), breaks=True, model=model, hold=r.get("fusion")) == [s["lex"] for s in r["sel"]]
+            ok_pr = simulate(dict(sel=list(pr.values()), prolog=r.get("prolog")), breaks=True, model=model, hold=r.get("fusion")) == [s["lex"] for s in r["sel"]]
             c["order traced dag"] += ok_tr
             c["order predicted dag"] += ok_pr
             if te != pe or ok_tr != ok_pr:
