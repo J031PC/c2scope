@@ -6255,6 +6255,20 @@ def calleevis_tests():
           (bool(base) and int(base.group(2)) > 0, rows.get("S::get(int)"), rows.get("S::peek(void) const") == (
               int(base.group(1)), int(base.group(2))) if base else None, rows.get("all 2 at once"),
            "callee bodies matter here" in r.stdout), (True, (0, 0), True, (0, 0), True))
+    outs = []
+    for sub in ("real_ok", "real_end"):
+        q = subprocess.run([sys.executable, os.path.join(HERE, "tools", "calleevis.py"), os.path.join(D, "base.cpp"), "--func",
+                            "?f@@YAHPAUS@@H@Z", "--asm-vs", os.path.join(d, "orig.s"), "--real", os.path.join(D, sub), "--",
+                            "/TP"], capture_output=True, text=True, cwd=HERE)
+        outs.append(q.stdout[q.stdout.find("real bodies (--real)"):])
+        if VERBOSE:
+            print(outs[-1][:1500], q.stderr[-500:])
+    check("calleevis --real: S::get's body is found in another source and so is the undeclared free function it calls; "
+          "a body that calls a function without one is reported as the end of the chain",
+          (bool(re.search(r"^ +\d+ +\d+ +\d+  S::get\(int\): 2 real bodies", outs[0], re.M)),
+           "twice()  [" in outs[0] and "twice.cpp:3]" in outs[0], "stays declared" in outs[0],
+           bool(re.search(r"S::get\(int\): 1 real body  <- the stand-in's 0 / 0 is NOT reached", outs[1])),
+           "stays declared: ext(int) (no body in --real's sources)" in outs[1]), (True, True, False, True, True))
 
 
 calleevis_tests()

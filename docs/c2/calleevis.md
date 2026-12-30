@@ -42,3 +42,29 @@ Reading it:
 
 What it does not do: bodies with the original's effects (calleebody.py), callees reached through a pointer, and C
 callees (no signature in the name). Needs llvm-undname. Checked on 13.10, 14.00 and 15.00 (`calleevis_tests`).
+
+## `--real DIR_OR_FILE`: the project's own bodies
+
+A stand-in shows the best a body can do. `--real` (repeatable; directories are searched for `.cpp`, `.cc`, `.c`,
+`.cxx`, `.inl`) does the next step: for each callee whose stand-in row is BETTER (with `--only REGEX`: every callee it
+selects), it looks up the callee's definition outside its class (`Class::name(..) {`, same number of parameters),
+drops `__declspec(noinline)`, makes it `inline`, and puts it before F. Then it reads the listing: every C++ function
+that body calls and the unit lacks is looked up the same way, callees before callers, until nothing is left
+(`--real-max N` bodies, default 24). A free function the body calls that the unit does not even declare (C3861) is
+pulled in as well.
+
+    rdiff bdiff  others  real bodies (--real), with everything they call that has one
+       11    16       0  S::get(int): 1 real body  <- the stand-in's 0 / 0 is NOT reached
+                          S::get(int)  [src/s.cpp:4]
+                          stays declared: ext(int) (no body in --real's sources)
+
+- `<- the stand-in's result`: the project's own source gives what the stand-in promised. Put those bodies in the unit.
+- `NOT reached` with `stays declared` lines: the chain ends in a callee without a summary (no body anywhere, a C
+  function, an import, an indirect call). Either that callee needs a body too, or the stand-in's result is out of
+  reach (a callee that runs a script or calls through a pointer never has a clean summary).
+- A row that does not compile: usually the body names a member this unit's declaration of the class lacks. The
+  message is cl's.
+- A real body is not `noinline`: c2 may inline it, as it would in the original's unit. If the original calls it,
+  that is one more fact about the original (it was noinline, or too big).
+
+With several BETTER callees, a last row tries them all at once. The JSON has the rows under `real`.
