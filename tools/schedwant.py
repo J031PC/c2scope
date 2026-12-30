@@ -1536,6 +1536,19 @@ def main(argv):
                     k, len(reg.N), s + 1, sc, len(reg.N), how))
                 if how == "through our listing" and window_note(reg):
                     print("   " + window_note(reg))
+                if len(reg.N) == 81 and not XENON:
+                    # sched.md rule 2: SchBlockTail ends a region after 81 tuples, code or not. The block's next
+                    # instruction is then outside it; if that one reads or writes flags, this region's last flags
+                    # writer gets output edges it would not have with the reader inside (SchmdPseudoCCDef)
+                    ps = [reg.N[t]["lex"] for t in sorted(reg.N, key=lambda t: reg.N[t]["lex"])
+                          if re.match(r"_?OP[A-Z]", (txt.get(t) or "").split()[0] if txt.get(t) else "")]
+                    print("   cut by the 81-tuple limit, not by a label or a branch: the block goes on after this region. "
+                          "The original's region may hold one tuple fewer (then what follows is inside it, and a flags "
+                          "writer at this region's end has no output edges). %s" % (
+                              "Tuples here that emit no code and still count: lex %s (an OPPAREN is a parenthesised "
+                              "float expression: `-(a * b)` has one, `a * -b` has none)" % ", ".join(map(str, ps)) if ps
+                              else "No tuple here is a pseudo-op; a Riscify split put back after Schedule (13.10) "
+                              "also counts without code."))
             if a.want_lex:
                 print("-- region %d (%d instrs)" % (k, len(reg.N)))
             for t in sorted(reg.N, key=lambda t: reg.N[t]["lex"]):

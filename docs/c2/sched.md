@@ -42,6 +42,15 @@ model 13,795/13,798 picks (section 9).
    81, 81, 81, 59, each unchanged). A region with fewer than 2 instructions is skipped (`SchNeedSchedule`).
    Nothing ever moves between regions, so a label (any jump target, loop head) is a hard wall. **[C code +
    big.cpp]**
+   The 81 counts tuples, not instructions: a tuple that emits no code counts too. An `OPPAREN` (the marker of a
+   parenthesised float expression: `-(a * (0.1f * b))` has one, `a * -(0.1f * b)` none) is one such tuple, a
+   13.10 Riscify split that is put back after Schedule another. So two sources with the same final instructions
+   can cut a long block one instruction apart, and the instruction left outside changes the DAG inside: a flags
+   writer at the region's end gets output edges that it does not get when the next flags reader or writer is in
+   the region (`SchmdPseudoCCDef`). Mount & Blade 0x4f66e0: 81 tuples with one OPPAREN, the block's `test`
+   outside, `add esp, 4` held before `add ecx, 376`; without the parentheses the test is tuple 81, the edge is not
+   made and the code is the original's. schedwant prints `cut by the 81-tuple limit` on such a region with the
+   pseudo tuples in it. **[C: one traced function on 13.10.3052, reported by the Mount & Blade project]**
 3. **Barriers inside a region (control points).** `DagBuildGraph` 0x10b1be00 makes these nodes depend on every
    earlier node and every later node depend on them: **calls**, returns, EH instructions (`OPPUSHSTATE` and the
    other kind-21 tuples except `OPPROBE`; `OPSIDEEFFECT` is exempt), `int`, `pushf`, `fwait`, `emms`, `cli`/`sti`,
