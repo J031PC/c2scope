@@ -802,7 +802,7 @@ def _compile(job):
     import msvc
     d, files, *flags = job
     fo = d + os.sep if os.name == "nt" else "Z:" + d.replace("/", "\\") + "\\"      # (msvc.convert drops a final slash)
-    rc, txt = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/Gy", "/GS-", "/arch:SSE2"] + flags + ["/Fo" + fo] + files, capture=True)
+    rc, txt = msvc.run("cl", ["/nologo", "/c", "/O2", "/TP", "/Gy", "/GS-"] + (flags or ["/arch:SSE2"]) + ["/Fo" + fo] + files, capture=True)
     bad = {}
     for l in txt.splitlines():
         m = re.search(r"(u\d{4})\.cpp.*?(?:fatal )?error (C\d+: .*)", l)
@@ -813,10 +813,12 @@ def _compile(job):
     return bad
 
 
-def cpp(names, jobs, d, script=None, link=None):
+def cpp(names, jobs, d, script=None, link=None, flags=None):
     """The cases through the whole lifter: C++ of each, compiled, and run beside the original instructions. -> {case:
     (verdict, why)}: right / wrong / refused (no C++) / cl error. For a sibling with cases of its own (liftx87.py):
-    script runs side_by_side with them; link(d, objs, a function that links) gives more linker arguments."""
+    script runs side_by_side with them; link(d, objs, a function that links) gives more linker arguments; flags: cl's
+    for the recompile instead of /arch:SSE2 (x87 cases: 13.10 computes a float in SSE registers with it, which
+    overflows where the x87 original does not)."""
     import msvc
     from concurrent.futures import ProcessPoolExecutor
     py = check_python()
@@ -836,7 +838,7 @@ def cpp(names, jobs, d, script=None, link=None):
             open(path, "w").write(text)
             files.append(path)
             at[stem] = (sym, rows[n]["va"])
-        for bad in ex.map(_compile, [(d, files[q:q + 60]) for q in range(0, len(files), 60)]):
+        for bad in ex.map(_compile, [(d, files[q:q + 60]) + tuple(flags or ()) for q in range(0, len(files), 60)]):
             for stem, e in bad.items():
                 out[at[stem][0]] = ("cl error", e)
     objs = [f[:-4] + ".obj" for f in files if os.path.exists(f[:-4] + ".obj")]

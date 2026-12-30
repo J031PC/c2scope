@@ -345,16 +345,17 @@ def code_size(im, va, b):
 
 
 def callees(d, objs, link):
-    """More linker arguments: what the recompiled cases call (FUN_<address of the original>) is what the originals
-    call, from the same object."""
+    """More linker arguments: what the recompiled cases call (FUN_<address of the original>) or read (g_<address>: a
+    constant; left unresolved it read as zero and three right cases were reported wrong) is what the originals call and
+    read, from the same objects."""
     names = {}
     for l in open(os.path.join(d, "x87.map"), errors="replace"):
-        m = re.match(r"\s*0001:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s", l)
+        m = re.match(r"\s*000\d:[0-9a-f]{8}\s+(\S+)\s+([0-9a-f]{8})\s", l)      # code, and the constants (g_<address>)
         if m:
             names.setdefault(m[2], m[1])
     txt = link([])
     want = {}
-    for m in re.finditer(r"unresolved external symbol (?:\"[^\"\n]*\" \()?((?:\?|_|@)FUN_([0-9a-f]{8})[^\s)]*)", txt):
+    for m in re.finditer(r"unresolved external symbol (?:\"[^\"\n]*\" \()?((?:\?|_|@)(?:FUN|g)_([0-9a-f]{8})[^\s)]*)", txt):
         want[m[1]] = names.get(m[2])
     return [os.path.join(d, "x87asm.obj")] + [os.path.join(d, "x87%s.obj" % t) for t, _ in SETS] + [
         "/alternatename:%s=%s" % (w, n) for w, n in sorted(want.items()) if n]
@@ -393,7 +394,7 @@ def main():
             # such an (int) is the CRT's _ftol in the original and cvttsd2si in the C++, which cl compiles with /arch:SSE2:
             # two answers, and the language gives none
             names = [k for k in names if "out of an int's range" not in k]
-            R = lf.cpp(names, a.jobs, d, script=os.path.abspath(__file__), link=callees)
+            R = lf.cpp(names, a.jobs, d, script=os.path.abspath(__file__), link=callees, flags=["/Oy"])
         else:
             os.environ.setdefault("ILCHECK_SEEDS", "60")
             full = lf.run(names, a.jobs, d)

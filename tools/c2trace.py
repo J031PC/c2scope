@@ -8114,7 +8114,7 @@ def run_pch(args, remote=True):
         r = msvc.run_remote(args) if hasattr(msvc, "run_remote") else None     # (not in a release copy)
         if r is not None and r[0] == 0:
             return r
-    return run_tool(args, extra_env={"MSVC_REMOTE": "0"})     # (msvc.py would send it to a server that is up)
+    return run_tool(args)       # (msvc.py sends it to a compile server that is up, else it is made here)
 
 
 # Compile servers on a Windows machine, used for every traced compile when one is reachable. The clients come from
@@ -8167,16 +8167,19 @@ def run_remote(args, cfg, log):
     if any(a in ("/Zi", "/ZI", "/Z7") for a in args) or any(a[:3].upper() == "/GL" for a in args):
         return None                                    # /GL objects belong to the local link (c2ltcg)
     pch = next((a for a in args if a[:3] in ("/Fp", "-Fp")), None) if any(a[:3] in ("/Yu", "-Yu") for a in args) else None
-    if pch in _PCH_LOCAL:
-        return None
+    plain = [a for a in args if a[:3] not in ("/Yu", "-Yu", "/Fp", "-Fp")]
+    if pch in _PCH_LOCAL:           # a header the server refused before: the whole unit there, not a wine compile here
+        args, pch = plain, None
     clients = [(os.environ["C2TRACE_REMOTE"], [])] if os.environ.get("C2TRACE_REMOTE") else REMOTE_CLIENTS
     for client, builds in clients:
         if not os.path.isfile(client) or (builds and not any(c2build.name().startswith(b) for b in builds)):
             continue
         r = _run_remote_client(client, args, cfg, log)
-        if pch and r is not None and r[0] and PCH_REFUSED.search(r[1]):
-            _PCH_LOCAL.add(pch)                        # a header made here that the cl there cannot map: compile here
-            return None
+        if pch and (r is None or r[0] and PCH_REFUSED.search(r[1])):   # (None: the client would not ship it)
+            _PCH_LOCAL.add(pch)                        # a header the cl there cannot use (made here, or its source
+            if os.path.exists(log):                    # is gone there): the whole unit there instead
+                os.remove(log)
+            r = _run_remote_client(client, plain, cfg, log)
         if r is not None:
             return r
     return None
@@ -8221,8 +8224,8 @@ def _run_remote_client(client, args, cfg, log):
 
 
 _REMOTE_SAID = []
-_PCH_LOCAL = set()         # /Fp options a compile server refused: their /Yu compiles stay here
-PCH_REFUSED = re.compile(r"error C(1023\b|1083: Cannot open (precompiled header|source) file|1852\b|1853\b|2859\b|3859\b)")
+_PCH_LOCAL = set()         # /Fp options a compile server refused: those compiles go there without the header
+PCH_REFUSED = msvc.PCH_REFUSED
 _FPDUMP_SAID = []
 # traced compiles run_trace started in this process: "compiles" (cl ran), "cached" (a ccache hit), "seconds" (both):
 # a long-running tool's progress line (c2force's derive) reads them

@@ -75,6 +75,9 @@ def il2c_lastform_tests():
         ok("lastform.float_result: the address read from memory: after the call", lastform.float_result(far % adr, None) == far % adr)
     ok("lastform.float_result: used twice: a temporary", lastform.float_result(res.replace("}\n", "    t3 = (int)(t1);\n}\n"), None) in (
         None, res.replace("}\n", "    t3 = (int)(t1);\n}\n")))
+    step = '{\n    float t1;\n    t1 = (float)(FUN_00401000(t5));\n    %s = (int)(t5 + (int)1);\n    *(float*)((char*)(t2) + 44) = t1;\n}\n'
+    ok("lastform.float_result: not past a write of what the call's arguments read (`f(p[i]); i++;`)",
+       (lastform.float_result(step % "t5", None) == step % "t5", "= ((float)" in (lastform.float_result(step % "t6", None) or "")) == (True, True))
     ok("lastform.forms: a text that does not compile is not taken", lastform.forms(member, stepped, lambda t: False) == member)
     ok("lastform.forms: one that does is", lastform.forms(member, stepped, lambda t: True) != member)
 

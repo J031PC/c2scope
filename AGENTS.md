@@ -21,6 +21,7 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
   machine. Without a configured client everything compiles locally, and a compile a client does not take is compiled
   locally too. Every tool accepts `--allow-local` (a no-op here; kept so commands written for setups that refuse
   local compiles still run).
+  `C2_NO_LOCAL=1` is the hard switch: a compile no server takes fails (status 97) and nothing starts under Wine.
 - A candidate checked inside a bigger unit (hoisted headers, unit headers, a pragma): pass `--unit SPEC.json` (or
   `--f3pack PACKDIR` for an f3decomp pack) to any tool; SRC is the candidate, the tool traces the composed unit and
   reports candidate line numbers. docs/c2/tracer.md "Composed units".

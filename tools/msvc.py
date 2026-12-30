@@ -13,7 +13,7 @@ with another project's; see mountandblade-decomp tools/matching/cl.sh). Override
 Output goes through a temp file, never the caller's pipe: wine's services inherit cl's stdio and would hold the
 caller's pipe open until the wine session ends.
 """
-import os, subprocess, sys, tempfile, threading, time
+import os, re, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -468,6 +468,15 @@ def silent_failure(tool, rc, text):
     return tool == "cl" and rc > 0 and not text.strip()
 
 
+PCH_REFUSED = re.compile(r"error C(1023\b|1083: Cannot open (precompiled header|source) file|1852\b|1853\b|2859\b|3859\b)")
+
+
+def no_local():
+    """C2_NO_LOCAL=1: nothing runs under wine on this machine. A compile no server takes fails with status 97 and one
+    line saying so (every tool compiles through run(): c2trace, clbatch, lbench, rwsweep's precompiled headers)."""
+    return os.environ.get("C2_NO_LOCAL") == "1" and not NATIVE
+
+
 def remote_on():
     """Whether cl compiles go to the c2s server first (run_remote: one source a call)."""
     return os.environ.get("MSVC_REMOTE") != "0" and os.environ.get("C2TRACE_REMOTE") != "0" and \
@@ -543,11 +552,20 @@ def run(tool, args, capture=False, timeout=None):
     """timeout (seconds): a compile still running then is killed and fails with rc -9 (2026-11-25: one cl.exe under
     wine ran 2 hours and held a 19,000-function run)"""
     r = run_remote(args) if tool == "cl" else None  # cl goes to the c2s server first when one is up
+    if r is not None and r[0] and any(a[:3] in ("/Yu", "-Yu") for a in args) and PCH_REFUSED.search(r[1]):
+        # a precompiled header the cl there cannot use (made here, or its source is gone there): the whole unit there
+        r = run_remote([a for a in args if a[:3] not in ("/Yu", "-Yu", "/Fp", "-Fp")])
     if r is not None:
         if capture:
             return r
         sys.stdout.write(r[1])
         return r[0]
+    if no_local():
+        text = "msvc: C2_NO_LOCAL=1: no compile server took this %s, and nothing is compiled here\n" % tool
+        if capture:
+            return 97, text
+        sys.stdout.write(text)
+        return 97
     e = env()
     ensure_wine(e)
     for attempt in (0, 1):

@@ -37,6 +37,9 @@ def float_result(text, lf):
     def f(m):
         _ind, v, call, mid, use = m.groups()
         at = [x.start() for x in re.finditer(r"\b%s\b" % v, use)]
+        names = set(re.findall(r"\b(?:t\d+|v_\w+|a\d+)\b", call))
+        if any(re.search(r"(?m)^\s*%s\b[^=\n]*=(?!=)" % n, mid) for n in names):
+            return m.group(0)                           # (what the call's arguments read is written between: `f(p[i]); i++;`)
         if len(at) != 1 or len(re.findall(r"\b%s\b" % v, text)) != 3 or re.search(r"\*\(|->|FUN_|\bg_", mid) or \
                 re.search(r"FUN_|->", use[:at[0]]) or _READS.search(use[:at[0]]) or _kept(lf, call):
             return m.group(0)                           # (something between that the call could change, or a call first; an
