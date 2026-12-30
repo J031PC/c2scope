@@ -512,6 +512,62 @@ def want_from_orig(reg, orig, ours=None, amap=None):
     return order, s, best[0]
 
 
+def cuts_report(funcs, asm, log):
+    """--cuts: the regions of exactly 81 nodes (SchBlockTail's limit), per function."""
+    n = 0
+    for name, pre, post, regions in funcs:
+        txt = c2sched.instr_text(pre, regions)
+        lines = offset_lines(asm, name)
+        try:
+            offmap = final_offsets(log, name, len(c2sched.HOOKS)) if lines else {}
+        except Exception:
+            offmap = {}
+        for k, r in enumerate(regions):
+            reg = Region(r, txt)
+            if len(reg.N) != 81:
+                continue
+            n += 1
+            by = sorted(reg.N, key=lambda t: reg.N[t]["lex"])
+            ps = ["lex %d %s%s" % (reg.N[t]["lex"], txt[t].split()[0].lstrip("_"),
+                                   " (source line %d)" % lines[offmap[t]] if offmap.get(t) in lines else "")
+                  for t in by if txt.get(t) and re.match(r"_?OP[A-Z]", txt[t].split()[0])]
+            nxt = None
+            if k + 1 < len(regions):
+                r2 = Region(regions[k + 1], txt)
+                if r2.N:
+                    nxt = c2sched.short(txt.get(min(r2.N, key=lambda t: r2.N[t]["lex"]), "?"))
+            print("%s region %d: cut after 81 tuples" % (name, k))
+            print("   tuples that emit no code: %s" % (", ".join(ps) or "none"))
+            print("   the region's last three: %s" % "  /  ".join(c2sched.short(txt.get(t, "?")) for t in by[-3:]))
+            print("   after the cut: %s" % (nxt or "(the next region is not in the trace: fewer than 2 instructions, or the function's end)"))
+    print("%d region(s) cut by the 81-tuple limit in %d function(s) traced. One tuple more or fewer before a cut moves it by "
+          "one instruction: a parenthesised float expression (OPPAREN) is such a tuple, and an instruction left outside "
+          "changes the flags edges at the region's end (docs/c2/sched.md rule 2)." % (n, len(funcs)))
+    return 0
+
+
+def offset_lines(asm, func):
+    """{listing offset: source line} of func's PROC in a /FAsc listing ({} without one)."""
+    try:
+        t = open(asm, errors="replace").read()
+    except OSError:
+        return {}
+    out = {}
+    for m in re.finditer(r"(?ms)^(\S+)\s+PROC\b.*?\n(.*?)^\1\s+ENDP", t):
+        if func not in m.group(1):
+            continue
+        line = None
+        for l in m.group(2).splitlines():
+            q = re.match(r"; (\d+)\s*:", l)
+            if q:
+                line = int(q.group(1))
+            q = re.match(r"  ([0-9a-f]{5})\t", l)
+            if q and line is not None:
+                out.setdefault(int(q.group(1), 16), line)
+        break
+    return out
+
+
 def final_offsets(log, func, hk):
     """{tuple id: listing offset} from the final IL at @Encode@4 (hook index hk), as regmap / scratch read it."""
     import c2scratch
@@ -1407,7 +1463,10 @@ def main_ppc(a, funcs, ours, ppcalign):
 def main(argv):
     ap = argparse.ArgumentParser(prog="schedwant.py", usage=__doc__)
     ap.add_argument("src")
-    ap.add_argument("--func", required=True)
+    ap.add_argument("--func", default="")
+    ap.add_argument("--cuts", action="store_true", help="no original needed: every region the 81-tuple limit cut (sched.md "
+                    "rule 2), in --func or (without it) in every function of the unit, with its tuples that emit no code "
+                    "and what follows the cut")
     ap.add_argument("--asm-vs")
     ap.add_argument("--asm-func")
     ap.add_argument("--image", help="Xbox 360: the original's words from this game image (x360img.py pe), at --va")
@@ -1433,7 +1492,11 @@ def main(argv):
         ap.error("--image needs --va VA")
     if a.image and not XENON:
         ap.error("--image is for the Xbox 360 builds (--c2 6251, --c2 xbox360); x86: --asm-vs ORIG.s")
-    if not a.asm_vs and not a.want_lex and not a.want_src and not a.image:
+    if a.cuts and not a.func:
+        os.environ["C2TRACE_FUNC"] = ""          # every function of the unit is logged
+    elif not a.func:
+        ap.error("need --func F (only --cuts goes without)")
+    if not a.cuts and not a.asm_vs and not a.want_lex and not a.want_src and not a.image:
         ap.error("need --asm-vs ORIG.s, --image GAME --va VA (Xbox 360), --want-src VARIANT.cpp or --region K --want-lex ...")
     # Xbox 360: x86's listing aligner reads x86 rows and register names (it placed 1 of 23 windows right on GTA IV
     # drafts); the original's order comes from the PowerPC aligner instead (ppcalign, by alliebyte)
@@ -1465,7 +1528,10 @@ def main(argv):
                                      a.asm_func or a.func)
     except (KeyError, OSError):
         pass
+    srcline = offset_lines(os.path.join(kd, os.path.splitext(os.path.basename(a.src))[0] + ".asm"), a.asm_func or a.func)
     funcs = c2sched.parse(log, a.func)
+    if a.cuts:
+        return cuts_report(funcs, os.path.join(kd, os.path.splitext(os.path.basename(a.src))[0] + ".asm"), log)
     if ppc and funcs:
         stem = os.path.join(kd, os.path.splitext(os.path.basename(a.src))[0])
         try:
@@ -1540,13 +1606,14 @@ def main(argv):
                     # sched.md rule 2: SchBlockTail ends a region after 81 tuples, code or not. The block's next
                     # instruction is then outside it; if that one reads or writes flags, this region's last flags
                     # writer gets output edges it would not have with the reader inside (SchmdPseudoCCDef)
-                    ps = [reg.N[t]["lex"] for t in sorted(reg.N, key=lambda t: reg.N[t]["lex"])
+                    ps = ["%d%s" % (reg.N[t]["lex"], " (source line %d)" % srcline[offmap[t]] if offmap.get(t) in srcline else "")
+                          for t in sorted(reg.N, key=lambda t: reg.N[t]["lex"])
                           if re.match(r"_?OP[A-Z]", (txt.get(t) or "").split()[0] if txt.get(t) else "")]
                     print("   cut by the 81-tuple limit, not by a label or a branch: the block goes on after this region. "
                           "The original's region may hold one tuple fewer (then what follows is inside it, and a flags "
                           "writer at this region's end has no output edges). %s" % (
                               "Tuples here that emit no code and still count: lex %s (an OPPAREN is a parenthesised "
-                              "float expression: `-(a * b)` has one, `a * -b` has none)" % ", ".join(map(str, ps)) if ps
+                              "float expression: `-(a * b)` has one, `a * -b` has none)" % ", ".join(ps) if ps
                               else "No tuple here is a pseudo-op; a Riscify split put back after Schedule (13.10) "
                               "also counts without code."))
             if a.want_lex:

@@ -6281,6 +6281,25 @@ def calleevis_tests():
 calleevis_tests()
 
 
+def schedwant_cuts_tests():
+    """schedwant.py --cuts (docs/c2/sched.md rule 2): tests/data/schedcut.cpp is one straight block of more than 162
+    tuples: two regions end at the 81-tuple limit; on 13.10 the parentheses of line 5 are OPPAREN tuples without code."""
+    if X64 or ARCH:
+        return
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "schedwant.py"), os.path.join(HERE, "tests", "data",
+                        "schedcut.cpp"), "--cuts", "--", "/O2", "/TP"], capture_output=True, text=True, cwd=HERE)
+    if VERBOSE:
+        print(r.stdout[-1500:], r.stderr[-500:])
+    par = re.search(r"region 0: cut after 81 tuples\n   tuples that emit no code: (.*)", r.stdout)
+    check("schedwant --cuts: the regions the 81-tuple limit ended, the code-less tuples with their source line",
+          ("2 region(s) cut by the 81-tuple limit in 1 function(s)" in r.stdout, r.stdout.count("after the cut: f"),
+           par.group(1) if par and BUILD.startswith("13.10") else None),
+          (True, 2, "lex 3 OPPAREN (source line 5), lex 5 OPPAREN (source line 5)" if BUILD.startswith("13.10") else None))
+
+
+schedwant_cuts_tests()
+
+
 def addrwhy17_tests():
     """addrwhy.py on cl 17.00 x64 (docs/c2/symkeys.md 14): tests/data/addr17/scaled.cpp (`[rax+rcx*8]`: NColor's local
     priority gives the loaded base rax first) and unscaled.cpp (`[rdi+rdx+0x10]`: the folded OPADD's sort, K25), each
