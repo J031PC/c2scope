@@ -113,6 +113,40 @@ def _run(jobs, flags, timeout):
     import msvc
     base = os.path.dirname(os.path.dirname(jobs[0][2]))
     d = tempfile.mkdtemp(prefix="run_", dir=base)
+    far = _remote(jobs, flags, d) if len(jobs) > 1 else {}
+    jobs = [j for j in jobs if j[0] not in far]
+    if not jobs:
+        shutil.rmtree(d, ignore_errors=True)
+        return far, None
+    res, at = _local(jobs, flags, timeout, d)
+    res.update(far)
+    return res, at
+
+
+def _remote(jobs, flags, d):
+    """The jobs a compile server takes, one source a call (it declines several in one cl), several at once ->
+    {k: (obj or None, output)}; a job it declined is left for the local run. {} without a server (msvc.remote_on)."""
+    import msvc
+    if not getattr(msvc, "remote_on", lambda: False)():
+        return {}
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(j):
+        k, s, obj = j
+        made = os.path.join(d, "r_" + os.path.splitext(os.path.basename(s))[0] + ".obj")
+        r = msvc.run_remote(["/nologo", "/c", *flags, "/Fo" + made, s])
+        if r is None:
+            return None
+        if r[0] == 0 and whole(made):
+            os.replace(made, obj)
+            return k, (obj, r[1])
+        return (k, (None, r[1])) if re.search(r"\berror [A-Z]+\d+\b", r[1]) else None
+    with ThreadPoolExecutor(int(os.environ.get("CLBATCH_REMOTE_JOBS", "8"))) as ex:
+        return dict(x for x in ex.map(one, jobs) if x)
+
+
+def _local(jobs, flags, timeout, d):
+    import msvc
     fo = d + os.sep if msvc.NATIVE else msvc.winpath(d) + "\\"
     try:
         _rc, text = msvc.run("cl", ["/nologo", "/c", *flags, "/Fo" + fo] + [s for _k, s, _o in jobs], capture=True,
