@@ -304,6 +304,42 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertIn(cfg["perfunc_hook"], hk)
             self.assertIn(str(cfg["block_dwords"] * c2ncol.NBLK), hk[c2ncol.STATE])
 
+    def test_ncolsim_1938_priorities_switches_and_xmm_fixtures(self):
+        import contextlib, io, ncolsim as N
+        d = ROOT / "tests" / "data" / "ncol" / "1938"
+        saved = N.WALK
+        try:
+            N.WALK = N.WALK_FULL
+            def lines(fns, fn, *args):
+                b = io.StringIO()
+                with contextlib.redirect_stdout(b):
+                    fn(fns, *args)
+                return [ln.split(":")[1].split("single")[0].strip()
+                        for ln in b.getvalue().splitlines() if " of " in ln]
+            # sum.c: t471/t500/... change ranges/apps during allocation (prio_input keeps the prioritization-time list)
+            sf = N.load([str(d / "sum.json.gz")])
+            self.assertTrue(sf[0]["c2"].startswith("19.38"))
+            prio = sum(N.prio(c, sf[0]["state"]) == (c["prio"] - (1 << 32) if c["prio"] & 0x80000000 else c["prio"])
+                       for c in sf[0]["cands"])
+            self.assertEqual(prio, 33)
+            self.assertEqual(lines(sf, N.cmd_replay, 0), ["20 of 20", "7 of 7"])
+            self.assertEqual(lines(sf, N.cmd_sim, 0), ["27 of 27"])
+            # flags.cpp: 19.38's scalar movsd copies are ties/preferences; the IL model reaches 100%
+            ff = N.load([str(d / "flags.json.gz")])
+            self.assertEqual(lines(ff, N.cmd_replay, 0), ["70 of 70", "4 of 4"])
+            self.assertEqual(lines(ff, N.cmd_sim, 0), ["74 of 74"])
+            self.assertEqual(lines(ff, N.cmd_ilfull, 0, N.IL_USE + N.IL_MODEL + N.IL_READ + N.IL_FOLD + N.IL_SIM),
+                             ["70 of 70", "4 of 4", "74 of 74"])
+            # vm.c: 19.38 LABEL word 9 is an offset (not 17.00's boolean case flag); switches fall back to the
+            # branch-unnamed case labels, and the BestCoverage clusters pick as traced
+            vf = N.load([str(d / "vm.json.gz")])
+            self.assertEqual(lines(vf, N.cmd_replay, 0), ["59 of 59"])
+            self.assertEqual(lines(vf, N.cmd_sim, 0), ["59 of 59"])
+            self.assertEqual(lines(vf, N.cmd_ilfull, 0, N.IL_USE + N.IL_MODEL + N.IL_READ + N.IL_FOLD + N.IL_SIM),
+                             ["59 of 59", "59 of 59"])
+        finally:
+            N.WALK = saved
+
     def test_c2ltcg_sanitizes_question_mark_on_windows(self):
         src = (ROOT / "tools" / "c2ltcg.py").read_text(encoding="utf-8")
         self.assertIn('os.name == "nt"', src)

@@ -22,11 +22,20 @@ pub struct Sep {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct PrioInput {
+    pub first: Option<i64>,
+    pub last: Option<i64>,
+    pub apps: Vec<i64>,
+    pub ranges: Vec<Rg>,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Cand {
     pub name: String,
     pub prio: Option<i64>,
     pub first: Option<i64>,
     pub last: Option<i64>,
+    pub prio_input: Option<PrioInput>,
     pub regions: Vec<Region>,
     pub apps: Vec<i64>,
     pub ranges: Vec<Rg>,
@@ -161,11 +170,18 @@ fn cand(c: &J) -> Cand {
         _ => None,
     };
     let apps = g("apps").map(ints).unwrap_or_default();
+    let prio_input = g("prio_input").map(|pi| PrioInput {
+        first: opt_i(pi.get("first")),
+        last: opt_i(pi.get("last")),
+        apps: pi.get("apps").map(ints).unwrap_or_default(),
+        ranges: rgs(pi.get("ranges")),
+    });
     Cand {
         name,
         prio: opt_i(g("prio")),
         first: opt_i(g("first")),
         last: opt_i(g("last")),
+        prio_input,
         regions,
         apps: apps.clone(),
         apps_json: apps,

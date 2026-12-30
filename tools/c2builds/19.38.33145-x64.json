@@ -2716,6 +2716,7 @@
   "l_prefwin": 104,
   "l_stride": 136,
   "fn_flags": ",ecx>0xfc",
+  "prio_hook": "1035e993=edi,edi>0x6c,edi>0x70,ebx*400:4,edi>0x10*64",
   "pre_hook": "10228790=td3f0>0>0>0xc$,td3f0>0>8>0>0x1c%",
   "regset_hook": "10227e4b=ebp>-0x20,ebp>-0x14,edi>0x20>0*16:4:8:0,edi>0x20>0*16:12:12:0",
   "perfunc_hook": "101dd7c5=ecx>0xfc,ecx>0x100,t115b8>0,tff7c>0",

@@ -128,9 +128,12 @@ from the disassembly (`tools/task.py 0x10184d70`, `0x10185150`). What the steps 
   depth of 16 or more). ncolsim adds Python integers; no fixture comes near it.
 - **One appearance cursor.** The walk does not filter appearances by range: a cursor into the appearance list moves
   forward through every range and block, and a block counts the appearances at the cursor that lie in it (k), else
-  `-live`. That is ncolsim's per-range count wherever the list is sorted and every appearance lies in a range's
-  blocks (2155 of the 2168 traced priorities of tests/data/ncol, the same 2155 for both; `derive_prio.prio_src`). An
-  appearance outside every range would stop the cursor and turn every later block into `-live`.
+  `-live`. ncolsim now implements this cursor exactly (a block counts the consecutive list nodes in that block, not a
+  per-range filter). On 19.38 the `NColProcessCandidate` entry hook sees post-allocation extensions of some lifetimes'
+  lists (the range/appearance changes `NColInsertUse` makes while earlier candidates are processed), so the modern
+  export carries `prio_input` captured in `NColPrioritizeCandidates`' loop (19.38 `prio_hook` `1035e993`: L, first,
+  last, appearance list, range list); `ncolsim.prio` prefers that view. On the 15-source 19.38 corpus this gives
+  **1816 / 1816** priorities (was 1802 / 1816).
 - **NColMdAdjustPriority's gate**, maxDepth, is the greatest zone depth of the blocks crossed by the ranges of
   *global* candidates, and only on the speed path: the size path (cold 0x102d07f9) never records it, so under /O1 / /Os
   no int global is moved into list 2. ncolsim's `max_zone_depth` took every block and ignored speed (fixed; the same
@@ -598,7 +601,11 @@ bytes, nothing branches inside (hookchk); the export's `separate` entries get `k
 **Each switch's own case labels** (`swcase`; `swlive` in the IL's liveness, 12.6) **[I, measured]**: a LABEL tuple's
 word 9 (+0x24) is set for the labels a switch reaches (inflate 29 against the 28 labels no branch names, which missed
 one that a goto also names: inflate t1992's kept piece [116, 122] needed it); with two switches in a function (tok.c's
-expr) each gets the labels after it up to the next. In NColBestCoverage's flow graph it also closes the cluster of
+expr) each gets the labels after it up to the next. On 19.38 that normalized word 9 is an offset/line value (values
+> 1), not the boolean flag; applying the 17.00 rule made every label a switch successor and broke `vm_run`'s clusters
+(replay 1635 / 1639). The rule is therefore used only when every LABEL word 9 is 0 or 1; otherwise `il_blocks` uses
+the branch-unnamed labels (as with `swcase` off). With that and the cursor/swcase fixes, 19.38 replay is
+**1639 / 1639 int + 90 / 90 xmm**. In NColBestCoverage's flow graph it also closes the cluster of
 inflateBack in_desc$1 (block 133): NColBestCoverage on zlib, every candidate's first call, winner **88 / 88** (72),
 scores 87 / 88 (31), registers 1252 / 1253; on our sources winners 36 / 36. Left: inflateBack out_desc$1's rdi (the
 trace has no cluster, the model one of score 0).
@@ -1316,7 +1323,12 @@ source**, so a load through the candidate counts, or an lea whose source is a me
 NColAddToPreferences 0x100691f0 takes a REG operand only, a physreg as it is, a candidate by the register of its region
 covering the tuple, adds it only if its **register number** is in the useable BV (a dword partner's ecx is not in a qword
 candidate's set; an fxmm0l not in a float's), and never twice: a register already in the list keeps its place (the list is
-modelled as the sequence of head / tail calls). zlib **3187 / 3189** (3042 fitted); the two left: deflateCopy ss$1 (a
+modelled as the sequence of head / tail calls). **19.38:** the same routine at `0x10226b8b` walks the register's alias
+chain and takes the alias whose number is in the candidate's useable width/bank (`cl` for a dword candidate gives
+`ecx`; a dword partner `ebx` for a qword candidate gives `rbx`), so `il_pref_sources_read` resolves the candidate's
+type/bank when the export's `c2` is 19.38; 17.00/19.29 keep the operand's own number. 19.38 also names its scalar
+float copy opcode `movsd` (17.00's `movsdx`), which is now accepted as a copy by `_copy_op`; IL-only xmm replay is
+**90 / 90** on the 15-source corpus. zlib **3187 / 3189** (3042 fitted); the two left: deflateCopy ss$1 (a
 load's destination whose region covering the tuple has no register) and inflate_table mask$1 (a partner renamed by the
 coalescing). Replay +16, sim +16. The xmm last-use copy (`movsd fxmm0l <- x`) is what the fitted rule missed in fp.cpp.
 

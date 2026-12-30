@@ -124,6 +124,7 @@ def load(paths):
             set_arch("x86" if x86 else "x64")
         for f in d["functions"]:
             f["file"] = p
+            f["c2"] = d.get("c2")
             if x86:
                 x86_record(f)
             out.append(f)
@@ -240,25 +241,36 @@ def prio(c, st):
     block from the range's first to its last: k appearances of the range in it give ((maxLive+4) - live) * k * 8,
     none -live; each shifted by 2 * zone depth when optimizing for speed; a hole between two ranges inside one block
     costs that block's -live once more (measured: 1044 of 1053 globals of zlib exact; the rest have an appearance
-    listed twice for one tuple). Local (first and last tuple in one block): nTuples - length."""
-    if not c.get("ranges") or st is None:
+    listed twice for one tuple). Local (first and last tuple in one block): nTuples - length.
+    Modern builds' exports carry `prio_input`: the lifetime's first/last/apps/ranges as they were at
+    NColPrioritizeCandidates' loop (before NColProcessCandidate can extend a lifetime's use list)."""
+    pi = c.get("prio_input") or c
+    if not pi.get("ranges") or st is None:
         return None
     blk = lambda t: blockof(st, t)
-    if blk(c["first"]) is None or blk(c["last"]) is None:
+    if blk(pi["first"]) is None or blk(pi["last"]) is None:
         return None
-    if blk(c["first"]) == blk(c["last"]):
-        return st["ntup"] - (c["last"] - c["first"])
+    if blk(pi["first"]) == blk(pi["last"]):
+        return st["ntup"] - (pi["last"] - pi["first"])
     sh = lambda b: 2 * depth(st, b) if st["speed"] else 0
     live = lambda b: st["live"][b] if b < len(st["live"]) else 0
-    total, rg = 0, c["ranges"]
-    for i, (lo, hi) in enumerate(rg):
-        if blk(lo) is None or blk(hi) is None:
+    total, rg = 0, pi["ranges"]
+    apps, cur = pi.get("apps") or [], 0
+    for lo, hi in rg:
+        b0, b1 = blk(lo), blk(hi)
+        if b0 is None or b1 is None:
             return None
-        for b in range(blk(lo), blk(hi) + 1):
-            k = sum(1 for a in c["apps"] if blk(a) == b and lo <= a <= hi)
-            total += (((st["maxlive"] + 4) - live(b)) * k * 8 << sh(b)) if k else -(live(b) << sh(b))
-        if i + 1 < len(rg) and blk(hi) == blk(rg[i + 1][0]):
-            total -= live(blk(hi)) << sh(blk(hi))
+        for b in range(b0, b1 + 1):
+            # one appearance cursor, as the binary's walk (NColPrioritizeCandidates): it is not reset per range and
+            # does not test the range bounds; a block counts the consecutive list nodes in it, else -live
+            if cur < len(apps) and blk(apps[cur]) == b:
+                k = 0
+                while cur < len(apps) and blk(apps[cur]) == b:
+                    k += 1
+                    cur += 1
+                total += (((st["maxlive"] + 4) - live(b)) * k * 8 << sh(b))
+            else:
+                total -= live(b) << sh(b)
     return total
 
 
@@ -632,7 +644,9 @@ def _bc_ctx(f):
         tups = il_parse(f["il"])
         blocks = il_blocks(tups)
         n = len(blocks)
-        if sw:                                    # `swcase`: a switch reaches the blocks whose LABEL tuple has word
+        lw = [t["words"][9] for b in blocks for t in b["tups"]   # the boolean case-label flag is at word 9 (+0x24)
+              if t["kind"] == "L" and len(t["words"]) > 9]       # in 17.00/19.29; 19.38 has an offset there
+        if sw and not any(x > 1 for x in lw):     # `swcase`: a switch reaches the blocks whose LABEL tuple has word
             cl = [i for i, b in enumerate(blocks)  # 9 (+0x24) set, the case labels [I: a superset of il_blocks'
                   if any(t["kind"] == "L" and len(t["words"]) > 9 and t["words"][9] for t in b["tups"])]  # unnamed
             sws = [i for i, b in enumerate(blocks)  # labels: inflate's 29 against 28, inflateBack's 6 / 5], each
@@ -2216,7 +2230,7 @@ def edited_prio(f, edits):
                 if not inb:
                     sys.exit("whatif: %s has no appearance left in block %d" % (v, b))
                 apps.remove(inb[-1])
-        c["apps"] = apps
+        c["apps"] = sorted(apps)              # appearance lists are kept in tuple order (NColPrioritizeCandidates' walk)
         out[c["name"]] = prio(c, st)
     return out
 
@@ -2366,6 +2380,8 @@ def trace_hooks():
         return hk
     if cfg:                               # 19.29 / 19.38: the build table's own PRE / REGSET / PERFUNC probes
         hk += [cfg["pre_hook"], cfg["regset_hook"], cfg["perfunc_hook"]]
+        if cfg.get("prio_hook"):
+            hk.append(cfg["prio_hook"])
         return hk
     hk.append(c2ncol.PRE_HOOK)            # 17.00 x64
     if len(hk) == c2ncol.REGSET:          # the calls' clobber sets and NColMdPerFuncInit's inputs (frame score,
@@ -2426,8 +2442,11 @@ class NRun:
     def __init__(self, src, func, cl, keep):
         import os, re, c2trace, c2ncol, tsweep
         hk = trace_hooks()
+        cfg = c2ncol.ncol_cfg()
+        pk = len(hk) - 1 if cfg and cfg.get("prio_hook") else None
         _, _, rc, out, text = c2trace.run_trace(src, hk, cl or ["/O2"], keep=keep, quiet=True, func=func)
-        fns = [f for f in c2ncol.parse_all(text) if f["cands"] and c2trace.func_match(func, f["func"] or "")]
+        fns = [f for f in c2ncol.parse_all(text, prio_kind=pk)
+               if f["cands"] and c2trace.func_match(func, f["func"] or "")]
         if c2ncol.REGSET_HOOK in hk:
             for f in fns:                     # the REGSET probe ran: a function without an event has no such leaf
                 f.setdefault("regsets", [])
@@ -3372,7 +3391,12 @@ def il_blocks(tups, swcase=False):
                 refd.add(t["srcw"][0][9])
     cases = sorted({i for w, i in lab.items() if w not in refd})
     if swcase:                    # `swlive`: each switch reaches the case labels (LABEL word 9) after it, up to the
-        cl = [i for i, b in enumerate(blocks)   # next switch (_bc_ctx's `swcase`)
+        lw = [t["words"][9] for b in blocks for t in b["tups"]   # next switch (_bc_ctx's `swcase`); only when that
+              if t["kind"] == "L" and len(t["words"]) > 9]       # word is the boolean flag (19.38: offset/line there)
+        if any(x > 1 for x in lw):
+            swcase = False
+    if swcase:
+        cl = [i for i, b in enumerate(blocks)
               if any(t["kind"] == "L" and len(t["words"]) > 9 and t["words"][9] for t in b["tups"])]
         sws = [i for i, b in enumerate(blocks) if any(t["kind"] == "I" and t["op"] == "OPSWITCH" for t in b["tups"])]
     for i, b in enumerate(blocks):
@@ -3642,12 +3666,17 @@ def il_state(f, use=("apps", "ranges", "live", "depth", "blk")):
     for c in g["cands"]:
         y = _ilcand(x, c)
         if y is None or not y["ranges"]:
+            c.pop("prio_input", None)
             continue
         if "apps" in use:
             c["apps"] = y["apps"]
         if "ranges" in use:
             c["ranges"] = [tuple(r) for r in y["ranges"]]
             c["first"], c["last"] = y["first"], y["last"]
+        # prio_input is the prioritization-time view (modern exports carry the traced one): keep it IL-derived too
+        if "apps" in use or "ranges" in use:
+            c["prio_input"] = dict(first=y["first"], last=y["last"], apps=list(c["apps"]),
+                                   ranges=[tuple(r) for r in c["ranges"]])
     return g
 
 
@@ -3921,7 +3950,7 @@ def bucket_edit(f, lists, e):
 PREF_WINDOW = 15      # NColPrioritizeCandidates clips the window of a copy to / from a physreg to 15 tuples
 
 
-COPY_OPS = ("mov", "movaps", "movapd", "movdqa", "movdqu", "movsdx", "movss")   # NColMdIsCopyInstr (movsd / movss:
+COPY_OPS = ("mov", "movaps", "movapd", "movdqa", "movdqu", "movsdx", "movsd", "movss")   # NColMdIsCopyInstr (movsd / movss:
                                                                                  # scalar float types only)
 
 
@@ -4010,14 +4039,14 @@ def _useable_nums(c):
     return {u[0] + i for i in range(64) if m >> i & 1}
 
 
-def il_pref_sources(tups, x, read=False, folded_uses=False):
+def il_pref_sources(tups, x, read=False, folded_uses=False, alias_width=False):
     """The region preference lists before they are resolved: read=True the rules as read (il_pref_sources_read,
     il_model_state's `prefread`), else the earlier fitted rule (il_pref_sources_fit: PREF_LOADS / PREF_WHOLE /
-    PREF_LEA)."""
-    return il_pref_sources_read(tups, x, folded_uses) if read else il_pref_sources_fit(tups, x)
+    PREF_LEA). alias_width: 19.38's NColAddToPreferences walks the register's aliases to the candidate's useable bank. """
+    return il_pref_sources_read(tups, x, folded_uses, alias_width) if read else il_pref_sources_fit(tups, x)
 
 
-def il_pref_sources_read(tups, x, folded_uses=False):
+def il_pref_sources_read(tups, x, folded_uses=False, alias_width=False):
     """{root: [(tuple, (kind, partner, n))]}: NColDeterminePhysregUseable's preference list before it is resolved
     (0x10068eb8..) [C]. At the *last use* (the last node of the use list): if the tuple is a copy (NColMdIsCopyInstr:
     mov, movapd / movaps, movdqa / movdqu and their v-forms by opcode; movsd / movss / vmovsd / vmovss of a scalar float
@@ -4034,21 +4063,26 @@ def il_pref_sources_read(tups, x, folded_uses=False):
     regs = _regnames()
     out = {}
 
-    def leaf(t, side, i):
+    def leaf(t, side, i, cty=None):
         q = _leaf_reg(t, side, i)
         if not q:
             return None
         if q[0] == "phys":
             ops = t["dst"] if side == "d" else t["src"]
             ph = _regleaf(ops[i])[1]
+            if alias_width and cty is not None:
+                # 19.38 NColAddToPreferences walks the register's aliases and takes the one in the candidate's
+                # useable BV (cl for a dword candidate -> ecx); 17.00 tests the operand's own number only
+                n = _reg_number(q[1], cty)
+                return ("phys", q[1], n if n is not None else regs.get(ph))
             return ("phys", q[1], regs.get(ph))
-        return ("cand", q[1], ty.get(q[1]))
+        return ("cand", q[1], cty if (alias_width and cty is not None) else ty.get(q[1]))
 
     def copy(t):
         if t["kind"] != "I" or t["op"] not in COPY_OPS + ("vmovapd", "vmovaps", "vmovdqa", "vmovdqu", "vmovsd",
                                                           "vmovss"):
             return False
-        if t["op"] in ("movsdx", "movss", "vmovsd", "vmovss"):
+        if t["op"] in ("movsdx", "movsd", "movss", "vmovsd", "vmovss"):
             w = t.get("words") or []
             return len(w) > 4 and (w[4] & 0x1f000) == 0x5000
         return True
@@ -4065,19 +4099,19 @@ def il_pref_sources_read(tups, x, folded_uses=False):
             n = max(uses)
             t = by[n]
             if (copy(t) or t["kind"] == "I" and t["op"] == "lea" and memsrc(t)) and t["dst"]:
-                q = leaf(t, "d", 0)
+                q = leaf(t, "d", 0, ty.get(r))
                 if q and q[1] != r:
                     lst.append((n, q, "tail"))
         for n in defs:
             t = by[n]
             if copy(t):
-                q = leaf(t, "s", 0) if t["src"] else None
+                q = leaf(t, "s", 0, ty.get(r)) if t["src"] else None
                 if q and q[1] != r:
                     lst.append((n, q, "head"))
             elif t["kind"] == "I" and t["op"] == "lea" and memsrc(t):
                 # 0x4fe [base+disp]: the base (+0x30); 0x501 [index*scale+disp]: the index (+0x34); either is the
                 # memory leaf's only register leaf, the next source (0x4ff base+index and 0x500 give none)
-                q = leaf(t, "s", 1) if len(t["src"]) > 1 else None
+                q = leaf(t, "s", 1, ty.get(r)) if len(t["src"]) > 1 else None
                 if q and q[1] != r:
                     lst.append((n, q, "tail"))
         if lst:
@@ -4709,7 +4743,7 @@ def _copy_op(t):
     movsd / movss / vmovsd / vmovss of a scalar float tuple type), whatever the operands."""
     if t["kind"] != "I" or t["op"] not in COPY_OPS + ("vmovapd", "vmovaps", "vmovdqa", "vmovdqu", "vmovsd", "vmovss"):
         return False
-    if t["op"] in ("movsdx", "movss", "vmovsd", "vmovss"):
+    if t["op"] in ("movsdx", "movsd", "movss", "vmovsd", "vmovss"):
         w = t.get("words") or []
         return len(w) > 4 and (w[4] & 0x1f000) == 0x5000
     return True
@@ -5098,7 +5132,7 @@ def _foldable_def(d):
     ty = (d.get("words") or [0] * 5)[4] if len(d.get("words") or []) > 4 else 0
     if d["op"] == "lea":
         return d["srck"][:1] == [5] and (ty & 0xfff) == 8
-    if d["op"] in ("mov", "movapd", "movaps", "movdqa") or d["op"] in ("movsdx", "movss") and (ty & 0xfff) < 0x10:
+    if d["op"] in ("mov", "movapd", "movaps", "movdqa") or d["op"] in ("movsdx", "movsd", "movss") and (ty & 0xfff) < 0x10:
         return d["srck"][:1] != [1]
     return False
 
@@ -5493,6 +5527,8 @@ def il_model_state(f, use=IL_USE + IL_MODEL):
             if v and v["apps"] and v["ranges"]:
                 c["apps"], c["ranges"] = list(v["apps"]), [tuple(q) for q in v["ranges"]]
                 c["first"], c["last"] = v["ranges"][0][0], v["ranges"][-1][1]
+                c["prio_input"] = dict(first=c["first"], last=c["last"], apps=list(c["apps"]),
+                                       ranges=[tuple(q) for q in c["ranges"]])
     no_adjust = uses_fp if "fpflag" in use or "fpread" in use else il_has_try(tups)
     xf = base                                   # the lists as NColor holds them when the candidate is processed
     folding = "foldcost" in use or "addrfold" in use or "loadfold" in use
@@ -5537,7 +5573,8 @@ def _il_relist(g, tups, x, base, xf, use, folding, pre=None):
     rebuilds start from them)."""
     st = g["state"]
     if "prefs" in use:
-        src = il_pref_sources(tups, xf, read="prefread" in use, folded_uses="foldcost" in use)
+        aw = str(g.get("c2") or "").startswith("19.38")   # 19.38 alias-width preference resolution (see il_pref_sources)
+        src = il_pref_sources(tups, xf, read="prefread" in use, folded_uses="foldcost" in use, alias_width=aw)
         if isinstance(g.get("prefs_src"), dict) and pre is not None:   # simulate's prefs_of holds the dict
             g["prefs_src"].clear()
             g["prefs_src"].update(src)

@@ -270,10 +270,15 @@ pub fn il_blocks(tups: &[Tup], swcase: bool) -> R<Vec<Block>> {
     let cases: Vec<usize> = lab.iter().filter(|(w, _)| !refd.contains(*w)).map(|(_, i)| *i).collect::<BTreeSet<_>>().into_iter().collect();
     let (mut cl, mut sws) = (vec![], vec![]);
     if swcase {
-        cl = blocks.iter().enumerate().filter(|(_, b)| b.tups.iter().any(|&k| tups[k].kind == "L" && tups[k].words().len() > 9 && tups[k].words()[9] != 0))
-            .map(|(i, _)| i).collect();
-        sws = blocks.iter().enumerate().filter(|(_, b)| b.tups.iter().any(|&k| tups[k].kind == "I" && tups[k].op == "OPSWITCH"))
-            .map(|(i, _)| i).collect();
+        let bad = blocks.iter().any(|b| b.tups.iter().any(|&k| {
+            tups[k].kind == "L" && tups[k].words().len() > 9 && tups[k].words()[9] > 1
+        }));
+        if !bad {
+            cl = blocks.iter().enumerate().filter(|(_, b)| b.tups.iter().any(|&k| tups[k].kind == "L" && tups[k].words().len() > 9 && tups[k].words()[9] != 0))
+                .map(|(i, _)| i).collect();
+            sws = blocks.iter().enumerate().filter(|(_, b)| b.tups.iter().any(|&k| tups[k].kind == "I" && tups[k].op == "OPSWITCH"))
+                .map(|(i, _)| i).collect();
+        }
     }
     let nb = blocks.len();
     for i in 0..nb {
@@ -438,7 +443,10 @@ pub struct Bc {
 pub fn bc_ctx(tups: &[Tup], sw: bool) -> R<Bc> {
     let mut blocks = il_blocks(tups, false)?;
     let n = blocks.len();
-    if sw {
+    let bad = blocks.iter().any(|b| b.tups.iter().any(|&k| {
+        tups[k].kind == "L" && tups[k].words().len() > 9 && tups[k].words()[9] > 1
+    }));
+    if sw && !bad {
         let cl: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| b.tups.iter().any(|&k| tups[k].kind == "L" && tups[k].words().len() > 9 && tups[k].words()[9] != 0))
             .map(|(i, _)| i).collect();
         let sws: Vec<usize> = blocks.iter().enumerate().filter(|(_, b)| b.tups.iter().any(|&k| tups[k].kind == "I" && tups[k].op == "OPSWITCH"))

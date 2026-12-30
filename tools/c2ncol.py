@@ -309,7 +309,7 @@ def parse(text):
     return f["cands"], f["given"], f["state"]
 
 
-def parse_all(text, fn_flags=False, absent0=None):
+def parse_all(text, fn_flags=False, absent0=None, prio_kind=None):
     """Events -> one record per NColor run: {func, cands, given, state} (state and per-candidate apps / ranges /
     avail only with --why / --export). c2 17.00 compiles functions on worker threads: the log's "# thread N" lines
     say whose events follow, and each thread has its own current function and candidate. absent0: the first kind
@@ -322,6 +322,7 @@ def parse_all(text, fn_flags=False, absent0=None):
     c2base = 0x10000000 # relocated c2.dll image base from `# c2trace base <hex>` (for static-global RVAs)
     ilrec = {}          # thread -> the record whose STATE event the following T lines (--il) belong to
     pend = {}           # thread -> the phase-3 (pre-NColor) data of the function whose FN event follows
+    priopend = {}       # thread -> {L pointer: priority-time first/last/apps/ranges} (NColPrioritizeCandidates)
 
     def fn_of(t):
         c = ctx.setdefault(t, {"fn": None, "cur": None})
@@ -379,9 +380,21 @@ def parse_all(text, fn_flags=False, absent0=None):
                 c["fn"]["fflags"] = _translate_func_flag_word(hx(v[-1]), "e4")
             c["cur"] = None
             fns.append(c["fn"])
+            priopend[th] = {}
             continue
         c = fn_of(th)
         rec, cur = c["fn"], c["cur"]
+        if prio_kind is not None and kind == prio_kind:
+            g = lambda x: hx(x) if x not in ("?", "") else None
+            if len(v) >= 5:
+                lp = g(v[0])
+                rg = arr(v[4]) if v[4].startswith("[") else []
+                if lp is not None:
+                    priopend.setdefault(th, {})[lp] = dict(
+                        first=g(v[1]), last=g(v[2]),
+                        apps=arr(v[3]) if v[3].startswith("[") else [],
+                        ranges=[(rg[2 * k], rg[2 * k + 1]) for k in range(len(rg) // 2)])
+            continue
         if kind == PRE:
             ilrec[th] = (rec, "il_pre")    # --il: the IL before NColSubsumption (T lines follow)
             continue
@@ -453,6 +466,10 @@ def parse_all(text, fn_flags=False, absent0=None):
                         cur["index"] = (g(v[12]) - g(v[13])) // (cfg["l_stride"] if cfg else 0x5c)
                     if len(v) > 14 and g(v[14]) is not None:
                         cur["sym"] = g(v[14])
+            if len(v) > 12 and v[12] not in ("?", ""):
+                pd = (priopend.get(th) or {}).get(hx(v[12]))
+                if pd:
+                    cur["prio_input"] = pd
             rec["cands"].append(cur)
             c["cur"] = cur
         elif kind == PREF and cur is not None:
@@ -526,22 +543,30 @@ def parse_all(text, fn_flags=False, absent0=None):
 def prio_terms(c, st):
     """The global-priority formula of NColPrioritizeCandidates (docs/c2/ncolor.md 2) from the traced liveness:
     [(block, appearances, term)], total. None when the candidate is local or the state is missing."""
-    if not st or not c.get("ranges"):
+    pi = c.get("prio_input") or c
+    if not st or not pi.get("ranges"):
         return None
     blk = lambda t: st["blk"][t] if t < len(st["blk"]) else None
-    if blk(c["first"]) is not None and blk(c["first"]) == blk(c["last"]):
+    if blk(pi["first"]) is not None and blk(pi["first"]) == blk(pi["last"]):
         return None
     depth = lambda b: st["info"][b * 13 + 11] if (b * 13 + 11) < len(st["info"]) else 0
     terms, total = [], 0
-    for lo, hi in c["ranges"]:
+    apps, cur = pi.get("apps") or [], 0
+    for lo, hi in pi["ranges"]:
         b0, b1 = blk(lo), blk(hi)
         if b0 is None or b1 is None:
             return None
         for b in range(b0, b1 + 1):
-            k = sum(1 for a in c.get("apps", []) if blk(a) == b)
             sh = 2 * depth(b) if st["speed"] else 0
             live = st["live"][b] if b < len(st["live"]) else 0
-            t = (((st["maxlive"] + 4) - live) * k * 8 << sh) if k else -(live << sh)
+            if cur < len(apps) and blk(apps[cur]) == b:
+                k = 0
+                while cur < len(apps) and blk(apps[cur]) == b:
+                    k += 1
+                    cur += 1
+                t = ((st["maxlive"] + 4) - live) * k * 8 << sh
+            else:
+                k, t = 0, -(live << sh)
             terms.append((b, k, live, depth(b), t))
             total += t
     return terms, total
@@ -734,7 +759,8 @@ def report(cands, given, state=None, absent=None):
         if state is not None and "apps" in c:
             pt = prio_terms(c, state)
             if pt is None:
-                out.append("       local: prio = %d tuples - length %d" % (state["ntup"], c["last"] - c["first"]))
+                pi = c.get("prio_input") or c
+                out.append("       local: prio = %d tuples - length %d" % (state["ntup"], pi["last"] - pi["first"]))
             else:
                 out.append("       global: " + "  ".join(
                     "B%d:%s%+d" % (b, "%dx(%d-%d)" % (k, state["maxlive"] + 4, live) if k else "live%d" % live, t)
@@ -797,6 +823,7 @@ def main(argv):
                  "on 17.00-x86 --why, --export and --export --il work")
     hk = list(hooks())
     absent0 = None
+    prio_kind = None
     if a.why or a.export or a.absent:
         cfg = ncol_cfg()
         hk[CAND] += "," + ",".join(why_specs())
@@ -820,6 +847,9 @@ def main(argv):
                            cfg["minkept_hook"], cfg["minrest_hook"]]
                 if a.dpa:
                     hk += cfg["dpa_hooks"]
+                if cfg.get("prio_hook"):
+                    prio_kind = len(hk)
+                    hk.append(cfg["prio_hook"])
             else:
                 hk.append(PRE_HOOK)
                 hk.append(REGSET_HOOK)
@@ -828,6 +858,9 @@ def main(argv):
                     hk += [COVREG_HOOK, COVBEST_HOOK, SEPARATE_HOOK, MINKEPT_HOOK, MINREST_HOOK]
                 if a.dpa:
                     hk += DPA_HOOKS
+        if cfg and cfg.get("prio_hook") and prio_kind is None:
+            prio_kind = len(hk)
+            hk.append(cfg["prio_hook"])
         if a.absent:                       # T25: the leaf walk, the enregister-test passes, the candidate
             ah = absent_hooks()            # stores, and the pre-GlobalOptimize IL — appended last (after
             if ah is None:                 # the --il/--cov/--dpa hooks, whose kind indexes are constants)
@@ -852,7 +885,7 @@ def main(argv):
         return 0
     if a.export:
         import json
-        fns = [f for f in parse_all(text, fn_flags=a.il, absent0=absent0) if f["cands"]]
+        fns = [f for f in parse_all(text, fn_flags=a.il, absent0=absent0, prio_kind=prio_kind) if f["cands"]]
         if a.il:
             if is_modern_x64():
                 import ncolil
@@ -870,7 +903,7 @@ def main(argv):
         json.dump(dict(c2=c2build.name(), src=os.path.basename(a.src), functions=fns), open(a.export, "w"))
         print("%d functions, %d candidates -> %s" % (len(fns), sum(len(f["cands"]) for f in fns), a.export))
         return 0
-    fns = parse_all(text, absent0=absent0)
+    fns = parse_all(text, absent0=absent0, prio_kind=prio_kind)
     if not fns:
         sys.exit("c2ncol: no NColor events for %s (wrong --func, or the function was not optimized)" % a.func)
     f = fns[-1] if len(fns) > 1 and not fns[0]["cands"] else fns[0]

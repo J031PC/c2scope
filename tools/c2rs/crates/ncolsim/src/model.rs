@@ -121,11 +121,15 @@ fn blk_req(f: &Rec, t: i64) -> i64 {
 /// ncolsim.prio
 pub fn prio(c: &Cand, st: Option<&State>) -> Option<i64> {
     let st = st?;
-    if c.ranges.is_empty() {
+    let (ranges, first, last, apps) = match &c.prio_input {
+        Some(pi) => (&pi.ranges, pi.first, pi.last, pi.apps.as_slice()),
+        None => (&c.ranges, c.first, c.last, c.apps.as_slice()),
+    };
+    if ranges.is_empty() {
         return None;
     }
     let te = || crate::die("TypeError: '<=' not supported between instances of 'int' and 'NoneType'");
-    let (cf, cl) = (c.first.unwrap_or_else(te), c.last.unwrap_or_else(te));
+    let (cf, cl) = (first.unwrap_or_else(te), last.unwrap_or_else(te));
     let (bf, bl) = (blockof(st, cf)?, blockof(st, cl)?);
     if bf == bl {
         return Some(st.ntup - (cl - cf));
@@ -133,16 +137,20 @@ pub fn prio(c: &Cand, st: Option<&State>) -> Option<i64> {
     let sh = |b: i64| if st.speed { 2 * depth(st, b) } else { 0 };
     let live = |b: i64| if b < st.live.len() as i64 { pyget(&st.live, b).unwrap_or(0) } else { 0 };
     let mut total = 0i64;
-    let rg = &c.ranges;
-    for (i, &(lo, hi)) in rg.iter().enumerate() {
+    let mut cur = 0usize;
+    for &(lo, hi) in ranges.iter() {
         let (bl, bh) = (blockof(st, lo)?, blockof(st, hi)?);
         for b in bl..=bh {
-            let k = c.apps.iter().filter(|&&a| blockof(st, a) == Some(b) && lo <= a && a <= hi).count() as i64;
-            total += if k != 0 { (((st.maxlive + 4) - live(b)) * k * 8) << sh(b) } else { -(live(b) << sh(b)) };
-        }
-        if i + 1 < rg.len() && blockof(st, hi) == blockof(st, rg[i + 1].0) {
-            let b = blockof(st, hi).unwrap();
-            total -= live(b) << sh(b);
+            if cur < apps.len() && blockof(st, apps[cur]) == Some(b) {
+                let mut k = 0i64;
+                while cur < apps.len() && blockof(st, apps[cur]) == Some(b) {
+                    k += 1;
+                    cur += 1;
+                }
+                total += (((st.maxlive + 4) - live(b)) * k * 8) << sh(b);
+            } else {
+                total -= live(b) << sh(b);
+            }
         }
     }
     Some(total)
