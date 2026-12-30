@@ -6229,6 +6229,37 @@ def c2force_x64_1938_tests():
 c2force_x64_1938_tests()
 
 
+def calleevis_tests():
+    """tools/calleevis.py (docs/c2/calleevis.md): tests/data/calleevis/base.cpp against orig.cpp's own compile, where
+    S::get has a body: the stand-in for get gives the original's code, the one for peek changes nothing."""
+    if X64 or ARCH:
+        return
+    d = tempfile.mkdtemp(prefix="calleevis_")
+    D = os.path.join(HERE, "tests", "data", "calleevis")
+    asm = os.path.join(d, "orig.asm")
+    subprocess.run([sys.executable, os.path.join(HERE, "tools", "msvc.py"), "cl", "/nologo", "/c", "/O2", "/TP", "/FAsc",
+                    "/Fa" + asm, "/Fo" + os.path.join(d, "orig.obj"), os.path.join(D, "orig.cpp")], capture_output=True, cwd=HERE)
+    import tsweep
+    lst = tsweep.listing_instrs(asm, "?f@@YAHPAUS@@H@Z")
+    with open(os.path.join(d, "orig.s"), "w") as f:
+        f.writelines("+0x%x  %s  %s\n" % (a_, mn, ops) for a_, (mn, ops) in zip(lst.addrs, tsweep.cs_text(lst)))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "calleevis.py"), os.path.join(D, "base.cpp"), "--func",
+                        "?f@@YAHPAUS@@H@Z", "--asm-vs", os.path.join(d, "orig.s"), "--", "/TP"], capture_output=True,
+                       text=True, cwd=HERE)
+    if VERBOSE:
+        print(r.stdout[-2000:], r.stderr[-1000:])
+    rows = {m.group(3).strip(): (int(m.group(1)), int(m.group(2))) for m in re.finditer(
+        r"^ +(\d+) +(\d+) +\d+  (.*?)(?:  <- changes F)?$", r.stdout, re.M)}
+    base = re.search(r"rdiff (\d+), bdiff (\d+) against the original; 2 direct C\+\+ callees, 0 with a body", r.stdout)
+    check("calleevis: a stand-in body for S::get gives the original's code, one for S::peek nothing, both at once the same",
+          (bool(base) and int(base.group(2)) > 0, rows.get("S::get(int)"), rows.get("S::peek(void) const") == (
+              int(base.group(1)), int(base.group(2))) if base else None, rows.get("all 2 at once"),
+           "callee bodies matter here" in r.stdout), (True, (0, 0), True, (0, 0), True))
+
+
+calleevis_tests()
+
+
 def addrwhy17_tests():
     """addrwhy.py on cl 17.00 x64 (docs/c2/symkeys.md 14): tests/data/addr17/scaled.cpp (`[rax+rcx*8]`: NColor's local
     priority gives the loaded base rax first) and unscaled.cpp (`[rdi+rdx+0x10]`: the folded OPADD's sort, K25), each
