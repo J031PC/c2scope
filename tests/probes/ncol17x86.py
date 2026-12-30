@@ -53,7 +53,7 @@ def ncol17x86_offline_tests():
         skip("ncol17x86: zlib 1.2.1", "work/port1700/corpus_x86 not exported (docs/c2/ncolor.md 15)")
     else:
         check("ncol17x86: zlib 1.2.1 /O2 x86, order walk = traced register (int, single region)", _counts("replay", zl)[:1],
-              ["2077 of 2132"])
+              ["2101 of 2132"])
         check("ncol17x86: zlib 1.2.1 /O2 x86, the whole run from the traced start", _counts("sim", zl), ["2102 of 2132"])
     x64 = sorted(_glob.glob(os.path.join(HERE, "tests", "data", "ncol", "*.json")))
     _N.load(fx)

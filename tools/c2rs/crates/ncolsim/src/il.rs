@@ -438,6 +438,7 @@ pub struct Bc {
     pub inner: Vec<Option<usize>>,
     pub loops: Vec<BcLoop>,
     pub ldepth: Vec<i64>,
+    pub dom: Vec<HashSet<usize>>,
 }
 
 /// ncolsim._bc_ctx (sw: the walk has `swcase`)
@@ -490,6 +491,7 @@ pub fn bc_ctx(tups: &[Tup], sw: bool) -> R<Bc> {
         inner,
         loops: lps,
         ldepth: ldepth.iter().map(|d| (*d).min(5)).collect(),
+        dom,
     })
 }
 
@@ -1056,6 +1058,11 @@ fn can_recalc(d: &Tup, tk: &Key, lives: &Inputs, by: &[Tup]) -> R<bool> {
         }
     }
     Ok(true)
+}
+
+/// ncolsim._can_recalc for the definition tuple `d` of the candidate `sym` (NColSearchForRegionWithGap's cost-0 test)
+pub fn can_recalc_def(tups: &[Tup], x: &Inputs, d: &Tup, sym: i64) -> R<bool> {
+    can_recalc(d, &Key::Int(sym), x, tups)
 }
 
 const CONST_ALU: [&str; 10] = ["add", "sub", "and", "or", "xor", "adc", "sbb", "cmp", "test", "imul"];

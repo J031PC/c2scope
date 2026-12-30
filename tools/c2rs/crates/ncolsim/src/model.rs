@@ -86,8 +86,8 @@ pub fn walk_has(k: &str) -> bool {
     WALK.get().map(|w| w.iter().any(|x| x == k)).unwrap_or(false)
 }
 
-pub const WALK_FULL: [&str; 15] = ["extra", "cut", "extend", "r15b", "strict", "used", "cover", "bound", "pwlink", "minreg",
-    "swcase", "remainder", "uniq", "loadedmem", "improve"];
+pub const WALK_FULL: [&str; 17] = ["extra", "cut", "extend", "r15b", "strict", "used", "cover", "bound", "pwlink", "minreg",
+    "swcase", "remainder", "uniq", "loadedmem", "improve", "single", "regfold"];
 
 // --------------------------------------------------------------------------------------------- small pieces
 
@@ -2058,6 +2058,7 @@ pub fn cmd_replay(fns: &mut [Rec], show: usize, out: &mut String) -> i32 {
         let mut hidden = pw_hidden(st);
         let mut ghost = HashSet::new();
         let mut done: Done = IndexMap::new();
+        let mut cmap = search_cands(&cands);
         for ci in 0..cands.len() {
             let c = &mut cands[ci];
             if c.regions.is_empty() || c.ranges.is_empty() {
@@ -2070,12 +2071,33 @@ pub fn cmd_replay(fns: &mut [Rec], show: usize, out: &mut String) -> i32 {
             let got = alias(&c.regions[0].reg);
             if walk_has("loadedmem") {
                 drop_loaded_mem(f, c);
+                if let Some(m) = c.sym.and_then(|s| cmap.get_mut(&s)) { m.apps = c.apps.clone(); }
             }
             let mut extra = if walk_has("extra") { extra_avail(f, c, &mut av) } else { vec![] };
             if c.regions.len() == 1 && got.and_then(num).map(|n| av.has(n)).unwrap_or(false) {
                 let prefs: Vec<Option<&'static str>> = c.prefs0.iter().map(|n| regname(*n)).collect();
                 let (model, ex) = pick(f, c, st, &mut av, &pw, &prefs, Some(extra), Some(&done));
                 extra = ex;
+                let mut model = model;
+                let partial = |c: &Cand| matches!(c.covered.as_ref(), Some(v) if !v.is_empty());
+                if model.is_some() && partial(c) && walk_has("improve") && f.tm().is_some() {
+                    let keep = (av.clone(), done.clone());
+                    let imp = try_improve(f, c, st, &mut av, &mut done, &cmap);
+                    if imp.is_some() && imp == got {
+                        model = imp;                // the victim's window stays taken out of its region
+                    } else {
+                        if imp.is_some() { model = imp; }
+                        av = keep.0;
+                        done = keep.1;
+                    }
+                }
+                if model.is_some() && partial(c) && fold_benefits(f, c).is_some() {
+                    let keep = (av.clone(), done.clone());
+                    model = place_regions(f, c, st, &mut av, &pw, &prefs, &mut done, &cmap, model.unwrap(), c.covered.clone(),
+                                          c.covered_p.clone());      // the first region the fold tests keep
+                    av = keep.0;
+                    done = keep.1;
+                }
                 let k = kinds.get_mut(klass(c)).unwrap();
                 k.0 += 1;
                 k.1 += (model == got) as i64;
@@ -2101,6 +2123,11 @@ pub fn cmd_replay(fns: &mut [Rec], show: usize, out: &mut String) -> i32 {
                 }
             }
             let regs = c.regions.clone();
+            if c.separate.is_empty() && walk_has("minreg") && (regs.len() > 1 || matches!(c.covered.as_ref(), Some(v) if !v.is_empty()))
+                && replay_regions(f, c, st, &mut av, &pw, &mut done, &cmap, &extra) {
+                restore_extra(&mut av, &extra);     // the model's pieces, as the traced regions confirm them
+                continue;
+            }
             for r in &regs {
                 let g = alias(&r.reg);
                 if let Some(gn) = g.and_then(num).filter(|n| av.has(*n)) {
@@ -2110,6 +2137,20 @@ pub fn cmd_replay(fns: &mut [Rec], show: usize, out: &mut String) -> i32 {
                         let v: Vec<Rg> = c.ranges.iter().cloned().filter(|&(lo, hi)| lo <= r.last && r.first <= hi).collect();
                         if v.is_empty() { vec![(r.first, r.last)] } else { v }
                     };
+                    if mem_singleton(f, c, &rr) {
+                        continue;
+                    }
+                    for (vs, ent) in done.iter_mut() {      // a window the trace took from another candidate's region
+                        if *vs != c.sym {
+                            for e in ent.iter_mut() {
+                                if Some(e.0) == g && !intersect(&e.1, &rr).is_empty() {
+                                    let mut cur = e.1.clone();
+                                    cur.sort();
+                                    e.1 = subtract(&cur, &rr);
+                                }
+                            }
+                        }
+                    }
                     let nl = cut_of(f, c, av.get(gn), &rr);
                     av.set(gn, nl);
                     done.entry(c.sym).or_default().push((g.unwrap(), rr));
@@ -2180,8 +2221,8 @@ fn lousy_coverage(f: &Rec, c: &Cand, pieces_raw: &[(i64, i64, i64)], ctx: &il::B
     if best_d <= 0 { return None; }
     let lf = sp.get(&lo_b)?.0;
     let ll = sp.get(&hi_b)?.1;
-    let fst = c.first?;
-    let lst = c.last?;
+    let fst = c.ranges[0].0;
+    let lst = c.ranges[c.ranges.len() - 1].1;
     if fst > lf || lst < ll { return None; }
     let mut ps: Vec<(i64, i64, i64)> = filled.iter().map(|p| (p[0], p[1], p[5])).collect();
     ps.sort();
@@ -2274,11 +2315,82 @@ fn bspan(sp: &HashMap<i64, (i64, i64)>, b: Option<i64>) -> (Option<i64>, Option<
     }
 }
 
+/// ncolsim._reach_blocks: block -> the blocks reachable from it over one or more arcs
+fn reach_blocks(ctx: &il::Bc) -> Vec<HashSet<usize>> {
+    let n = ctx.succ.len();
+    (0..n).map(|b| {
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut stack: Vec<usize> = ctx.succ[b].clone();
+        while let Some(x) = stack.pop() {
+            if seen.insert(x) && x < n {
+                stack.extend(ctx.succ[x].iter().cloned());
+            }
+        }
+        seen
+    }).collect()
+}
+
+/// ncolsim._zone_chain: the hot zones around block b, innermost first, as (first block, last block)
+fn zone_chain(ctx: &il::Bc, b: Option<i64>) -> Vec<(i64, i64)> {
+    let mut out: Vec<(i64, i64)> = vec![];
+    let b = match b { Some(b) if b >= 0 && (b as usize) < ctx.loop_.len() => b as usize, _ => return out };
+    let l0 = match ctx.loop_[b] { Some(x) => x, None => return out };
+    out.push((l0.0 as i64, l0.1 as i64));
+    let mut k = ctx.inner[b];
+    let mut seen: HashSet<usize> = HashSet::new();
+    while let Some(kk) = k {
+        if kk >= ctx.loops.len() || seen.contains(&kk) { break; }
+        seen.insert(kk);
+        k = ctx.loops[kk].parent;
+        let pk = match k { Some(p) if p < ctx.loops.len() => p, _ => break };
+        let h = ctx.loops[pk].header;
+        let z = if h < ctx.loop_.len() { ctx.loop_[h] } else { None };
+        match z {
+            Some(x) if (x.0 as i64, x.1 as i64) != *out.last().unwrap() => out.push((x.0 as i64, x.1 as i64)),
+            _ => break,
+        }
+    }
+    out
+}
+
+/// the cost-0 path of gap_recalc_cost (a switch for experiments, as ncolsim.GAP_RECALC0)
+const GAP_RECALC0: bool = true;
+
+/// ncolsim._gap_recalc_cost: NColSearchForRegionWithGap's test of a victim that needs no spill
+fn gap_recalc_cost(f: &Rec, csym: Option<i64>, vsym: i64, vdefs: &[i64], done: &Done, gap_e: i64) -> Option<i64> {
+    if vdefs.len() != 1 { return None; }
+    let d = match f.tup(vdefs[0]) { Some(d) if d.kind == "I" => d, _ => return None };
+    if !d.srck.iter().any(|k| matches!(k, Some(1) | Some(2) | Some(6))) { return Some(-1); }
+    if !GAP_RECALC0 { return None; }
+    let x = f.inputs()?;
+    let tups = f.tm()?;
+    if !il::can_recalc_def(tups, x, d, vsym).unwrap_or(false) { return None; }
+    for (k, r) in d.srck.iter().zip(d.srcr.iter()) {
+        if *k != Some(1) { continue; }
+        if *r == csym { return None; }
+        let held = match done.get(r) { Some(h) if !h.is_empty() => h, _ => return None };
+        if !held.iter().any(|(_g, rr)| rr.iter().any(|&(lo, hi)| lo <= gap_e && gap_e <= hi)) { return None; }
+    }
+    Some(0)
+}
+
 /// ncolsim._search_gap (NColSearchForRegionWithGap)
-fn search_gap(f: &Rec, st: &State, done: &Done, begin: i64, end: i64, u: &HashSet<&'static str>,
+fn search_gap(f: &Rec, c: &Cand, st: &State, done: &Done, begin: i64, end: i64, u: &HashSet<&'static str>,
               ctx: &il::Bc, sp: &HashMap<i64, (i64, i64)>, cmap: &HashMap<i64, SearchCand>) -> Option<Gap> {
-    let tm = f.tm();
-    let pd = if tm.is_some() { Some(postdom_blocks(ctx)) } else { None };
+    f.tm()?;
+    let pd = postdom_blocks(ctx);
+    let reach = reach_blocks(ctx);
+    let bb = blockof(st, begin);
+    let ldep = |t: i64| -> i64 {
+        match blockof(st, t) { Some(b) if b >= 0 && (b as usize) < ctx.ldepth.len() => ctx.ldepth[b as usize], _ => 0 }
+    };
+    let (mut zs, mut ze) = (0i64, 0i64);
+    if let Some(&(a, b)) = zone_chain(ctx, bb).first() {
+        if let (Some(zf), Some(zl)) = (bspan(sp, Some(a)).0, bspan(sp, Some(b)).1) {
+            zs = zf;
+            ze = zl;
+        }
+    }
     let mut items: Vec<(i64, i64, Option<i64>)> = vec![];
     for &vsym in done.keys() {
         let s = match vsym { Some(s) => s, None => continue };
@@ -2286,11 +2398,12 @@ fn search_gap(f: &Rec, st: &State, done: &Done, begin: i64, end: i64, u: &HashSe
             items.push((vc.index, vc.first, vsym));
         }
     }
-    items.sort();
-    let mut best: Option<((i64, i64, i64), Gap)> = None;
+    items.sort_by_key(|x| (x.0, x.1));
+    let mut best: Option<Gap> = None;
+    let (mut bs, mut be, mut bcost) = (0i64, 0i64, 0x7fffffffi64);
     for (_idx, _fst, vsym) in items {
         let s = match vsym { Some(s) => s, None => continue };
-        let meta = cmap.get(&s)?;
+        let meta = match cmap.get(&s) { Some(m) => m, None => continue };
         let ents = match done.get(&vsym) {
             Some(x) if !x.is_empty() => x,
             _ => continue,
@@ -2299,128 +2412,161 @@ fn search_gap(f: &Rec, st: &State, done: &Done, begin: i64, end: i64, u: &HashSe
         let mut vapps = meta.apps.clone();
         vapps.sort();
         vapps.dedup();
-        let mut vdefs = ds.clone();
-        vdefs.sort();
-        vdefs.dedup();
-        for (vreg0, vranges0) in ents.iter() {
-            let vranges: Vec<Rg> = vranges0.clone();
+        let vdefs = ds.clone();
+        for (vreg0, vranges0) in ents.iter().rev() {
+            let mut vranges: Vec<Rg> = vranges0.clone();
+            vranges.sort();
             if vranges.is_empty() { continue; }
             let vreg = match alias(vreg0) { Some(x) if u.contains(x) => x, _ => continue };
-            if !vranges.iter().any(|&(lo, hi)| lo <= begin && end <= hi) { continue; }
-            if ds.iter().chain(us.iter()).any(|&t| begin <= t && t <= end) { continue; }
-            if blockof(st, begin) == blockof(st, end) && tm.is_some() {
-                if let Some(b) = blockof(st, begin) {
-                    if let Some(&(bf, bl)) = sp.get(&b) {
-                        let mut bad = false;
-                        for t in bf..=bl {
-                            if let Some(tu) = f.tup(t) {
-                                if tu.kind == "I" && phys_in(tu.src.iter()).contains(vreg) { bad = true; break; }
+            let ri = match vranges.iter().position(|&(lo, hi)| lo <= begin && end <= hi) { Some(i) => i, None => continue };
+            let (rlo, rhi) = (vranges[0].0, vranges[vranges.len() - 1].1);
+            if ds.iter().chain(us.iter()).any(|&t| rlo <= t && t <= rhi && begin <= t && t <= end) { continue; }
+            if bb == blockof(st, end)
+                && (begin..=end).any(|t| f.tup(t).map(|tu| tu.kind == "I" && phys_in(tu.src.iter()).contains(vreg)).unwrap_or(false)) {
+                continue;
+            }
+            let mut lo = vapps.iter().cloned().filter(|&a| a <= begin).last().map(|a| a + 1).unwrap_or(rlo);
+            let mut hi = vapps.iter().cloned().find(|&a| a > begin).map(|a| a - 1).unwrap_or(rhi);
+            for _k in 0..64 {
+                let lp = match blockof(st, lo) {
+                    Some(b0) if b0 >= 0 && (b0 as usize) < ctx.loop_.len() => ctx.loop_[b0 as usize],
+                    _ => None,
+                };
+                let lp = match lp { Some(x) => x, None => break };
+                match bspan(sp, Some(lp.1 as i64 + 1)).0 {
+                    Some(after) if after < begin => lo = after,
+                    _ => break,
+                }
+            }
+            let mut i = ri;
+            while vranges[i].1 < hi {
+                if i + 1 >= vranges.len() || vranges[i].1 + 1 != vranges[i + 1].0 {
+                    hi = vranges[i].1;
+                    break;
+                }
+                i += 1;
+            }
+            i = ri;
+            while vranges[i].0 > lo {
+                if i == 0 || vranges[i].0 - 1 != vranges[i - 1].1 {
+                    lo = vranges[i].0;
+                    break;
+                }
+                i -= 1;
+            }
+            let cost = match gap_recalc_cost(f, c.sym, s, &vdefs, done, hi) {
+                Some(x) => x,
+                None => {
+                    let mut cost = 0i64;
+                    for (k, &d) in vdefs.iter().enumerate() {
+                        let bd = match blockof(st, d) { Some(b) => b, None => continue };
+                        if Some(bd) == bb {
+                            if !(d < begin || ldep(d) != 0) { continue; }
+                        } else {
+                            match bb {
+                                Some(b) if bd >= 0 && (bd as usize) < reach.len() && b >= 0 && reach[bd as usize].contains(&(b as usize)) => {}
+                                _ => continue,
                             }
                         }
-                        if bad { continue; }
-                    }
-                }
-            }
-            let mut sorted_v = vranges.clone();
-            sorted_v.sort();
-            let mut merged: Vec<Rg> = vec![];
-            for (lo, hi) in sorted_v {
-                if let Some(last) = merged.last_mut() {
-                    if lo <= last.1 + 1 { last.1 = last.1.max(hi); continue; }
-                }
-                merged.push((lo, hi));
-            }
-            let run = match merged.iter().find(|&&(lo, hi)| lo <= begin && end <= hi) { Some(&x) => x, None => continue };
-            let prev: Vec<i64> = vapps.iter().cloned().filter(|&a| a <= begin).collect();
-            let lo0 = prev.last().map(|&a| a + 1).unwrap_or(run.0);
-            let nxt = vapps.iter().cloned().find(|&a| a > begin);
-            let hi0 = nxt.map(|a| a - 1).unwrap_or(run.1);
-            let lo = lo0.max(run.0);
-            let hi = hi0.min(run.1);
-            if lo > begin || hi < end { continue; }
-            let mut cost = 0i64;
-            if tm.is_some() {
-                for &d in &vdefs {
-                    if d > begin { continue; }
-                    let bd = blockof(st, d);
-                    let mut later = false;
-                    for &d2 in &vdefs {
-                        if d < d2 && d2 <= begin {
+                        let mut hid = false;
+                        for &d2 in &vdefs[k + 1..] {
+                            if d2 > begin { break; }
                             let b2 = blockof(st, d2);
-                            let post = match (pd.as_ref(), bd, b2) {
-                                (Some(p), Some(bdv), Some(b2v)) => (b2v as usize) < p.len() && p[b2v as usize].contains(&(bdv as usize)),
-                                _ => false,
+                            let post = match b2 {
+                                Some(b2v) => bd >= 0 && (bd as usize) < pd.len() && b2v >= 0 && pd[bd as usize].contains(&(b2v as usize)),
+                                None => false,
                             };
-                            if b2 == bd || post { later = true; break; }
+                            if b2 == Some(bd) || post {
+                                hid = true;
+                                break;
+                            }
                         }
+                        if !hid { cost += 1i64 << depth(st, bd); }
                     }
-                    if !later { cost += 1i64 << depth(st, bd.unwrap_or(0)); }
+                    cost
                 }
-            }
-            let mut zp = 0i64;
-            if let Some((lf_b, ll_b, _)) = loop_at(ctx, blockof(st, begin)) {
-                let zf = sp.get(&lf_b).map(|x| x.0);
-                let zl = sp.get(&ll_b).map(|x| x.1);
-                if let (Some(zf), Some(zl)) = (zf, zl) {
-                    if lo < zf && hi > zl { zp = 1; }
-                }
-            }
-            let score = (zp, -cost, hi - lo);
-            if best.as_ref().map(|(b, _)| score > *b).unwrap_or(true) {
-                best = Some((score, Gap { vsym, vreg, b: lo, e: hi }));
+            };
+            let covers = lo < zs && hi > ze;
+            let bcovers = be > ze && bs < zs;
+            let better = if covers && !bcovers { true } else if !covers && bcovers { false } else {
+                cost < bcost || (cost == bcost && hi - lo > be - bs)
+            };
+            if better {
+                bcost = cost;
+                bs = lo;
+                be = hi;
+                best = Some(Gap { vsym, vreg, b: lo, e: hi });
             }
         }
     }
-    best.map(|(_, g)| g)
+    best
 }
 
 /// ncolsim._adjust_window (NColAdjustWindow)
 fn adjust_window(st: &State, begin: i64, end: i64, gap_b: i64, gap_e: i64, ctx: &il::Bc,
                  sp: &HashMap<i64, (i64, i64)>) -> (i64, i64) {
-    let mut expanded = false;
-    let (mut lo, mut hi) = (begin, end);
-    if let Some((mut cf, mut cl, mut par)) = loop_at(ctx, blockof(st, begin)) {
-        let gb = blockof(st, gap_b);
-        let ge = blockof(st, gap_e);
-        if let (Some(gb), Some(ge)) = (gb, ge) {
-            loop {
-                if !(gb < cf && ge > cl) { break; }
-                let fb = cf - 1;
-                let lb = cl + 1;
-                let (_, lo_) = bspan(sp, Some(fb));
-                let (hi_, _) = bspan(sp, Some(lb));
-                if let Some(x) = lo_ { lo = x; }
-                if let Some(x) = hi_ { hi = x; }
-                if lo_.is_none() || hi_.is_none() { break; }
-                expanded = true;
-                match par.take() {
-                    Some((pf, pl)) => { cf = pf; cl = pl; }
-                    None => break,
+    let n = ctx.succ.len() as i64;
+    let (lower, limit) = match (blockof(st, gap_b), blockof(st, gap_e), blockof(st, begin)) {
+        (Some(a), Some(b), Some(_)) => (a, b),
+        _ => return (begin, end),
+    };
+    let pd = postdom_blocks(ctx);
+    let zone_of = |b: i64| -> Option<(usize, usize)> { if b >= 0 && (b as usize) < ctx.loop_.len() { ctx.loop_[b as usize] } else { None } };
+    let back = |b: i64| -> bool { ctx.succ[b as usize].iter().any(|&s| (s as i64) <= b) };
+    let chain = zone_chain(ctx, blockof(st, begin));
+    let (mut begin, mut end) = (begin, end);
+    for (a, b) in chain {
+        if lower >= a || limit <= b { break; }
+        match (bspan(sp, Some(a)).0, bspan(sp, Some(b + 1)).0) {
+            (Some(fa), Some(fb)) => {
+                begin = fa - 1;
+                end = fb;
+            }
+            _ => break,
+        }
+    }
+    let mut hi = blockof(st, end);
+    while let Some(h) = hi {
+        if !(h >= 0 && h < limit && h < n) { break; }
+        let hu = h as usize;
+        if ctx.succ[hu].iter().any(|&s| ctx.preds[s].len() > 1) || back(h) { break; }
+        let z = zone_of(h);
+        if let Some(zz) = z {
+            if !pd[hu].contains(&zz.1) { break; }
+        }
+        let mut j = h + 1;
+        while j <= limit && j < n {
+            if zone_of(j) == z {
+                if pd[hu].contains(&(j as usize)) {
+                    if ctx.dom[j as usize].contains(&hu) { break; }
+                } else if back(j) {
+                    j = limit + 1;
+                    break;
                 }
             }
+            j += 1;
         }
+        if j > limit || j >= n { break; }
+        hi = Some(j);
     }
-    if expanded {
-        let mut blo = blockof(st, lo);
-        if let Some(b0) = blo {
-            let mut b = b0;
-            while b > 0 {
-                if let Some(&(pf, pl)) = sp.get(&(b - 1)) {
-                    if pf >= gap_b && pl <= gap_e { b -= 1; blo = Some(b); } else { break; }
-                } else { break; }
-            }
+    let mut lo = blockof(st, begin);
+    while let Some(l) = lo {
+        if !(l > lower && l >= 0 && l < n) { break; }
+        let lu = l as usize;
+        if ctx.preds[lu].iter().any(|&p| ctx.succ[p].len() > 1) { break; }
+        let mut j = l - 1;
+        while j >= lower && j >= 0 && !(ctx.dom[lu].contains(&(j as usize)) && pd[j as usize].contains(&lu)) {
+            j -= 1;
         }
-        let (bf, _) = bspan(sp, blo);
-        if let Some(x) = bf { lo = x; }
-        let (_, bl) = bspan(sp, blockof(st, hi));
-        if let Some(x) = bl { hi = x; }
-    } else {
-        let (bf, _) = bspan(sp, blockof(st, lo));
-        let (_, bl) = bspan(sp, blockof(st, hi));
-        if let Some(x) = bf { lo = x; }
-        if let Some(x) = bl { hi = x; }
+        if j < lower || j < 0 { break; }
+        lo = Some(j);
     }
-    (lo, hi)
+    let first = if lo == Some(lower) { Some(gap_b) } else { bspan(sp, lo).0 };
+    let last = if hi == Some(limit) { Some(gap_e) } else { bspan(sp, hi).1 };
+    match (first, last) {
+        (Some(a), Some(b)) => (a, b),
+        _ => (begin, end),
+    }
 }
 
 /// ncolsim._recomputable
@@ -2430,35 +2576,49 @@ fn recomputable(f: &Rec, c: &Cand) -> bool {
         _ => return false,
     };
     let (ds, us) = defs_uses(f, c);
-    let r = (|| -> il::R<bool> { il::recomputable(&il::il_parse(text)?, &il::il_inputs(text)?, sym, &ds, &us) })();
-    r.unwrap_or(false)
+    let (tups, x) = match (f.tm(), f.inputs()) {
+        (Some(t), Some(x)) => (t, x),
+        _ => {
+            let r = (|| -> il::R<bool> { il::recomputable(&il::il_parse(text)?, &il::il_inputs(text)?, sym, &ds, &us) })();
+            return r.unwrap_or(false);
+        }
+    };
+    il::recomputable(tups, x, sym, &ds, &us).unwrap_or(false)
 }
 
-/// ncolsim._try_improve (NColTryToImproveAllocation)
-fn try_improve(f: &Rec, c: &mut Cand, st: &State, av: &mut Avail, done: &mut Done,
-               cmap: &HashMap<i64, SearchCand>) -> Option<&'static str> {
-    if !matches!(c.covered.as_ref(), Some(v) if !v.is_empty()) || c.ranges.is_empty() || c.sym.is_none() { return None; }
-    if f.tm().is_none() { return None; }
+/// ncolsim._steal_window (NColTryToImproveAllocation): -> (register, the candidate's ranges inside the window)
+fn steal_window(f: &Rec, c: &Cand, st: &State, av: &mut Avail, done: &mut Done, begin: i64, end: i64,
+                cmap: &HashMap<i64, SearchCand>, force: bool) -> Option<(&'static str, Vec<(i64, i64, i64)>)> {
+    f.tm()?;
+    c.sym?;
     let ctx = f.bc();
     let sp = block_spans(st);
-    let cp = c.covered_p.clone()?;
-    let (begin, end) = lousy_coverage(f, c, &cp, ctx, &sp)?;
-    if recomputable(f, c) { return None; }
     let u = useable(c).unwrap_or_else(|| INT_ORDER.iter().cloned().collect());
-    let gap = search_gap(f, st, done, begin, end, &u, ctx, &sp, cmap)?;
-    let (nb, ne) = adjust_window(st, begin, end, gap.b, gap.e, ctx, &sp);
+    let gap = search_gap(f, c, st, done, begin, end, &u, ctx, &sp, cmap)?;
+    let (nb, mut ne) = adjust_window(st, begin, end, gap.b, gap.e, ctx, &sp);
     let ldepth = |t: i64| -> i64 {
         if t >= 0 && (t as usize) < st.blk.len() {
             let b = st.blk[t as usize];
             if b >= 0 && (b as usize) < ctx.ldepth.len() { ctx.ldepth[b as usize] } else { 0 }
         } else { 0 }
     };
-    if ldepth(ne) == ldepth(end) { return None; }
-    let (_ds, us) = defs_uses(f, c);
-    if !us.iter().any(|&t| nb <= t && t <= ne) { return None; }
+    if !force {
+        if ldepth(ne) == ldepth(end) { return None; }
+        let (_ds, us) = defs_uses(f, c);
+        let nx = us.iter().cloned().filter(|&t| c.ranges.iter().any(|&(lo, hi)| lo <= t && t <= hi)).find(|&t| t >= nb);
+        match nx {
+            Some(x) if x <= ne => {}
+            _ => return None,
+        }
+    }
     let vreg = gap.vreg;
     let vn = num(vreg)?;
     if !av.has(vn) { return None; }
+    if let Some(te) = f.tup(ne) {
+        if matches!(tkind(te), Some(0x11) | Some(0x13)) && !(touches(te, c.sym, 's') || touches(te, c.sym, 'd')) {
+            ne -= 1;
+        }
+    }
     let mut lst: Vec<Rg> = av.get(vn).clone();
     lst.push((nb, ne));
     lst.sort();
@@ -2481,9 +2641,266 @@ fn try_improve(f: &Rec, c: &mut Cand, st: &State, av: &mut Avail, done: &mut Don
     }
     let pieces = intersect(&c.ranges, &[(nb, ne)]);
     if pieces.is_empty() { return None; }
-    c.covered = Some(pieces.clone());
-    c.covered_p = Some(pieces.iter().map(|&(a, b)| (a, b, 0)).collect());
+    Some((vreg, pieces.iter().map(|&(a, b)| (a, b, 0)).collect()))
+}
+
+/// ncolsim._try_improve: NColIsLousyCoverage, then NColTryToImproveAllocation on the window it names
+fn try_improve(f: &Rec, c: &mut Cand, st: &State, av: &mut Avail, done: &mut Done,
+               cmap: &HashMap<i64, SearchCand>) -> Option<&'static str> {
+    if !matches!(c.covered.as_ref(), Some(v) if !v.is_empty()) || c.ranges.is_empty() || c.sym.is_none() { return None; }
+    if f.tm().is_none() { return None; }
+    let ctx = f.bc();
+    let sp = block_spans(st);
+    let cp = c.covered_p.clone()?;
+    let (begin, end) = lousy_coverage(f, c, &cp, ctx, &sp)?;
+    if recomputable(f, c) { return None; }
+    let (vreg, pieces) = steal_window(f, c, st, av, done, begin, end, cmap, false)?;
+    c.covered = Some(pieces.iter().map(|&(a, b, _)| (a, b)).collect());
+    c.covered_p = Some(pieces);
     Some(vreg)
+}
+
+/// ncolsim._replace_mem (NColMdCanReplaceCandWithMem for the instructions modelled)
+fn replace_mem(t: Option<&Tup>, sym: i64) -> bool {
+    let t = match t { Some(t) if t.kind == "I" => t, _ => return false };
+    let nd = t.dst.len();
+    let (sk, sr, dk, dr) = (&t.srck, &t.srcr, &t.dstk, &t.dstr);
+    let is_c = |k: Option<i64>, r: Option<i64>| k == Some(1) && r == Some(sym);
+    let pos = (0..sk.len()).find(|&j| matches!(sk[j], Some(1) | Some(2)) && j < sr.len() && sr[j] == Some(sym));
+    let dst_c = !dk.is_empty() && !dr.is_empty() && is_c(dk[0], dr[0]);
+    if t.op != "mov" {
+        return pos.is_some() && !dst_c && il::can_mem(t, &Key::Int(sym)).unwrap_or_else(|_| crate::die("IndexError: list index out of range"));
+    }
+    if let Some(pos) = pos {
+        if let Some(w) = t.leafwords.get(nd + pos) {
+            if w.len() > 7 && w[7] & 0x80 != 0 { return false; }
+        }
+        if sk.iter().zip(sr.iter()).skip(pos + 1).any(|(k, r)| is_c(*k, *r)) || dst_c { return false; }
+        if matches!(sk.first(), Some(Some(3)) | Some(Some(4))) || pos != 0 { return false; }
+        return !matches!(dk.first(), Some(Some(2)) | Some(Some(5)) | Some(Some(6)));
+    }
+    if !dst_c { return false; }
+    if sk.is_empty() || matches!(sk[0], Some(3) | Some(4) | Some(2) | Some(5) | Some(6)) { return false; }
+    if sk[0] == Some(7) {
+        let ty = if t.words().len() > 4 { t.words()[4] } else { 0 };
+        if let Some(w) = t.leafwords.get(nd) {
+            if (ty & 0xfff) == 8 && w.len() > 11 {
+                let v = (((w[11] as u64) << 32) | (w[10] as u64 & 0xffff_ffff)) as i64;
+                if v > 0x7fffffff || v < -0x80000000 { return false; }
+            }
+        }
+    }
+    true
+}
+
+/// ncolsim._mem_singleton (NColUpdateRegisterUsage, `single`): a single-tuple region rewritten on the memory home
+fn mem_singleton(f: &Rec, c: &Cand, held: &[Rg]) -> bool {
+    if !walk_has("single") || held.is_empty() { return false; }
+    let sym = match (f.tm(), c.sym) { (Some(_), Some(s)) => s, _ => return false };
+    let mut held: Vec<Rg> = held.to_vec();
+    held.sort();
+    if held.iter().any(|&(lo, hi)| lo != hi) { return false; }
+    let (ds, us) = defs_uses(f, c);
+    let inside = |t: i64| held.iter().any(|&(lo, hi)| lo <= t && t <= hi);
+    let rd: Vec<i64> = ds.iter().cloned().filter(|&t| inside(t)).collect();
+    let ru: Vec<i64> = us.iter().cloned().filter(|&t| inside(t)).collect();
+    if (held.len() > 1 && !rd.is_empty()) || (rd.is_empty() && ru.is_empty()) || !is_instr(f.tup(held[0].0)) { return false; }
+    if !rd.iter().chain(ru.iter()).all(|&t| replace_mem(f.tup(t), sym)) { return false; }
+    !ru.is_empty() || us.iter().any(|&t| !inside(t))
+}
+
+/// ncolsim._fold_benefits (`regfold`): (the definition, [(use, benefit)]) of a recalculable constant, favoring speed
+fn fold_benefits(f: &Rec, c: &Cand) -> Option<(i64, Vec<(i64, i64)>)> {
+    if !walk_has("regfold") || !f.st().speed { return None; }
+    f.tm()?;
+    c.sym?;
+    if !recomputable(f, c) { return None; }
+    let (ds, us) = defs_uses(f, c);
+    let d = f.tup(*ds.first()?)?;
+    if d.op != "mov" || d.srck.first() != Some(&Some(7)) { return None; }
+    let text = d.src.first()?.split(':').next().unwrap_or("");
+    let (neg, body) = match text.strip_prefix('-') { Some(b) => (true, b), None => (false, text) };
+    let mag = if let Some(h) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        i128::from_str_radix(h, 16).ok()?
+    } else if !body.is_empty() && body.chars().all(|ch| ch.is_ascii_digit()) {
+        body.parse::<i128>().ok()?
+    } else {
+        return None;
+    };
+    let val = if neg { -mag } else { mag };
+    let mut uses = vec![];
+    for &n in us.iter().filter(|n| !ds.contains(n)) {
+        let u = f.tup(n)?;
+        let w = u.words();
+        let size = if w.len() > 4 { w[4] & 0xfff } else { 0 };
+        let b = (size >= 4 && val == 0 && u.op == "mov" && u.dstk.first() != Some(&Some(1))) as i64;
+        uses.push((n, b));
+    }
+    Some((ds[0], uses))
+}
+
+/// ncolsim._region_loads (NColBuildRegionLoads): the load points of a region with the ranges `held`
+fn region_loads(f: &Rec, c: &Cand, held: &[Rg]) -> Vec<i64> {
+    let ctx = f.bc();
+    let mut held: Vec<Rg> = held.to_vec();
+    held.sort();
+    let live = |p: usize| held.iter().any(|&(lo, hi)| lo <= ctx.last[p] && ctx.last[p] <= hi);
+    let mut out = vec![];
+    for &(lo, hi) in &held {
+        let (b0, b1) = match (f.blk_of(lo), f.blk_of(hi)) { (Some(a), Some(b)) => (a, b), _ => continue };
+        for b in b0..=b1 {
+            if b == b0 {
+                if noload_def(f.tup(lo), c.sym) { continue; }
+                if f.tup(lo).map(|t| t.kind != "B").unwrap_or(true) {
+                    out.push(lo);
+                    continue;
+                }
+            }
+            let ps = &ctx.preds[b as usize];
+            let lv: Vec<usize> = ps.iter().cloned().filter(|&p| live(p)).collect();
+            if lv.is_empty() {
+                out.push(ctx.first[b as usize]);
+            } else if lv.len() != ps.len() {
+                out.extend(ps.iter().filter(|p| !lv.contains(p)).map(|&p| ctx.last[p]));
+            }
+        }
+    }
+    out
+}
+
+fn zone_weight(f: &Rec, t: i64) -> i64 {
+    1i64 << (2 * depth(f.st(), blk_req(f, t)))
+}
+
+/// ncolsim._region_folds: NColProcessCandidateRegion's second fold test (after NColBuildRegionLoads)
+fn region_folds(f: &Rec, c: &Cand, fb: &(i64, Vec<(i64, i64)>), held: &[Rg]) -> bool {
+    let inside = |t: i64| held.iter().any(|&(lo, hi)| lo <= t && t <= hi);
+    let mut cost: i64 = region_loads(f, c, held).iter().map(|&t| zone_weight(f, t)).sum();
+    if inside(fb.0) { cost += zone_weight(f, fb.0); }
+    cost >= fb.1.iter().filter(|(u, _)| inside(*u)).map(|&(u, b)| b * zone_weight(f, u)).sum::<i64>()
+}
+
+/// ncolsim._rest_folds: NColProcessCandidateRegion's first fold test for the rest of a lifetime
+fn rest_folds(f: &Rec, fb: &(i64, Vec<(i64, i64)>), rem: &[Rg]) -> bool {
+    let (lo, hi) = (rem[0].0, rem[rem.len() - 1].1);
+    zone_weight(f, fb.0) >= fb.1.iter().filter(|(u, _)| lo <= *u && *u <= hi).map(|&(u, b)| b * zone_weight(f, u)).sum::<i64>()
+}
+
+/// separate / intersect a region's part: -> (held, rest)
+fn split_held(f: &Rec, c: &Cand, ranges: &[Rg], mr: bool, cov: &Option<Vec<Rg>>, cvp: &Option<Vec<(i64, i64, i64)>>) -> (Vec<Rg>, Vec<Rg>) {
+    let has = cov.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+    if mr && has {
+        let src: Vec<(i64, i64, Option<i64>)> = match cvp.as_ref().filter(|v| !v.is_empty()) {
+            Some(p) => p.iter().map(|&(a, b, x)| (a, b, Some(x))).collect(),
+            None => cov.as_ref().unwrap().iter().map(|&(a, b)| (a, b, None)).collect(),
+        };
+        let ent = fill_appears(f, c, &src).0;
+        let (h, rm) = separate(f, c, ranges, &ent);
+        (h, rm.unwrap_or_default())
+    } else if has {
+        let held = intersect(ranges, cov.as_ref().unwrap());
+        let rem = subtract(ranges, &held);
+        (held, rem)
+    } else {
+        (ranges.to_vec(), vec![])
+    }
+}
+
+/// ncolsim._place_regions: NColProcessCandidate's loop after the first region got register r
+#[allow(clippy::too_many_arguments)]
+fn place_regions(f: &Rec, c: &Cand, st: &State, av: &mut Avail, pw: &Option<Pw>, prefs: &[Option<&'static str>], done: &mut Done,
+                 cmap: &HashMap<i64, SearchCand>, r: &'static str, cov: Option<Vec<Rg>>, cvp: Option<Vec<(i64, i64, i64)>>) -> Option<&'static str> {
+    let has = cov.as_ref().map(|v| !v.is_empty()).unwrap_or(false);
+    let mr = walk_has("minreg") && has && f.tm().is_some();
+    let (held, mut rem) = split_held(f, c, &c.ranges, mr, &cov, &cvp);
+    let fb = if has { fold_benefits(f, c) } else { None };
+    let mut first = Some(r);
+    done.insert(c.sym, vec![]);
+    if fb.as_ref().map(|fb| region_folds(f, c, fb, &held)).unwrap_or(false) {
+        first = None;
+    } else if !mem_singleton(f, c, &held) {
+        let rn = num(r).unwrap();
+        let nl = cut_of(f, c, av.get(rn), &held);
+        av.set(rn, nl);
+        done.insert(c.sym, vec![(r, held)]);
+    }
+    let loops = if walk_has("remainder") { 8 } else { 0 };
+    for _k in 0..loops {
+        if rem.is_empty() { break; }
+        if fb.as_ref().map(|fb| rest_folds(f, fb, &rem)).unwrap_or(false) { break; }
+        let mut c2 = c.clone();
+        c2.ranges = rem.clone();
+        c2.first = Some(rem[0].0);
+        c2.last = Some(rem[rem.len() - 1].1);
+        let (r2, _x) = pick(f, &mut c2, st, av, pw, prefs, Some(vec![]), Some(&*done));
+        let mut r2 = r2;
+        if r2.is_some() && walk_has("improve") && f.tm().is_some() {
+            if let Some(rr) = try_improve(f, &mut c2, st, av, done, cmap) { r2 = Some(rr); }
+        }
+        let cov2 = c2.covered.take();
+        let cvp2 = c2.covered_p.take();
+        let r2 = match r2 {
+            Some(r2) => r2,
+            None => break,
+        };
+        let (h2, rem2) = split_held(f, &c2, &rem, mr, &cov2, &cvp2);
+        if fb.as_ref().map(|fb| region_folds(f, c, fb, &h2)).unwrap_or(false) {
+        } else if !mem_singleton(f, c, &h2) {
+            let rn2 = num(r2).unwrap();
+            let nl = cut_of(f, &c2, av.get(rn2), &h2);
+            av.set(rn2, nl);
+            done.entry(c.sym).or_default().push((r2, h2));
+            if first.is_none() { first = Some(r2); }
+        }
+        // c2's caches (its _minreg, _lm_gone) live on the copy only, as dict(c, ...) makes them
+        rem = rem2;
+    }
+    first
+}
+
+fn search_cands(cands: &[Cand]) -> HashMap<i64, SearchCand> {
+    let mut cmap: HashMap<i64, SearchCand> = HashMap::new();
+    for c in cands.iter() {
+        if let Some(sym) = c.sym {
+            cmap.insert(sym, SearchCand { index: c.index.unwrap_or(1 << 30), first: c.first.unwrap_or(0), apps: c.apps.clone() });
+        }
+    }
+    cmap
+}
+
+/// ncolsim._replay_regions: the model's pieces of a lifetime whose export has no `separate`, when the trace confirms them
+#[allow(clippy::too_many_arguments)]
+fn replay_regions(f: &Rec, c: &mut Cand, st: &State, av: &mut Avail, pw: &Option<Pw>, done: &mut Done,
+                  cmap: &HashMap<i64, SearchCand>, extra: &Extra) -> bool {
+    if f.tm().is_none() || c.sym.is_none() { return false; }
+    let keep = (av.clone(), done.clone());
+    let prefs: Vec<Option<&'static str>> = c.prefs0.iter().map(|n| regname(*n)).collect();
+    let mut ok = false;
+    let (r, _x) = pick(f, c, st, av, pw, &prefs, Some(extra.clone()), Some(&*done));
+    if let Some(mut r) = r {
+        if walk_has("improve") {
+            if let Some(rr) = try_improve(f, c, st, av, done, cmap) { r = rr; }
+        }
+        let (cov, cvp) = (c.covered.take(), c.covered_p.take());
+        place_regions(f, c, st, av, pw, &prefs, done, cmap, r, cov, cvp);
+        let mut left: Vec<(Option<&'static str>, i64, i64)> = c.regions.iter().map(|x| (alias(&x.reg), x.first, x.last)).collect();
+        ok = true;
+        for (g, held) in done.get(&c.sym).cloned().unwrap_or_default() {
+            let inside = |t: i64| held.iter().any(|&(lo, hi)| lo <= t && t <= hi);
+            match left.iter().position(|x| x.0 == Some(g) && inside(x.1) && inside(x.2)) {
+                Some(i) => { left.remove(i); }
+                None => { ok = false; break; }
+            }
+        }
+        ok = ok && left.iter().all(|x| x.1 == x.2);
+    }
+    c.covered = None;
+    c.covered_p = None;
+    if !ok {
+        *av = keep.0;
+        *done = keep.1;
+    }
+    ok
 }
 
 /// ncolsim.simulate for the CLI's records (no prio_of / lists / prefs_of / foldsim / constfold)
@@ -2502,13 +2919,7 @@ fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str
     let mut got: IndexMap<String, Option<&'static str>> = IndexMap::new();
     let mut done: Done = IndexMap::new();
     let ext = walk_has("extend");
-    let mut cmap: HashMap<i64, SearchCand> = HashMap::new();
-    for c in cands.iter() {
-        if let Some(sym) = c.sym {
-            cmap.insert(sym, SearchCand { index: c.index.unwrap_or(1 << 30), first: c.first.unwrap_or(0),
-                apps: c.apps.clone() });
-        }
-    }
+    let mut cmap = search_cands(cands);
     for i in order {
         let c = &mut cands[i];
         av.bank = xbank(c);
@@ -2519,7 +2930,7 @@ fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str
                 // `not c["regions"] and not c.get("_split")`: no region, not modelled
             }
             for r in c.regions.clone() {
-                if let Some(gn) = alias(&r.reg).and_then(num).filter(|n| av.has(*n)) {
+                if let Some(gn) = alias(&r.reg).and_then(num).filter(|n| av.has(*n) && !mem_singleton(f, c, &[(r.first, r.last)])) {
                     let nl = cut_of(f, c, av.get(gn), &[(r.first, r.last)]);
                     av.set(gn, nl);
                     done.entry(c.sym).or_default().push((alias(&r.reg).unwrap(), vec![(r.first, r.last)]));
@@ -2532,6 +2943,7 @@ fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str
         }
         if walk_has("loadedmem") {
             drop_loaded_mem(f, c);
+            if let Some(m) = c.sym.and_then(|s| cmap.get_mut(&s)) { m.apps = c.apps.clone(); }
         }
         let prefs: Vec<Option<&'static str>> = c.prefs0.iter().map(|n| regname(*n)).collect();
         let (mut r, extra) = pick(f, c, st, &mut av, &pw, &prefs, None, Some(&done));
@@ -2542,79 +2954,8 @@ fn simulate(f: &Rec, cands: &mut [Cand]) -> IndexMap<String, Option<&'static str
         let cvp = c.covered_p.take();
         got.insert(c.name.clone(), r);
         if let Some(r) = r {
-            let mr = walk_has("minreg") && cov.as_ref().map(|v| !v.is_empty()).unwrap_or(false) && f.tm().is_some();
-            let (held, mut rem);
-            if mr {
-                let src: Vec<(i64, i64, Option<i64>)> = match cvp.as_ref().filter(|v| !v.is_empty()) {
-                    Some(p) => p.iter().map(|&(a, b, x)| (a, b, Some(x))).collect(),
-                    None => cov.as_ref().unwrap().iter().map(|&(a, b)| (a, b, None)).collect(),
-                };
-                let ent = fill_appears(f, c, &src).0;
-                let ranges = c.ranges.clone();
-                let (h, rm) = separate(f, c, &ranges, &ent);
-                held = h;
-                rem = rm.unwrap_or_default();
-            } else {
-                match cov.as_ref().filter(|v| !v.is_empty()) {
-                    Some(cv) => {
-                        held = intersect(&c.ranges, cv);
-                        rem = subtract(&c.ranges, &held);
-                    }
-                    None => {
-                        held = c.ranges.clone();
-                        rem = vec![];
-                    }
-                }
-            }
-            let rn = num(r).unwrap();
-            let nl = cut_of(f, c, av.get(rn), &held);
-            av.set(rn, nl);
-            done.insert(c.sym, vec![(r, held)]);
-            let loops = if walk_has("remainder") { 8 } else { 0 };
-            for _k in 0..loops {
-                if rem.is_empty() {
-                    break;
-                }
-                let mut c2 = c.clone();
-                c2.ranges = rem.clone();
-                c2.first = Some(rem[0].0);
-                c2.last = Some(rem[rem.len() - 1].1);
-                let (r2, _x) = pick(f, &mut c2, st, &mut av, &pw, &prefs, Some(vec![]), Some(&done));
-                let cov2 = c2.covered.take();
-                let cvp2 = c2.covered_p.take();
-                let r2 = match r2 {
-                    Some(r2) => r2,
-                    None => break,
-                };
-                let (h2, rem2);
-                if mr && cov2.as_ref().map(|v| !v.is_empty()).unwrap_or(false) {
-                    let src: Vec<(i64, i64, Option<i64>)> = match cvp2.as_ref().filter(|v| !v.is_empty()) {
-                        Some(p) => p.iter().map(|&(a, b, x)| (a, b, Some(x))).collect(),
-                        None => cov2.as_ref().unwrap().iter().map(|&(a, b)| (a, b, None)).collect(),
-                    };
-                    let ent = fill_appears(f, &c2, &src).0;
-                    let (h, rm) = separate(f, &c2, &rem, &ent);
-                    h2 = h;
-                    rem2 = rm.unwrap_or_default();
-                } else {
-                    match cov2.as_ref().filter(|v| !v.is_empty()) {
-                        Some(cv) => {
-                            h2 = intersect(&rem, cv);
-                            rem2 = subtract(&rem, &h2);
-                        }
-                        None => {
-                            h2 = rem.clone();
-                            rem2 = vec![];
-                        }
-                    }
-                }
-                let rn2 = num(r2).unwrap();
-                let nl = cut_of(f, &c2, av.get(rn2), &h2);
-                av.set(rn2, nl);
-                done.get_mut(&c.sym).unwrap().push((r2, h2));
-                // c2's caches (its _minreg, _lm_gone) live on the copy only, as dict(c, ...) makes them
-                rem = rem2;
-            }
+            let first = place_regions(f, c, st, &mut av, &pw, &prefs, &mut done, &cmap, r, cov, cvp);
+            got.insert(c.name.clone(), first);
         }
         restore_extra(&mut av, &extra);
         if let Some(w) = c.prefwin {

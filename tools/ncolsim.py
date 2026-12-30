@@ -694,6 +694,7 @@ def _bc_ctx(f):
                 ldepth[x] += 1
         f["_bc"] = dict(first=[b["first"] for b in blocks], last=[b["last"] for b in blocks],
                         succ=[b["succ"] for b in blocks], preds=preds, loop=loop, inner=inner, loops=lps,
+                        dom=dom,
                         ldepth=[min(d, 5) for d in ldepth])
     return f["_bc"]
 
@@ -1480,6 +1481,70 @@ def region_ranges_min(f, c, r):
     return best[1] if best else region_ranges(c, r)
 
 
+def _replace_mem(t, T):
+    """NColMdCanReplaceCandWithMem 0x100cb900 for the instructions modelled [C for mov, opcode 0x13b; the uses of
+    other instructions by _can_mem's shapes]: may the candidate's leaf in t become its memory home? mov: the candidate
+    as the source of a copy into a register that is not itself (not as an address component), or as the destination of
+    a register or 32-bit constant (not of a memory operand, an address constant, or a 64-bit constant)."""
+    if t is None or t["kind"] != "I":
+        return False
+    nd = len(t["dst"])
+    sk, sr = t["srck"], t.get("srcr") or []
+    dk, dr = t["dstk"], t.get("dstr") or []
+    is_c = lambda k, r: k == 1 and r == T
+    pos = next((j for j, k in enumerate(sk) if k in (1, 2) and j < len(sr) and sr[j] == T), None)
+    dst_c = bool(dk) and bool(dr) and is_c(dk[0], dr[0])
+    if t["op"] != "mov":
+        return pos is not None and not dst_c and _can_mem(t, T)
+    if pos is not None:
+        w = t["leafwords"][nd + pos] if nd + pos < len(t["leafwords"]) else []
+        if len(w) > 7 and w[7] & 0x80:
+            return False
+        if any(is_c(k, r) for k, r in list(zip(sk, sr))[pos + 1:]) or dst_c:
+            return False
+        if sk[:1] in ([3], [4]) or pos != 0:
+            return False
+        return dk[:1] not in ([2], [5], [6])
+    if not dst_c:
+        return False
+    if sk[:1] in ([3], [4], [2], [5], [6]) or not sk:
+        return False
+    if sk[0] == 7:
+        w = t["leafwords"][nd] if nd < len(t["leafwords"]) else []
+        ty = (t.get("words") or [0] * 5)[4] if len(t.get("words") or []) > 4 else 0
+        if (ty & 0xfff) == 8 and len(w) > 11:
+            v = (w[11] << 32) | w[10]
+            if v >= 1 << 63:
+                v -= 1 << 64
+            if v > 0x7fffffff or v < -0x80000000:
+                return False
+    return True
+
+
+def _mem_singleton(f, c, held):
+    """NColUpdateRegisterUsage 0x10069e00 [C] (`single`): a region that is one tuple (or, without definitions,
+    several single tuples) whose instructions all take the candidate as a memory operand (NColIsFoldableSingleton:
+    NColCanReplaceWithMem; the load-source path, L+0x30, is not modelled) and that has a use, or a definition that is
+    stored (L+0x20 [I: the candidate is read outside the region]), is rewritten on its memory home
+    (NColDoReplaceWithMem): R+0x1c = 0, and its register is never taken out of the availability lists."""
+    if "single" not in walk_of(f) or not held:
+        return False
+    tm, T = il_tupmap(f), c.get("sym")
+    if tm is None or T is None:
+        return False
+    held = sorted(tuple(x) for x in held)
+    if any(lo != hi for lo, hi in held):
+        return False
+    ds, us = _defs_uses(f, c)
+    inside = lambda t: any(lo <= t <= hi for lo, hi in held)
+    rd, ru = [t for t in ds if inside(t)], [t for t in us if inside(t)]
+    if (len(held) > 1 and rd) or not (rd or ru) or not _is_instr(tm.get(held[0][0])):
+        return False
+    if not all(_replace_mem(tm.get(t), T) for t in set(rd + ru)):
+        return False
+    return bool(ru) or any(not inside(t) for t in us)
+
+
 def cut_of(f, c, lst, ranges):
     """The availability list after the candidate's ranges in that register: cut_exact when the walk has `cut` and the
     record has its IL, else cut()."""
@@ -1585,13 +1650,24 @@ WALK_READ = ("extra", "cut", "extend", "r15b", "strict", "used", "cover", "bound
 # processed again in simulate; uniq: candidates named alike kept apart; loadedmem: NColCheckCanUseLoadedMemOpr's removed
 # definitions. WALK_FULL is the CLI's and il_predict's default; WALK_READ stays as it was (earlier tests stand).
 # improve: NColIsLousyCoverage / NColTryToImproveAllocation on a partial BestCoverage region (docs/c2/ncolor.md 4.5).
+# single: NColUpdateRegisterUsage puts a single-tuple region on its memory home, its register stays free (12.8).
+# regfold: NColProcessCandidateRegion's fold tests per region for a recalculable constant (12.8).
 # constfold (not in WALK_FULL): constants folded by the loads' cost test, measured worse (zlib ilfull sim 2690 -> 2680).
-WALK_FULL = WALK_READ + ("minreg", "swcase", "remainder", "uniq", "loadedmem", "improve")
+WALK_FULL = WALK_READ + ("minreg", "swcase", "remainder", "uniq", "loadedmem", "improve", "single", "regfold")
+
+
+# cl 17.00 x86 (another c2.dll: its NColor is not read, and c2ncol's --cov / --dpa probes are x64 only): these three
+# rules, read and traced on the x64 targets, lose picks on the traced zlib x86 exports (replay 2101 -> 2087 of 2132,
+# sim 2102 -> 2103), so the default walk leaves them out there; a walk given by name (--walk, f["walk"]) has them.
+X86_WALK_OFF = ("improve", "single", "regfold")
+_WALK_X86 = tuple(x for x in WALK_FULL if x not in X86_WALK_OFF)
 
 
 def walk_of(f):
     w = f.get("walk")
-    return WALK if w is None else w
+    if w is None:
+        return _WALK_X86 if X86_ARCH and WALK is WALK_FULL else WALK
+    return w
 
 
 def _uniq_names(f):
@@ -1761,6 +1837,28 @@ def cmd_replay(fns, show=10):
                 n += 1
                 prefs = pof(c, given) if pof else [regname(n) for n, _t in (c.get("prefs") or [[]])[0]]
                 model, extra = pick(f, c, st, av, pw, prefs, extra, done)
+                if model is not None and c.get("_covered") and "improve" in walk_of(f) and il_tupmap(f) is not None:
+                    keep = ({k: list(dict.__getitem__(av, k)) for k in dict.keys(av)},
+                            {k: [[g_, list(h_)] for g_, h_ in v] for k, v in done.items()})
+                    imp = _try_improve(f, c, st, av, done, c.get("_covered_p"), _bc_ctx(f), _block_spans(f))
+                    if imp is not None and imp[0] == got:
+                        model = imp[0]          # the victim's window stays taken out of its region
+                    else:
+                        if imp is not None:
+                            model = imp[0]
+                        for k, v in keep[0].items():
+                            dict.__setitem__(av, k, v)
+                        done.clear()
+                        done.update(keep[1])
+                if model is not None and c.get("_covered") and _fold_benefits(f, c) is not None:
+                    keep = ({k: list(dict.__getitem__(av, k)) for k in dict.keys(av)},
+                            {k: [[g_, list(h_)] for g_, h_ in v] for k, v in done.items()})
+                    model = _place_regions(f, c, st, av, pw, prefs, done, model, c.get("_covered"),
+                                           c.get("_covered_p"))      # the first region the fold tests keep
+                    for k, v in keep[0].items():
+                        dict.__setitem__(av, k, v)
+                    done.clear()
+                    done.update(keep[1])
                 kinds[klass(c)][0] += 1
                 kinds[klass(c)][1] += model == got
                 if model == got:
@@ -1777,6 +1875,10 @@ def cmd_replay(fns, show=10):
             if regs:
                 given[c["name"]] = [(r["first"], r["last"], ALIAS.get(r["reg"])) for r in regs] \
                     if f.get("prefs_by_region") else ALIAS.get(regs[0]["reg"])
+            if not c.get("separate") and "minreg" in walk_of(f) and (len(regs) > 1 or c.get("_covered")) and \
+                    _replay_regions(f, c, st, av, pw, pof, given, done, extra):
+                restore_extra(av, extra)          # the model's pieces, as the traced regions confirm them
+                continue
             for r in regs:                        # what the trace did is what the next candidates see
                 g = ALIAS.get(r["reg"])
                 if g in NUM and NUM[g] in av:
@@ -1784,6 +1886,13 @@ def cmd_replay(fns, show=10):
                         if "cover" in walk_of(f) else \
                         [(lo, hi) for lo, hi in c["ranges"] if lo <= r["last"] and r["first"] <= hi] or \
                         [(r["first"], r["last"])]
+                    if _mem_singleton(f, c, rr):
+                        continue
+                    for vs, ent in done.items():      # a window the trace took from another candidate's region
+                        if vs != c.get("sym"):        # (NColTryToImproveAllocation) is no longer that region's
+                            for e in ent:
+                                if e[0] == g and _intersect(e[1], rr):
+                                    e[1] = _subtract(sorted(tuple(x) for x in e[1]), rr)
                     av[NUM[g]] = cut_of(f, c, av[NUM[g]], rr)
                     done.setdefault(c.get("sym"), []).append([g, list(rr)])
             if regs:
@@ -1795,6 +1904,47 @@ def cmd_replay(fns, show=10):
     for b in bad[:show]:
         print("  %s %s: traced %s, model %s  ranges %s\n      %s" % b)
     return 0
+
+
+def _replay_regions(f, c, st, av, pw, pof, given, done, extra):
+    """replay, for a lifetime when the export has no `separate` records (no --cov; several regions, or one a fold
+    test or a steal left): the pieces each region holds are not in the export, so the model places the lifetime on
+    the traced state
+    (pick, _try_improve, _place_regions) and its pieces are taken when the traced regions confirm them: every piece
+    set has a traced region of the same register whose first and last appearance lie in it, and every traced region
+    without one is a single tuple (a region put on the memory home is still in the trace). -> placed (else the
+    availability is left as it was and the caller cuts by region_ranges_min's estimate)."""
+    if il_tupmap(f) is None or c.get("sym") is None:
+        return False
+    keep = ({k: list(dict.__getitem__(av, k)) for k in dict.keys(av)},
+            {k: [[g_, list(h_)] for g_, h_ in v] for k, v in done.items()})
+    prefs = pof(c, given) if pof else [regname(n) for n, _t in (c.get("prefs") or [[]])[0]]
+    ok = False
+    r, _x = pick(f, c, st, av, pw, prefs, list(extra or []), done)
+    if r is not None:
+        if "improve" in walk_of(f):
+            imp = _try_improve(f, c, st, av, done, c.get("_covered_p"), _bc_ctx(f), _block_spans(f))
+            if imp is not None:
+                r = imp[0]
+        _place_regions(f, c, st, av, pw, prefs, done, r, c.pop("_covered", None), c.pop("_covered_p", None))
+        left = [(ALIAS.get(x["reg"]), x["first"], x["last"]) for x in c["regions"]]
+        ok = True
+        for g, held in done.get(c["sym"]) or []:
+            inside = lambda t: any(lo <= t <= hi for lo, hi in held)
+            m = next((x for x in left if x[0] == g and inside(x[1]) and inside(x[2])), None)
+            if m is None:
+                ok = False
+                break
+            left.remove(m)
+        ok = ok and all(x[1] == x[2] for x in left)
+    c.pop("_covered", None)
+    c.pop("_covered_p", None)
+    if not ok:
+        for k, v in keep[0].items():
+            dict.__setitem__(av, k, v)
+        done.clear()
+        done.update(keep[1])
+    return ok
 
 
 class PWLinks(dict):
@@ -2026,9 +2176,9 @@ def _lousy_coverage(f, c, pieces_raw, ctx, sp):
     if lf is None or ll is None:
         return None
     # region spans the whole loop (R+0x24 / R+0x28 are its first / last appearance)
-    fst = c.get("first")
-    lst = c.get("last")
-    if fst is None or lst is None or fst > lf or lst < ll:
+    fst = c["ranges"][0][0]
+    lst = c["ranges"][-1][1]
+    if fst > lf or lst < ll:
         return None
     rr = [tuple(x) for x in c["ranges"]]
     # helper 1038d28c: is the loop fully covered by the pieces?
@@ -2103,143 +2253,253 @@ def _postdom_blocks(ctx):
     return pd
 
 
+def _reach_blocks(ctx):
+    """Block -> the set of blocks reachable from it over one or more arcs (NColBlReachesBl's sets)."""
+    if "_reach" not in ctx:
+        succ = ctx["succ"]
+        n = len(succ)
+        out = []
+        for b in range(n):
+            seen, stack = set(), list(succ[b])
+            while stack:
+                x = stack.pop()
+                if x not in seen:
+                    seen.add(x)
+                    stack.extend(succ[x])
+            out.append(seen)
+        ctx["_reach"] = out
+    return ctx["_reach"]
+
+
+def _zone_chain(ctx, b):
+    """The hot zones around block b, innermost first, as (first block, last block) [I: the natural loops, 4.9]."""
+    out = []
+    if b is None or b >= len(ctx.get("loop", [])) or not ctx["loop"][b]:
+        return out
+    out.append(tuple(ctx["loop"][b]))
+    k = ctx["inner"][b]
+    seen = set()
+    while k is not None and k < len(ctx.get("loops", [])) and k not in seen:
+        seen.add(k)
+        k = ctx["loops"][k].get("parent")
+        if k is None or k >= len(ctx["loops"]):
+            break
+        h = ctx["loops"][k]["header"]
+        sp_ = ctx["loop"][h] if h < len(ctx["loop"]) else None
+        if not sp_ or tuple(sp_) == out[-1]:
+            break
+        out.append(tuple(sp_))
+    return out
+
+
+GAP_RECALC0 = True    # the cost-0 path of _gap_recalc_cost (a switch for experiments)
+
+
+def _gap_recalc_cost(f, c, vc, vdefs, done, gap_e, tm):
+    """NColSearchForRegionWithGap's test of a victim that needs no spill [C]: one definition; -1 when none of its
+    sources is a register or memory leaf (NColEasyRecalc: kinds 1, 2, 6); 0 when NColCanRecalc holds, every register
+    source is another candidate that has regions and is not the one asking (NColShouldRecalc), and each holds a
+    register at the gap's end (NColLoadCanBeRecalcd; NColCanExtendAlreadyProcessed, for one that does not, is not
+    modelled: no). -> the cost or None."""
+    if len(vdefs) != 1:
+        return None
+    d = tm.get(vdefs[0])
+    if d is None or d["kind"] != "I":
+        return None
+    if not any(k in (1, 2, 6) for k in d["srck"]):
+        return -1
+    if not GAP_RECALC0 or not f.get("il") or not _can_recalc(d, vc.get("sym"), il_inputs(f)["cands"], tm):
+        return None
+    for k, r in zip(d["srck"], d.get("srcr") or []):
+        if k != 1:
+            continue
+        if r == c.get("sym"):
+            return None
+        held = done.get(r)
+        if not held or not any(lo <= gap_e <= hi for _g, rr in held for lo, hi in rr or []):
+            return None
+    return 0
+
+
 def _search_gap(f, c, st, av, done, begin, end, u, ctx, sp):
-    """NColSearchForRegionWithGap 0x102b03d5 [C, docs 4.5]: the cheapest processed region of a register in the
-    useable set with a gap containing [begin,end]. -> None or dict(vsym, vreg, vc, b, e, ranges)."""
+    """NColSearchForRegionWithGap 0x10071950 [C, docs 4.5]: among the processed regions whose register the candidate
+    may use and that have no definition or use in [begin, end], the one whose gap covers the hot zone, then the
+    cheapest, then the longest. -> None or dict(vsym, vreg, vc, b, e, ranges)."""
     if "_cand_by_sym" not in f:
         f["_cand_by_sym"] = {x.get("sym"): x for x in f["cands"] if x.get("sym") is not None}
     cmap = f["_cand_by_sym"]
     blk = st.get("blk") or []
     B = lambda t: blk[t] if 0 <= t < len(blk) else None
     tm = il_tupmap(f)
-    pd = _postdom_blocks(ctx) if tm is not None else None
-    # lifetime index order: every processed lifetime, each of its regions
+    if tm is None:
+        return None
+    pd = _postdom_blocks(ctx)
+    reach = _reach_blocks(ctx)
+    nb_ = len(ctx.get("ldepth", []))
+    ldep = lambda t: (ctx["ldepth"][B(t)] if B(t) is not None and B(t) < nb_ else 0)
+    zs = ze = 0
+    zc = _zone_chain(ctx, B(begin))
+    if zc:
+        zf, _ = _bspan(sp, zc[0][0])
+        _, zl = _bspan(sp, zc[0][1])
+        if zf is not None and zl is not None:
+            zs, ze = zf, zl
     items = []
     for sym in done:
         vc = cmap.get(sym)
         if vc is None:
             continue
         items.append((vc.get("index", 1 << 30), vc.get("first", 0), sym, vc))
-    items.sort()
+    items.sort(key=lambda x: x[:2])
     best = None
+    bs = be = 0
+    bcost = 0x7fffffff
     for _idx, _fst, vsym, vc in items:
         if not done.get(vsym):
             continue
         _ds, _us = _defs_uses(f, vc)
         vapps = sorted(set(vc.get("apps") or []))
         vdefs = sorted(set(_ds))
-        for ent in done.get(vsym) or []:
+        for ent in reversed(done.get(vsym) or []):        # L+8: the region processed last is first
             if not ent:
                 continue
             vreg = ALIAS.get(ent[0])
-            vranges = [tuple(x) for x in (ent[1] or [])]
+            vranges = sorted(tuple(x) for x in (ent[1] or []))
             if not vranges or vreg not in u:
                 continue
-            if not any(lo <= begin and end <= hi for lo, hi in vranges):
+            ri = next((i for i, (lo, hi) in enumerate(vranges) if lo <= begin and end <= hi), None)
+            if ri is None:
                 continue
-            if any(begin <= t <= end for t in (_ds + _us)):
+            rlo, rhi = vranges[0][0], vranges[-1][1]
+            if any(rlo <= t <= rhi and begin <= t <= end for t in (_ds + _us)):
                 continue
-            # FindSrcRegInterf: in one block, no instruction there reads an overlapping register
-            if B(begin) == B(end) and tm is not None:
-                bf, bl = _bspan(sp, B(begin))
-                bad = False
-                for t in range(bf or 1, (bl or 0) + 1):
-                    tu = tm.get(t)
-                    if tu is None or tu["kind"] != "I":
-                        continue
-                    if vreg in _phys_in(tu["src"]):
-                        bad = True
-                        break
-                if bad:
+            # FindSrcRegInterf: a window inside one block, none of its tuples may read the register
+            if B(begin) == B(end):
+                if any(tm.get(t) is not None and tm[t]["kind"] == "I" and vreg in _phys_in(tm[t]["src"])
+                       for t in range(begin, end + 1)):
                     continue
-            merged = _merge_adjacent(vranges)
-            run = next((x for x in merged if x[0] <= begin and end <= x[1]), None)
-            if run is None:
-                continue
             prev = [a for a in vapps if a <= begin]
-            lo = prev[-1] + 1 if prev else run[0]
+            lo = prev[-1] + 1 if prev else rlo
             nxt = [a for a in vapps if a > begin]
-            hi = nxt[0] - 1 if nxt else run[1]
-            lo, hi = max(lo, run[0]), min(hi, run[1])
-            if lo > begin or hi < end:
-                continue
-            # cost: defs reaching [begin] with no later def at or before begin in the same or a postdominating block
-            cost = 0
-            if tm is not None:
-                for d in vdefs:
-                    if d > begin:
-                        continue
+            hi = nxt[0] - 1 if nxt else rhi
+            # the gap does not start inside a loop that ends before the window
+            for _k in range(64):
+                b0 = B(lo)
+                lp = ctx["loop"][b0] if b0 is not None and b0 < len(ctx.get("loop", [])) else None
+                if not lp:
+                    break
+                after, _x = _bspan(sp, lp[1] + 1)
+                if after is None or after >= begin:
+                    break
+                lo = after
+            # inside the run of ranges that touch each other around the window
+            i = ri
+            while vranges[i][1] < hi:
+                if i + 1 >= len(vranges) or vranges[i][1] + 1 != vranges[i + 1][0]:
+                    hi = vranges[i][1]
+                    break
+                i += 1
+            i = ri
+            while vranges[i][0] > lo:
+                if i == 0 or vranges[i][0] - 1 != vranges[i - 1][1]:
+                    lo = vranges[i][0]
+                    break
+                i -= 1
+            cost = _gap_recalc_cost(f, c, vc, vdefs, done, hi, tm)
+            if cost is None:
+                cost = 0
+                for k, d in enumerate(vdefs):
                     bd = B(d)
-                    later = False
-                    for d2 in vdefs:
-                        if d < d2 <= begin:
-                            b2 = B(d2)
-                            if b2 == bd or (pd is not None and bd is not None and b2 is not None and
-                                             b2 < len(pd) and bd in pd[b2]):
-                                later = True
-                                break
-                    if not later:
+                    if bd is None:
+                        continue
+                    if bd == B(begin):
+                        if not (d < begin or ldep(d) != 0):
+                            continue
+                    elif B(begin) is None or bd >= len(reach) or B(begin) not in reach[bd]:
+                        continue
+                    hid = False
+                    for d2 in vdefs[k + 1:]:
+                        if d2 > begin:
+                            break
+                        b2 = B(d2)
+                        if b2 == bd or (b2 is not None and bd < len(pd) and b2 in pd[bd]):
+                            hid = True
+                            break
+                    if not hid:
                         cost += 1 << depth(st, bd)
-            # zone preference: a gap covering the hot zone of begin's block beats one without
-            zp = 0
-            lp = _loop_at(ctx, B(begin))
-            if lp is not None:
-                zf, _ = _bspan(sp, lp["first"])
-                _, zl = _bspan(sp, lp["last"])
-                if zf is not None and zl is not None and lo < zf and hi > zl:
-                    zp = 1
-            score = (zp, -cost, hi - lo)
-            if best is None or score > best["score"]:
-                best = dict(score=score, vsym=vsym, vreg=vreg, vc=vc, b=lo, e=hi, ranges=vranges)
+            covers = lo < zs and hi > ze
+            bcovers = be > ze and bs < zs
+            if covers and not bcovers:
+                better = True
+            elif not covers and bcovers:
+                better = False
+            else:
+                better = cost < bcost or (cost == bcost and hi - lo > be - bs)
+            if better:
+                bcost, bs, be = cost, lo, hi
+                best = dict(score=(covers, -cost, hi - lo), vsym=vsym, vreg=vreg, vc=vc, b=lo, e=hi, ranges=vranges)
     return best
 
 
 def _adjust_window(f, begin, end, gap_b, gap_e, ctx, sp):
-    """NColAdjustWindow 0x1032c188: grow the window over the hot zone containing begin when the gap covers it
-    before/after, and snap the ends to whole blocks; the begin block extends backwards over whole blocks inside
-    the gap."""
+    """NColAdjustWindow [C]: the window grows over every hot zone around its begin that the gap's blocks enclose,
+    then forward block by block while the block has one way on (no successor with another predecessor, no back arc)
+    to a block of its zone that post-dominates it and that it dominates, and backward the same way; an end that
+    reaches the gap's block is the gap's end."""
     blk = f["state"].get("blk") or []
     B = lambda t: blk[t] if 0 <= t < len(blk) else None
-    expanded = False
-    lo, hi = begin, end
-    lp = _loop_at(ctx, B(begin))
-    if lp is not None:
-        gb, ge = B(gap_b), B(gap_e)
-        cur = lp
-        while cur is not None and gb is not None and ge is not None and gb < cur["first"] and ge > cur["last"]:
-            fb = cur["first"] - 1
-            lb = cur["last"] + 1
-            _, lo = _bspan(sp, fb)
-            hi, _ = _bspan(sp, lb)
-            if lo is None or hi is None:
-                break
-            expanded = True
-            cur = cur.get("parent")
-    if expanded:
-        blo = B(lo)
-        # extend begin left over whole blocks inside the victim gap
-        while blo is not None and (blo - 1) in sp:
-            pf, pl = sp[blo - 1]
-            if pf >= gap_b and pl <= gap_e:
-                blo -= 1
-            else:
-                break
-        bf, _ = _bspan(sp, blo)
-        if bf is not None:
-            lo = bf
-        bhi = B(hi)
-        _, bl = _bspan(sp, bhi)
-        if bl is not None:
-            hi = bl
-    else:
-        blo, bhi = B(lo), B(hi)
-        bf, _ = _bspan(sp, blo)
-        _, bl = _bspan(sp, bhi)
-        if bf is not None:
-            lo = bf
-        if bl is not None:
-            hi = bl
-    return lo, hi
+    succ, preds = ctx["succ"], ctx["preds"]
+    n = len(succ)
+    dom = ctx.get("dom")
+    pd = _postdom_blocks(ctx)
+    lower, limit = B(gap_b), B(gap_e)
+    if lower is None or limit is None or B(begin) is None or dom is None:
+        return begin, end
+    zone_of = lambda b: (tuple(ctx["loop"][b]) if b < len(ctx["loop"]) and ctx["loop"][b] else None)
+    back = lambda b: any(s <= b for s in succ[b])
+    for a, b in _zone_chain(ctx, B(begin)):
+        if lower >= a or limit <= b:
+            break
+        fa, _ = _bspan(sp, a)
+        fb, _ = _bspan(sp, b + 1)
+        if fa is None or fb is None:
+            break
+        begin, end = fa - 1, fb
+    hi = B(end)
+    while hi is not None and hi < limit and hi < n:
+        if any(len(preds[s]) > 1 for s in succ[hi]) or back(hi):
+            break
+        z = zone_of(hi)
+        if z is not None and z[1] not in pd[hi]:
+            break
+        j = hi + 1
+        while j <= limit and j < n:
+            if zone_of(j) == z:
+                if j in pd[hi]:
+                    if hi in dom[j]:
+                        break
+                elif back(j):
+                    j = limit + 1
+                    break
+            j += 1
+        if j > limit or j >= n:
+            break
+        hi = j
+    lo = B(begin)
+    while lo is not None and lo > lower:
+        if any(len(succ[p]) > 1 for p in preds[lo]):
+            break
+        j = lo - 1
+        while j >= lower and not (j in dom[lo] and lo in pd[j]):
+            j -= 1
+        if j < lower:
+            break
+        lo = j
+    first = gap_b if lo == lower else _bspan(sp, lo)[0]
+    last = gap_e if hi == limit else _bspan(sp, hi)[1]
+    if first is None or last is None:
+        return begin, end
+    return first, last
 
 
 def _recomputable(f, c):
@@ -2268,18 +2528,16 @@ def _recomputable(f, c):
     return True
 
 
-def _try_improve(f, c, st, av, done, covp, ctx, sp):
-    """NColTryToImproveAllocation 0x1032c049 for a partial BestCoverage region with a lousy loop: search a victim
-    gap, adjust the window, check the loop-depth/uses tests, steal the victim's register over the window and fill
-    f668 with the intersection of the region's ranges and the window. -> (register, victim info) or None."""
-    if ctx is None or not c.get("_covered") or not c.get("ranges") or c.get("sym") is None:
+def _steal_window(f, c, st, av, done, begin, end, ctx, sp, force, ranges=None):
+    """NColTryToImproveAllocation 0x100c6940 [C]: search a victim gap around [begin, end], adjust the window, unless
+    `force` require that its end lies at another loop depth and that it holds a use, then take the window from the
+    victim (NColSubtractWindowFromRegion: a window ending at a branch that does not name the candidate ends one tuple
+    earlier) and free it (NColAddWindowToRegAvail). -> (register, [(lo, hi, 0)] the candidate's ranges inside the
+    window: NColNewTupleRangesFromWindow, victim) or None."""
+    tm = il_tupmap(f)
+    if ctx is None or tm is None or c.get("sym") is None:
         return None
-    if il_tupmap(f) is None:
-        return None
-    lz = _lousy_coverage(f, c, covp, ctx, sp)
-    if lz is None or _recomputable(f, c):
-        return None
-    begin, end = lz
+    ranges = [tuple(x) for x in (ranges if ranges is not None else c["ranges"])]
     u = useable(c)
     if u is None:
         u = set(INT_ORDER)
@@ -2290,28 +2548,48 @@ def _try_improve(f, c, st, av, done, covp, ctx, sp):
     blk = st.get("blk") or []
     ldepth = lambda t: (ctx["ldepth"][blk[t]] if t is not None and 0 <= t < len(blk) and
                         blk[t] < len(ctx.get("ldepth", [])) else 0)
-    # unless force: the adjusted end lies at a different loop depth than the original end (0x1032c0bb compares
-    # f670[new end] with f670[old end])
-    if ldepth(ne) == ldepth(end):
-        return None
-    _ds, us = _defs_uses(f, c)
-    if not any(nb <= t <= ne for t in us):
-        return None
+    if not force:
+        if ldepth(ne) == ldepth(end):
+            return None
+        _ds, us = _defs_uses(f, c)
+        us = [t for t in us if any(lo <= t <= hi for lo, hi in ranges)]
+        nx = next((t for t in us if t >= nb), None)
+        if nx is None or nx > ne:
+            return None
     vreg = vic["vreg"]
     if vreg not in NUM or NUM[vreg] not in av:
         return None
-    # NColAddWindowToRegAvail then NColSubtractWindowFromRegion on the victim's held ranges
+    te = tm.get(ne)
+    if te is not None and _tkind(te) in (0x11, 0x13) and not (_touches(te, c["sym"], "s") or
+                                                              _touches(te, c["sym"], "d")):
+        ne -= 1
     av[NUM[vreg]] = _add_avail(av[NUM[vreg]], nb, ne)
     entl = done.get(vic["vsym"]) or []
     for ent in entl:
         if ent and ALIAS.get(ent[0]) == vreg:
-            cut = _subtract([tuple(x) for x in (ent[1] or [])], [(nb, ne)])
-            ent[1] = cut
+            ent[1] = _subtract([tuple(x) for x in (ent[1] or [])], [(nb, ne)])
     done[vic["vsym"]] = [e for e in entl if e and e[1]]
-    # NColNewTupleRangesFromWindow: f668 = intersection of R's ranges with [nb, ne], flags 0
-    pieces = [(lo, hi, 0) for lo, hi in _intersect([tuple(x) for x in c["ranges"]], [(nb, ne)])]
+    pieces = [(lo, hi, 0) for lo, hi in _intersect(ranges, [(nb, ne)])]
     if not pieces:
         return None
+    return vreg, pieces, vic
+
+
+def _try_improve(f, c, st, av, done, covp, ctx, sp):
+    """NColProcessCandidateRegion's step for a region NColBestCoverage covered in part and that has no finite fold
+    benefit: NColIsLousyCoverage, then NColTryToImproveAllocation on the window it names. -> (register, victim
+    info) or None; the candidate's `_covered` / `_covered_p` become the window's pieces."""
+    if ctx is None or not c.get("_covered") or not c.get("ranges") or c.get("sym") is None:
+        return None
+    if il_tupmap(f) is None:
+        return None
+    lz = _lousy_coverage(f, c, covp, ctx, sp)
+    if lz is None or _recomputable(f, c):
+        return None
+    got = _steal_window(f, c, st, av, done, lz[0], lz[1], ctx, sp, False)
+    if got is None:
+        return None
+    vreg, pieces, vic = got
     c["_covered"] = [(lo, hi) for lo, hi, _x in pieces]
     c["_covered_p"] = pieces
     return vreg, vic
@@ -2411,7 +2689,7 @@ def simulate(f, prio_of=None, lists=None, prefs_of=None, watch=None):
                               NUM[ALIAS[c["regions"][0]["reg"]]] not in av):
             for r in c["regions"]:              # not modelled: what the trace did
                 g = ALIAS.get(r["reg"])
-                if g in NUM and NUM[g] in av:
+                if g in NUM and NUM[g] in av and not _mem_singleton(f, c, [(r["first"], r["last"])]):
                     av[NUM[g]] = cut_of(f, c, av[NUM[g]], [(r["first"], r["last"])])
                     done.setdefault(c.get("sym"), []).append([g, [(r["first"], r["last"])]])
                     if fs is not None:
@@ -2439,32 +2717,7 @@ def simulate(f, prio_of=None, lists=None, prefs_of=None, watch=None):
         cvp = c.pop("_covered_p", None)
         got[c["name"]] = r
         if r is not None:
-            mr = "minreg" in walk_of(f) and cov and il_tupmap(f) is not None
-            if mr:                              # NColSeparateProcessedRegion: the minimized pieces, the minimized rest
-                held, rem = separate(f, c, c["ranges"], fill_appears(f, c, cvp or cov)[0])
-                rem = rem or []
-            else:
-                held = _intersect(c["ranges"], cov) if cov else [tuple(x) for x in c["ranges"]]
-                rem = _subtract(c["ranges"], held) if cov else []
-            av[NUM[r]] = cut_of(f, c, av[NUM[r]], held)
-            done[c.get("sym")] = [[r, held]]
-            for _k in range(8 if "remainder" in walk_of(f) else 0):   # NColProcessCandidate's loop: the rest is a region of its own
-                if not rem:
-                    break
-                c2 = dict(c, ranges=rem, first=rem[0][0], last=rem[-1][1])
-                r2, _x = pick(f, c2, st, av, pw, prefs, extra=[], done=done)
-                cov2 = c2.pop("_covered", None)
-                cvp2 = c2.pop("_covered_p", None)
-                if r2 is None:                # folded, a memory operand, a stolen or forced register: not modelled
-                    break
-                if mr and cov2:
-                    h2, rem2 = separate(f, c2, rem, fill_appears(f, c2, cvp2 or cov2)[0])
-                else:
-                    h2 = _intersect(rem, cov2) if cov2 else rem
-                    rem2 = _subtract(rem, h2) if cov2 else []
-                av[NUM[r2]] = cut_of(f, c2, av[NUM[r2]], h2)
-                done[c.get("sym")].append([r2, h2])
-                rem = rem2 or []
+            got[c["name"]] = _place_regions(f, c, st, av, pw, prefs, done, r, cov, cvp)
         if fs is not None:
             proc[c.get("sym")] = [list(x) for x in done[c.get("sym")]] if r is not None else \
                 [[None, [tuple(x) for x in c["ranges"]]]]
@@ -2476,6 +2729,143 @@ def simulate(f, prio_of=None, lists=None, prefs_of=None, watch=None):
             _SIM_MEMO.clear()
         _SIM_MEMO[memo] = (f["cands"], st, fs0, dict(got), last, ps0)
     return got
+
+
+def _place_regions(f, c, st, av, pw, prefs, done, r, cov, cvp):
+    """NColProcessCandidate's loop after the first region got register r (covered: cov / cvp from NColBestCoverage,
+    None when r covers it whole): separate the part r holds, take it out of r's availability, and give the rest its
+    own regions the same way. A region the fold tests drop (`regfold`, _region_folds) or NColUpdateRegisterUsage puts
+    on the memory home (`single`) leaves its register free. -> the register of the first region that keeps one."""
+    sym = c.get("sym")
+    mr = "minreg" in walk_of(f) and cov and il_tupmap(f) is not None
+    if mr:                              # NColSeparateProcessedRegion: the minimized pieces, the minimized rest
+        held, rem = separate(f, c, c["ranges"], fill_appears(f, c, cvp or cov)[0])
+        rem = rem or []
+    else:
+        held = _intersect(c["ranges"], cov) if cov else [tuple(x) for x in c["ranges"]]
+        rem = _subtract(c["ranges"], held) if cov else []
+    fb = _fold_benefits(f, c) if cov else None
+    first = r
+    done[sym] = []
+    if fb is not None and _region_folds(f, c, fb, held):
+        first = None                    # folded away: the constant is written at its uses, no register
+    elif not _mem_singleton(f, c, held):    # (a singleton is rewritten on its memory home: the register stays free)
+        av[NUM[r]] = cut_of(f, c, av[NUM[r]], held)
+        done[sym] = [[r, held]]
+    for _k in range(8 if "remainder" in walk_of(f) else 0):   # the rest is a region of its own
+        if not rem:
+            break
+        if fb is not None and _rest_folds(f, c, fb, rem):
+            break
+        c2 = dict(c, ranges=rem, first=rem[0][0], last=rem[-1][1])
+        r2, _x = pick(f, c2, st, av, pw, prefs, extra=[], done=done)
+        if r2 is not None and "improve" in walk_of(f) and il_tupmap(f) is not None:
+            imp = _try_improve(f, c2, st, av, done, c2.get("_covered_p"), _bc_ctx(f), _block_spans(f))
+            if imp is not None:
+                r2 = imp[0]
+        cov2 = c2.pop("_covered", None)
+        cvp2 = c2.pop("_covered_p", None)
+        if r2 is None:                # folded, a memory operand, a stolen or forced register: not modelled
+            break
+        if mr and cov2:
+            h2, rem2 = separate(f, c2, rem, fill_appears(f, c2, cvp2 or cov2)[0])
+        else:
+            h2 = _intersect(rem, cov2) if cov2 else rem
+            rem2 = _subtract(rem, h2) if cov2 else []
+        if fb is not None and _region_folds(f, c, fb, h2):
+            pass
+        elif not _mem_singleton(f, c, h2):
+            av[NUM[r2]] = cut_of(f, c2, av[NUM[r2]], h2)
+            done[sym].append([r2, h2])
+            if first is None:
+                first = r2
+        rem = rem2 or []
+    return first
+
+
+def _fold_benefits(f, c):
+    """`regfold`: NColProcessCandidate's use benefits (FindUseBenefits 0x10068300 [C]) of a candidate whose one
+    definition is `mov T <- constant` and that is recalculable with a finite benefit at every use (_recomputable),
+    favoring speed: NColMdNoFoldBenefit's constant path gives a use 1 when it is a mov of the zero, 4 bytes or wider,
+    into memory (the immediate is longer than the register), else 0. -> dict(d = the definition, uses = {tuple:
+    benefit}) or None (another definition, favoring size: not modelled)."""
+    if "regfold" not in walk_of(f) or not f["state"].get("speed", 1):
+        return None
+    tm, T = il_tupmap(f), c.get("sym")
+    if tm is None or T is None or not _recomputable(f, c):
+        return None
+    ds, us = _defs_uses(f, c)
+    ds = sorted(ds)
+    d = tm[ds[0]]
+    if d["op"] != "mov" or d["srck"][:1] != [7]:
+        return None
+    try:
+        val = int(d["src"][0].split(":")[0], 0)
+    except ValueError:
+        return None
+    uses = {}
+    for n in sorted(set(us) - set(ds)):
+        u = tm[n]
+        w = u.get("words") or []
+        size = (w[4] & 0xfff) if len(w) > 4 else 0
+        uses[n] = 1 if size >= 4 and val == 0 and u["op"] == "mov" and u["dstk"][:1] != [1] else 0
+    return dict(d=ds[0], uses=uses)
+
+
+def _region_loads(f, c, held):
+    """NColBuildRegionLoads 0x100c96a0 [C; NColRepositionLoad's moved load counts as the load it replaces]: the
+    load points of a region with the ranges `held`. Per range, per block from its first to its last: in the first
+    block none when the range starts at a definition that does not read the candidate (NColIsNoLoadDef), one at the
+    start when that is no block tuple; a block entered at its head gets one load at its head when no predecessor
+    leaves with the candidate in the region (NColLiveOutInRegion: the predecessor's last tuple inside a range), else
+    one at the end of every predecessor that does not."""
+    tm, sym = il_tupmap(f), c.get("sym")
+    ctx = _bc_ctx(f)
+    bfirst, blast, preds = ctx["first"], ctx["last"], ctx["preds"]
+    held = sorted(tuple(x) for x in held)
+    live = lambda p: any(lo <= blast[p] <= hi for lo, hi in held)
+    out = []
+    for lo, hi in held:
+        b0, b1 = _blk_of(tm, lo), _blk_of(tm, hi)
+        if b0 is None or b1 is None:
+            continue
+        for b in range(b0, b1 + 1):
+            if b == b0:
+                if _noload_def(tm.get(lo), sym):
+                    continue
+                if tm[lo]["kind"] != "B":
+                    out.append(lo)
+                    continue
+            lv = [p for p in preds[b] if live(p)]
+            if not lv:
+                out.append(bfirst[b])
+            elif len(lv) != len(preds[b]):
+                out += [blast[p] for p in preds[b] if p not in lv]
+    return out
+
+
+def _region_folds(f, c, fb, held):
+    """NColProcessCandidateRegion's second fold test (0x10068680, after NColBuildRegionLoads) [C], favoring speed: a
+    region that did not take the whole lifetime's lists over (any region but a first one covered whole) is folded
+    away when MdmDefCost (1) times its loads and definitions, each 1 << 2 * the zone depth, is not below the benefits
+    of the uses in its ranges (NColBenefitOfUsesInRange per range)."""
+    tm, st = il_tupmap(f), f["state"]
+    held = sorted(tuple(x) for x in held)
+    w = lambda t: 1 << 2 * depth(st, _blk_of(tm, t))
+    inside = lambda t: any(lo <= t <= hi for lo, hi in held)
+    cost = sum(w(t) for t in _region_loads(f, c, held)) + (w(fb["d"]) if inside(fb["d"]) else 0)
+    return cost >= sum(b * w(u) for u, b in fb["uses"].items() if inside(u))
+
+
+def _rest_folds(f, c, fb, rem):
+    """NColProcessCandidateRegion's first fold test [C] for a region that is the rest of a lifetime: folded away when
+    MdmDefCost << 2 * the definition's zone depth (times the region's definitions, at least 1) is not below the
+    benefits of the uses between its first and last tuple (the benefit list is the lifetime's: uses of regions
+    handled before, lying between, count too)."""
+    tm, st = il_tupmap(f), f["state"]
+    w = lambda t: 1 << 2 * depth(st, _blk_of(tm, t))
+    lo, hi = rem[0][0], rem[-1][1]
+    return w(fb["d"]) >= sum(b * w(u) for u, b in fb["uses"].items() if lo <= u <= hi)
 
 
 _SIM_MEMO = {}

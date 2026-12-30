@@ -2799,7 +2799,59 @@ def ncolsim_foldcopy_tests():
               (len(av) > 80, av[-1][1]), (True, big["state"]["ntup"]))
 
 
-WANT_FOLDCOPY = (("17.00", [(146, 146), (145, 146), (144, 146)]), ("19.38", [(145, 147), (144, 147), (144, 147)]))
+WANT_FOLDCOPY = (("17.00", [(146, 146), (145, 146), (144, 146)]), ("19.38", [(146, 147), (145, 147), (145, 147)]))
+
+
+def ncolsim_improve_tests():
+    """docs/c2/ncolor.md 12.8, offline (tests/data/ncol/improve: ten generated functions, exports of 17.00 and 19.38
+    without --cov): the improvement step (NColIsLousyCoverage on the range bounds, the victim search and the window
+    as read), a region of the rest improved too, a recalculable constant's region folded away after it was separated
+    (`regfold`), a single-tuple region put on its memory home (`single`), a victim that can be recalculated at cost 0.
+    The whole run and the replay are right; each rule switched off loses picks."""
+    import gzip, json, io, contextlib, ncolsim as N
+    d = os.path.join(HERE, "tests", "data", "ncol", "improve")
+
+    def run(fs, walk):
+        ok = n = 0
+        for f in fs:
+            for k in ("_folds", "_bc", "_bc_sw"):
+                f.pop(k, None)
+            f["walk"] = walk
+            g = N.simulate(f, watch={"name": ""})
+            for c in f["cands"]:
+                if len(c["regions"]) == 1 and c["name"] in g:
+                    n += 1
+                    ok += N.ALIAS.get(c["regions"][0]["reg"]) == g[c["name"]]
+        return ok, n
+    for b, want, wrep in WANT_IMPROVE:
+        raw = gzip.open(os.path.join(d, "improve.%s.json.gz" % b)).read()
+        check("ncolsim improve %s: the export names no local path" % b,
+              any(x in raw for x in (b"/Users/", b"/home/", b"/private/", b":\\\\")), False)
+        fs = json.loads(raw)["functions"]
+        for f in fs:
+            N._uniq_names(f)
+        got = [run(fs, N.WALK_FULL)]
+        for k in ("regfold", "single", "improve"):
+            got.append(run(fs, tuple(x for x in N.WALK_FULL if x != k)))
+        try:
+            N.GAP_RECALC0 = False
+            got.append(run(fs, N.WALK_FULL))
+        finally:
+            N.GAP_RECALC0 = True
+        check("ncolsim improve %s: sim (right, all); without regfold; without single; without improve; without the "
+              "cost-0 victim" % b, got, want)
+        fs = json.loads(raw)["functions"]
+        for f in fs:
+            f["walk"] = N.WALK_FULL
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            N.cmd_replay(fs, show=0)
+        check("ncolsim improve %s: replay without `separate` records (the model's pieces, confirmed by the trace)" % b,
+              buf.getvalue().splitlines()[0].split(":")[1].split("single")[0].strip(), wrep)
+
+
+WANT_IMPROVE = (("17.00", [(269, 269), (264, 269), (268, 269), (264, 269), (269, 269)], "269 of 269"),
+                ("19.38", [(275, 275), (271, 275), (274, 275), (270, 275), (274, 275)], "275 of 275"))
 
 
 def ncolsim_split_tests():
@@ -3569,6 +3621,7 @@ ncolsim_ilread_tests()
 ncolsim_fold_tests()
 ncolsim_walk_tests()
 ncolsim_foldcopy_tests()
+ncolsim_improve_tests()
 ncolsim_split_tests()
 symkeys17_tests()
 

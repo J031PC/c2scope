@@ -22,7 +22,7 @@ def prio17_offline_tests():
                     n += 1
                     same += v == _dp.s32(c["prio"])
     check("prio17: NColPrioritizeCandidates' priority (one appearance cursor, 32-bit) = the traced L+0x48",
-          (n, same), (2644, 2629))
+          (n, same), (3221, 3206))
     check("prio17: NColColPriorityCompare: higher priority first, ties by the lower lifetime index, a 32-bit difference",
           (_dp.compare((5, 3), (4, 1)) < 0, _dp.compare((4, 1), (4, 3)) < 0, _dp.compare((0x7fffffff, 0), (-2, 1)) > 0),
           (True, True, True))

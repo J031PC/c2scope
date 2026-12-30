@@ -85,6 +85,7 @@ pub struct Rec {
     pub tmap: OnceCell<Option<Vec<Tup>>>,
     pub blkof: OnceCell<Vec<i64>>,
     pub bc: OnceCell<Bc>,
+    pub inputs: OnceCell<Option<il::Inputs>>,
     pub folds: OnceCell<HashMap<Key, (Vec<i64>, Vec<i64>)>>,
     pub cand_syms: OnceCell<Vec<Option<i64>>>,
     pub regorder: OnceCell<Vec<&'static str>>,
@@ -248,6 +249,7 @@ pub fn load(paths: &[String]) -> Vec<Rec> {
                 tmap: OnceCell::new(),
                 blkof: OnceCell::new(),
                 bc: OnceCell::new(),
+                inputs: OnceCell::new(),
                 folds: OnceCell::new(),
                 cand_syms: OnceCell::new(),
                 regorder: OnceCell::new(),
@@ -285,6 +287,10 @@ impl Rec {
             let tups = il::il_parse(self.il.as_ref().unwrap_or_else(|| die_key("il"))).unwrap_or_else(|_| crate::die("IndexError"));
             il::bc_ctx(&tups, crate::model::walk_has("swcase")).unwrap_or_else(|_| crate::die("IndexError"))
         })
+    }
+    /// il_inputs(f) of the record's IL (cached; None without an IL or when it cannot be read)
+    pub fn inputs(&self) -> Option<&il::Inputs> {
+        self.inputs.get_or_init(|| self.il.as_ref().and_then(|l| il::il_inputs(l).ok())).as_ref()
     }
     pub fn st(&self) -> &State {
         self.state.as_ref().unwrap_or_else(|| die_key("state"))

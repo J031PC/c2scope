@@ -190,10 +190,13 @@ source). Returns the remainder region still to process, or 0.
    fold the region away (0x10068994..); finally **R+0x1c = P** at 0x1006887b and the saved "next"
    is returned.
 8. **P != 0, partial** (from `NColBestCoverage`): unless recalculable, `NColIsLousyCoverage(R, n,
-   &b, &e, first, last)` (opt only: the deepest loop range intersecting the region is not covered)
+   &b, &e, first, last)` (opt only: the deepest loop range intersecting the region is not covered;
+   first / last are step 3's range bounds, not the first and last appearance)
    -> `NColTryToImproveAllocation(L, R, useable, b, e, &benefit, 0)` may replace P. Then
    `NColSeparateProcessedRegion(L, R, next, n)` cuts R down to the covered ranges (array TLS+0xf668)
-   and returns the remainder region, which becomes the function's return value.
+   and returns the remainder region, which becomes the function's return value. Unless the region
+   took the lifetime's own loads (fullCover, no region before, no rest), `NColBuildRegionLoads` and
+   the second fold test follow (12.8, rule 5).
 9. **P == 0**: in order
    * recalculable -> `NColFoldAwayRegion`;
    * opt and !(L+0x4c & 8): `NColTryFoldUses(R, L)`;
@@ -508,6 +511,8 @@ the CLI and of `il_predict` (the functions' module default stays the earlier wal
 | pwlink | 4.3's linked window lists (PWLinks; for traced inputs the hidden windows from the traced ties, windows and indices when they give the probe's visible lists) | 1 |
 | remainder | simulate processes the rest of a partly covered region again (without folds / MakePhysregAvail: worse, -3 sim) | - |
 | improve | NColIsLousyCoverage + NColTryToImproveAllocation on a partial BestCoverage region: search a register's gap, adjust the window, steal it over the window (4.9, 12.7); closes the last 19.38 sim misses | 19.38 sim +2 |
+| single | NColUpdateRegisterUsage: a single-tuple region whose instructions take the candidate as a memory operand is rewritten on its memory home and never takes its register out of the lists (12.8) | generated 19.38 +2 |
+| regfold | NColProcessCandidateRegion's fold tests per region for a recalculable constant: a region whose loads and definitions cost at least its uses' benefits is folded away, the first region that keeps a register is the result (12.8) | generated +10 / +14 |
 
 **The 84 replay misses of 12.5, by kind** (zlib 1.2.1 /O2, traced inputs; every one is now explained):
 
@@ -633,7 +638,8 @@ it). This was every remaining ilfull sim miss of zlib.
 
 **`remainder`** now (with minreg) gains: zlib sim +1, our sources +2 (it lost 3 with the unminimized rest).
 
-**`improve`** (`_lousy_coverage`, `_search_gap`, `_adjust_window`, `_try_improve`; 12.7): after a partial BestCoverage
+**`improve`** (`_lousy_coverage`, `_search_gap`, `_adjust_window`, `_steal_window`, `_try_improve`; 12.7; the search,
+the window and the bounds corrected from the code in 12.8, which is the description to trust): after a partial BestCoverage
 pick, NColIsLousyCoverage checks the deepest loop the region spans against the covering pieces; if lousy,
 NColSearchForRegionWithGap picks the cheapest already-processed region whose register is useable and free over the
 window (def cost with postdominators, FindSrcRegInterf in one block, hot-zone preference), NColAdjustWindow extends
@@ -641,7 +647,8 @@ the window over the hot zone and snaps it to whole blocks, and the region steals
 NColAddWindowToRegAvail / NColSubtractWindowFromRegion. On 19.38 this closes `lz_compress head$1` and `merge_runs
 b$1`; tests/data/ncol/split ilfull before 630 / 596 -> after (with the whole walk) 635 / 635.
 
-**Numbers** (WALK_FULL = WALK_READ + minreg, swcase, remainder, uniq, loadedmem, improve; IL_SIM, 12.6, in ilfull; each key
+**Numbers** (WALK_FULL = WALK_READ + minreg, swcase, remainder, uniq, loadedmem, improve, and since 12.8 single, regfold;
+IL_SIM, 12.6, in ilfull; each key
 measured on top of the others and left out in turn: none loses anywhere):
 
 | | replay int | sim | ilfull replay | ilfull sim |
@@ -1630,8 +1637,10 @@ committed); NColMakePhysregAvail, the PGO weights and the constants' fold path r
 | | 19.38 | 400 / 400 | 369 -> 371 / 371 | 369 -> 371 / 371 |
 | 22 / 17 other files of the same kind | 17.00 | 1581 / 1582 | 1491 / 1491 | 1491 / 1491 |
 | | 19.38 | 1190 / 1190 | 1126 / 1126 | 1126 / 1126 |
-| 300 / 300 generated functions, dense with calls, loops and zeros | 17.00 | 6441 / 6441 | 6121 / 6140 | 6119 / 6140 |
-| | 19.38 | 6974 / 6974 | 6484 / 6513 | 6485 / 6513 (99.6%) |
+| 300 / 300 generated functions, dense with calls, loops and zeros | 17.00 | 6441 / 6441 | 6121 -> **6140 / 6140** | 6119 -> **6140 / 6140** |
+| | 19.38 | 6974 / 6974 | 6484 -> **6513 / 6513** | 6485 -> **6513 / 6513** |
+| 60 / 60 functions generated after these fixes (seeds 9001..9003; a check, not a fitting set) | 17.00 | 1305 / 1305 | 1235 -> **1241 / 1241** | 1234 -> **1241 / 1241** |
+| | 19.38 | 1350 / 1350 | 1256 -> **1263 / 1263** | 1257 -> **1263 / 1263** |
 
 (19.38 has fewer files: some need headers its toolchain copy lacks.) The one priority miss is a use a fold added after the
 priorities were set (`prio_input` records that on 19.38, not on 17.00). What the misses gave:
@@ -1646,8 +1655,89 @@ priorities were set (`prio_input` records that on 19.38, not on 17.00). What the
 - **The export was cut short**: c2ncol kept 80 free ranges per register, so in a function with more than about 78 calls
   every register looked busy after the 80th. Now 400, with a warning when that is reached.
 
-The generated functions' misses that are left (0.4%) are open: in the ones looked at, the model finds a register that is
-free over the whole range and c2 takes another. Fixture `tests/data/ncol/foldcopy`, `ncolsim_foldcopy_tests`.
+Fixture `tests/data/ncol/foldcopy`, `ncolsim_foldcopy_tests`.
+
+**The generated functions' 49 misses, by cause** (48 replay / 49 sim candidates; every one read in
+NColProcessCandidateRegion and its callees, the unclear ones traced with `c2ncol.py --cov --dpa`; Python and Rust; the
+other rows of the table, the 19.38 corpus of 12.7 and every tests/data/ncol fixture keep every pick):
+
+| cause | 17.00 | 19.38 | state |
+|---|---|---|---|
+| A. the improvement step did not run, or took another window: a single NColBestCoverage choice, the final region a callee-saved register over [first appearance, last appearance] | 7 | 15 | fixed (1 to 4 below) |
+| B. a recalculable constant (the zero) with several regions tried and one left: the regions before it were folded away | 10 | 14 | fixed (5: `regfold`) |
+| C. a single-tuple region rewritten on its memory home, its register never taken | 0 | 2 (in A's count) | fixed (6: `single`) |
+| D. state: an earlier lifetime of several regions took a window from another lifetime for its rest | 2 | 0 | fixed (7) |
+
+1. **NColIsLousyCoverage tests the region's range bounds** [C]: its `first` / `last` arguments are the begin of the region's
+   first range and the end of its last one (step 3 of 3.2), not R+0x24 / R+0x28. The model compared the first and last
+   appearance with the loop's span, so a value live through a loop it is not used after never reached the step.
+2. **NColSearchForRegionWithGap as read** [C] (4.5 was right, the model was not): `FindSrcRegInterf` looks at the window's
+   tuples only (the model looked at the whole block and lost victims); the gap is cut to the run of ranges that touch each
+   other around the window, and its start moves behind a loop that ends before the window; a definition costs only when
+   it reaches the window (`NColPointReachesPoint`: its block reaches the window's, or in the same block it is before it
+   or inside a loop) and no later definition hides it in a block that post-dominates its own; a victim with one
+   definition that reads no register or memory (`NColEasyRecalc`: a constant) costs **-1**, one that `NColCanRecalc`
+   accepts and whose register sources hold a register at the gap's end costs **0** (`NColCanExtendAlreadyProcessed` for a
+   source that does not is not modelled: such a victim is costed by its definitions). Regions are visited in lifetime
+   index order, a lifetime's regions latest first; better = covers the zone, then cheaper, then longer.
+3. **NColAdjustWindow as read** [C]: the window grows over every zone around its begin that the gap's blocks enclose
+   (begin = the tuple before the zone's first block, end = the first tuple of the block after it), then forward block
+   by block while the block has one way on (no successor with another predecessor, no back arc) to a block of the same
+   zone that post-dominates it and that it dominates, and backward the same way; an end that reaches the gap's block is
+   the gap's own end, else the block's. The model snapped both ends to whole blocks.
+4. **The window's tests and its end** [C]: unless forced, the adjusted end must lie at another loop depth than the lousy
+   range's end, and the first use of the region at or after the window's begin must lie inside it
+   (`NColUsesInWindow`); a window that ends at a branch or switch tuple (kinds 0x11 / 0x13) that does not name the
+   candidate ends one tuple earlier (`NColSubtractWindowFromRegion`).
+5. **A region that is not the whole lifetime is tested for folding again, after its loads are known** [C, the end of
+   NColProcessCandidateRegion; the constant path of NColMdNoFoldBenefit]: when the candidate has finite fold benefits and
+   the region did not take over the lifetime's own load list (that is: any region but a first one covered whole),
+   `NColBuildRegionLoads` runs first and the region is folded away when `MdmDefCost * (loads + definitions) >=` the
+   benefits of the uses in its ranges, each weighted `1 << 2 * zone depth` favoring speed. Favoring speed MdmDefCost is 1
+   and a use of a constant is worth 1 only when it is a `mov` of the zero, 4 bytes or wider, into memory (the immediate
+   is 4 bytes longer than the register form), else 0. So for `x = y = z = 0` followed by loops that store the zero, the
+   region NColBestCoverage cuts around the definition (one definition, three uses worth 0) is folded away, its register
+   stays free, and the next region (one load at its head against two or more stores) keeps one. The rest of a lifetime
+   also passes the first test again (step 6 of 3.2) with the benefits of all uses between its first and last tuple, uses
+   of regions handled before included: the benefit list is the lifetime's, never trimmed. Loads (`_region_loads`): per
+   range and block, none in a range's first block when it starts at a definition that does not read the value, one when
+   it starts at another instruction; a block entered at its head gets one at the head when no predecessor leaves with
+   the value in the region, else one at the end of every predecessor that does not. A folded region is still pushed on
+   L+8, so the next one is never "the first".
+6. **Singletons go to memory after the fact** [C, NColUpdateRegisterUsage 0x10069e00; traced on g4 f10]: a region of one
+   tuple (or, without a definition, of several single tuples) whose instructions can all take the candidate as a memory
+   operand (`NColIsFoldableSingleton` -> `NColCanReplaceWithMem`) and that has a use, or a definition that is stored, is
+   rewritten on the memory home: R+0x1c = 0 and the register is **never cut** from the availability lists, although the
+   STORE probe (and so the export's `regions`) still shows the register NColProcessCandidateRegion gave it. `mov`
+   (0x13b) takes memory as the source of a copy into a register other than itself, or as the destination of a register
+   or a constant that fits 32 bits; the load-source path (L+0x30) is not modelled [I: "stored" is read as "the value is
+   used outside the region"].
+7. **The rest of a lifetime goes through the improvement step too** [C]: every region NColBestCoverage covers in part,
+   the first or a later one, asks NColIsLousyCoverage. The model improved first regions only, so a window the rest of
+   an earlier lifetime took was still its victim's, and a later candidate chose that victim again (g9 f16: t393's rest
+   takes r15 from z$1 over the loop; g4 f42 on 19.38: t529's rest takes t405's r15 at cost 0, so t419 takes c$1's rbp).
+   With this the cost-0 path of 2 is on; without it, it looked like a wrong rule.
+
+What replay needed (not c2 rules): a traced region that lies in a register another lifetime's region held is a window
+taken from that region, which shrinks by it; and for an export without `separate` records (no `--cov`) the pieces of
+a lifetime the trace left in several regions, or in one a fold or a steal left, are the model's own when the traced
+regions confirm them (same registers, first and last appearance inside; a traced region without one must be a single
+tuple), else `_clip_region`'s estimate [I] as before. With `--cov` exports of the same 600 functions replay and sim
+are also 6140 / 6140 and 6513 / 6513.
+
+Not modelled, and not needed by any measured pick: the P == 0 path's forced improvement and NColMakePhysregAvail (a
+region left without a register ends the model's walk of that lifetime), NColTryFoldUses, the fold benefits when
+favoring size (MdmDefCost is then the encoding's size), `NColCanExtendAlreadyProcessed` in the cost-0 victim test,
+NColRepositionLoad's moved load (counted as the load it replaces). In the export, `choices` gives a register name
+(`eax` / `rax`) for a NColDeterminePhysregAvail call that returned none, and a `cover N` record means register N
+covered the whole region, not NColBestCoverage (that one leaves `cov` records).
+
+cl 17.00 x86 does not get these rules by default (section 15, `X86_WALK_OFF`): its traces contradict them.
+
+Fixture `tests/data/ncol/improve` (ten of the generated functions, both builds, exported without `--cov`),
+`ncolsim_improve_tests`: sim and replay 269 / 269 (17.00) and 275 / 275 (19.38), 10 and 9 picks wrong before; without
+`regfold` 264 and 271, without `single` 268 and 274, without `improve` 264 and 270, without the cost-0 victim 269 and
+274. foldcopy's 19.38 sim count rose from 145 to 146 of 147 (t363, r13: the window as read).
 
 ## 13. The split/spill report and the original's frame, side by side (tools/ncolspill.py, 2026-11-23)
 
@@ -1708,7 +1798,7 @@ tools/c2rs is built; `C2SCOPE_PY=1` or a checkout without the build keeps the Py
 four commands reach with the CLI's records: the priority formula, the order walk with every WALK_FULL rule (extra,
 cut, extend with il_proc_folds' fold test, r15b, strict, used, cover = NColBestCoverage, bound, pwlink, minreg with
 NColSeparateProcessedRegion / NColRangesToMinTupleRegions, swcase, remainder, uniq, loadedmem, improve =
-NColIsLousyCoverage / NColTryToImproveAllocation), the preference-window
+NColIsLousyCoverage / NColTryToImproveAllocation, single, regfold), the preference-window
 lists (PWLinks, il_prefwin_lists), replay, simulate (traced buckets, the model's priorities) and il_inputs (il_parse,
 il_blocks, the loop / zone depths, _lifetimes). What those commands never reach from an export is not ported:
 `prefs_src` / `prio_of` / `lists` / `_foldsim` records and `constfold` (the il* commands set them), whatif and the
@@ -1787,6 +1877,12 @@ corpus' set), 95 functions, 2484 candidates):
 | tests/data/ncol_x86 (c1, c2, fp, sum: the x64 fixtures compiled for x86) | 228 / 229 | 90 / 90 | 108 / 111 | 198 / 201 |
 
 With 12.8's fixes (2026-12-30) the x86 rows' replay is 2077 / 2132 (97.4%) on zlib and 111 / 111 xmm on the fixtures.
+With 12.8's second round (the same day) it is **2101 / 2132 (98.5%)**: replay takes a traced region that lies in another
+lifetime's register out of that lifetime's ranges. The x86 default walk leaves out `improve`, `single` and `regfold`
+(`X86_WALK_OFF`): those rules were read in the x64-target compiler and checked with `--cov` / `--dpa`, which x86 does not
+have, and on the zlib exports they lose picks (replay 2087 with them; `improve` alone 2094; sim 2103 against 2102). What
+the x86 compiler does differently there is open (the first case to trace: inflate.c syncsearch `buf`, where the rules
+take ebp from `have` over the loop and c2 keeps ecx for the one use) [I].
 
 For comparison, x64 (sections 9, 12): replay 2669 / 2669, sim 2670 / 2690 on zlib. Reordering alone (esi edi ebx ebp
 after the scratch registers, the x64 walk otherwise) gives 2028 / 2132: ebx / ebp are a fallback, not a place in the

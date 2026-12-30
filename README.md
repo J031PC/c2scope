@@ -125,7 +125,7 @@ Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/su
 | `tools/c2rs` (`c2scope`) | the Rust engine: `c2scope rasim` (c2's priority formula and colouring order: `check`, `order`, `blocks`, `need`; also as `rasim`), and the fast paths of symkeys, slots, the schedulers, NColor and the trace reader | tools/c2rs/README.md |
 | `tools/ncolsteps.py` | cl 17.00 x86: NColor step by step: who holds which register at a tuple, who lost one to whom, the flow graph | docs/c2/c2force.md "NColor step by step" |
 | `tools/c2ncol.py` | the x64 allocator NColor traced: candidates, priority order, regions, registers (`--export` for the model) | docs/c2/ncolor.md |
-| `tools/ncolsim.py` | NColor's model, offline: `replay`/`sim`, `whatif` register edits (prio/bucket/app/split), IL-only inputs. On code it was not tuned on it gives c2's register for 99.6% to 100% of the values (VS2012 and VS2022 x64) | docs/c2/ncolor.md, measured in 12.8 |
+| `tools/ncolsim.py` | NColor's model, offline: `replay`/`sim`, `whatif` register edits (prio/bucket/app/split), IL-only inputs. On 60 generated functions made after its last change it gives c2's register for every value (1241 of 1241 on VS2012 x64, 1263 of 1263 on VS2022 x64) | docs/c2/ncolor.md, measured in 12.8 |
 | `tools/ncolspill.py` | split/spill report of an export + frame load/store side-by-side for two listings | docs/c2/ncolor.md §13 |
 | `tools/regback.py` | the register allocator run backwards: the condition each of the original's registers needs, and which draft variables the original did not have | docs/c2/regback.md |
 | `tools/callform.py` | call census by dispatch form, two listings: missing block vs allocator in one command | docs/c2/callform.md |
