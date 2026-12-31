@@ -418,15 +418,30 @@ def neartriage_round9_tests():
     # `__real@` names) and the same at 0xd9a000 with its constants at absolute addresses (the original)
     if X64 or ARCH:
         return
+    import struct
     import neartriage as NT
     D = os.path.join(HERE, "tests", "data", "neartriage_tab")
-    code = ("import sys, struct; sys.path.insert(0, %r); import neartriage as NT\n"
-            "tab = {0x1470f20: struct.pack('<d', 3.5), 0x1470f28: struct.pack('<d', float(sys.argv.pop(1)))}\n"
-            "class Img:\n    def __init__(self, p): pass\n    def read(self, v, n): return tab[v][:n]\n"
-            "NT.Img = Img\nsys.exit(NT.main(sys.argv[1:]))\n" % os.path.join(HERE, "tools"))
-    run = lambda v, *a: subprocess.run([sys.executable, "-c", code, v, os.path.join(D, "fc_orig.s"),
-                                        os.path.join(D, "fc_draft.s"), "--image", "x"] + list(a),
-                                       capture_output=True, text=True, cwd=HERE).stdout
+    d = tempfile.mkdtemp(prefix="ntfc_")
+
+    def image(second):
+        """A PE with the two constants at the addresses fc_orig.s reads (0x1470f20, 0x1470f28)."""
+        data = struct.pack("<dd", 3.5, second)
+        h = bytearray(0x200)
+        h[:2], h[0x40:0x44] = b"MZ", b"PE\0\0"
+        struct.pack_into("<I", h, 0x3c, 0x40)
+        struct.pack_into("<HHIIIHH", h, 0x44, 0x14c, 1, 0, 0, 0, 224, 0x102)
+        struct.pack_into("<H", h, 0x58, 0x10b)
+        struct.pack_into("<III", h, 0x58 + 28, 0x1400000, 0x1000, 0x200)
+        struct.pack_into("<I", h, 0x58 + 60, 0x200)
+        body = bytes(0x1470f20 - 0x1401000) + data         # the section at 0x1401000, the constants at its end
+        struct.pack_into("<8sIIII", h, 0x58 + 224, b".rdata", len(body), 0x1000, len(body), 0x200)
+        q = os.path.join(d, "i%s.exe" % second)
+        with open(q, "wb") as f:
+            f.write(bytes(h) + body)
+        return q
+    run = lambda v, *a: subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"),
+                                        os.path.join(D, "fc_orig.s"), os.path.join(D, "fc_draft.s"),
+                                        "--image", image(float(v))] + list(a), capture_output=True, text=True, cwd=HERE).stdout
     same, other = run("0.25", "--region", "3"), run("0.5", "--region", "3")
     check("neartriage --region K --image: the same float constant (the original's value at its address, the draft's "
           "`__real@` hex) is an equal line, with the value after it",
@@ -493,9 +508,11 @@ def neartriage_comments_tests():
           "in place and no region is `same opcodes, other operands`",
           ("in place: 33 of 33" in r, "other operands" in r), (True, False))
     lst = NT.read_orig(os.path.join(D, "fc_orig_comments.s"))
+    note = os.path.join(tempfile.mkdtemp(prefix="ntnote_"), "n.s")
+    open(note, "w").write("00000010 call 0x20 ; -> ?f@@YAXXZ\n00000015 ret   ; done\n")
     check("neartriage: the comment is cut from the line, a `; -> SYMBOL` comment is kept",
-          ([x for x in lst if ";" in x[1]], NT.LINE_COMMENT.sub("", "00000010 call 0x20 ; -> ?f@@YAXXZ\n00000015 ret   ; done\n")),
-          ([], "00000010 call 0x20 ; -> ?f@@YAXXZ\n00000015 ret\n"))
+          ([x for x in lst if ";" in x[1]], [tuple(x) for x in NT.read_orig(note)]),
+          ([], [("call", "0x20 ; -> ?f@@YAXXZ"), ("ret", "")]))
     r = run("callset.py", os.path.join(D, "fc_orig_comments.s"), os.path.join(D, "fc_draft.s"))
     check("callset: a commented call line names its target alone",
           bool(re.search(r"\?g@@YAMM@Z = 0xd99ac0\s+2\s+2", r)), True)

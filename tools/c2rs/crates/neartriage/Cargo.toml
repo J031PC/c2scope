@@ -1,0 +1,16 @@
+[package]
+name = "neartriage"
+version.workspace = true
+edition.workspace = true
+description = "tools/neartriage.py: the class of a near miss between two listings (and --regions, --by-case)"
+
+[dependencies]
+c2core.workspace = true
+c2force.workspace = true
+inlinefind.workspace = true
+metrics.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+indexmap.workspace = true
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }

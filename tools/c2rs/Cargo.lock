@@ -46,6 +46,7 @@ dependencies = [
  "inlinefind",
  "metrics",
  "ncolsim",
+ "neartriage",
  "opsites",
  "rasim",
  "sched",
@@ -203,6 +204,21 @@ dependencies = [
  "c2core",
  "indexmap",
  "trace",
+]
+
+[[package]]
+name = "neartriage"
+version = "0.1.0"
+dependencies = [
+ "c2core",
+ "c2force",
+ "iced-x86",
+ "indexmap",
+ "inlinefind",
+ "metrics",
+ "regex",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

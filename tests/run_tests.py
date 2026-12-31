@@ -6361,6 +6361,17 @@ def neartriage_hint_tests():
 neartriage_hint_tests()
 
 
+def neartriage_saved_tests():
+    """c2scope neartriage (tools/c2rs/crates/neartriage) against saved answers, no compile."""
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "neartriage_saved.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^neartriage_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    check("neartriage: the saved answers (tests/neartriage_saved.py: verdicts, regions, by-case, batch, listing on "
+          "synthetic listings and compiles of the fixtures)", bool(m) and m.group(1) == m.group(2), True)
+
+
+neartriage_saved_tests()
+
+
 def opsites_sse_nary_tests():
     """opsites.nary on a sum whose steps are SSE instructions (no linear result to follow): a status, not a KeyError
     (Spore 0x00d6b020, reported by the spore-decomp session). tests/data/opsites/sse_nary.cpp against the listing of
