@@ -22,3 +22,10 @@ int sh_own(int k) { switch (k) { case 0: use(V(1)); break; case 1: use(V(2)); br
 int sh_inl(int k) { switch (k) { case 0: h1(1); break; case 1: h1(2); break; case 2: h1(3); break;
                                  case 3: h1(4); break; case 4: h1(5); break; case 5: h1(6); break;
                                  case 6: h1(7); break; case 7: h1(8); break; } return 0; }
+// float arithmetic: x87 without /arch, SSE scalar with /arch:SSE /fp:fast
+float fl(const float* a, const float* b, int n) { float s = 0; for (int i = 0; i < n; i++) s += a[i] * b[i] + a[i] - b[i] * 0.5f; return s * s; }
+// under /arch:SSE /fp:fast: all float (SSE) against a double literal and sqrt() in the expression (x87)
+extern "C" double sqrt(double);
+#pragma intrinsic(sqrt)
+void nrm_f(float* v, const float* a) { float d = a[0]*a[0] + a[1]*a[1] + a[2]*a[2] + a[3]*a[3]; v[0] = a[0] * d; v[1] = a[1] * d; v[2] = a[2] * d; v[3] = a[3] * d; }
+void nrm_d(float* v, const float* a) { float d = a[0]*a[0] + a[1]*a[1] + a[2]*a[2] + a[3]*a[3]; d = (float)(1.0 / sqrt((double)d)); v[0] = a[0] * d; v[1] = a[1] * d; v[2] = a[2] * d; v[3] = a[3] * d; }

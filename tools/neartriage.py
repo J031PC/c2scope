@@ -46,7 +46,8 @@ c2scope command to run next. The other classes found are listed after it with th
                    mixed                                                     -> regmap, rasim want
   pad            only an alignment pad (npad) on one side                                        -> loopheads
 Before the class, `frame:` lines say what one side's frame has and the other's lacks: a /GS cookie, an EH frame, an
-aligned stack (`and esp, -N`), one slot per address-taken temporary (`slot sharing is off`); neartriage.md 2.1.
+aligned stack (`and esp, -N`), x87 float code against SSE scalar (a missing /arch:SSE), one slot per address-taken
+temporary (`slot sharing is off`); neartriage.md 2.1.
 
 Batch: DIR holds pairs NAME.orig.s + NAME.draft.{s,asm,cod,obj} or NAME/orig.s + NAME/draft.{s,asm,cod,obj}; a manifest
 is JSONL rows {"name", "orig", "draft", "func"?, "src"?, "truth"?}. A row with "truth" (a class or a list of
@@ -1600,16 +1601,29 @@ def type_evidence(A, B):
 
 # ---- the frame as a whole: a /GS cookie, an EH frame, an aligned stack on one side only ----
 
+X87_FLOAT = re.compile(r"f(?:i?ld|i?stp?|i?add|i?mul|i?subr?|i?divr?|addp|mulp|subr?p|divr?p|sqrt|abs|chs|xch|"
+                       r"u?comi?p?p?|ldz|ld1|sin|cos|patan|rndint)$")
+X87_ARITH = re.compile(r"f(?:i?add|i?mul|i?subr?|i?divr?|addp|mulp|subr?p|divr?p|sqrt)$")
+SSE_SCALAR = re.compile(r"(?:mov|add|sub|mul|div|sqrt|min|max|u?comi|rsqrt|rcp)s[sd]$|cvt\w+$")
+
+
 def frame_facts(lst):
     """What a listing says about its function's frame: gs (a /GS cookie), eh (an EH registration through fs:[0]),
     align (N of `and esp, -N` in the prologue, 0 without), frame (sub esp, N), taken / sites (distinct local slots whose
     address is taken with lea, and the lea instructions that do it; x86, None when the depth walk fails)."""
-    f = dict(gs=False, eh=False, align=0, frame=None, taken=None, sites=0)
+    f = dict(gs=False, eh=False, align=0, frame=None, taken=None, sites=0, x87=0, sse=0, sse2=0, x87ops=0, sseops=0)
     try:
         ct = tsweep.cs_text(lst)
     except Exception:
         return f
     for k, ((mn, ops), raw) in enumerate(zip(ct, lst)):
+        if X87_FLOAT.match(mn):
+            f["x87"] += 1
+            f["x87ops"] += bool(X87_ARITH.match(mn))
+        elif SSE_SCALAR.match(mn) and "xmm" in ops:
+            f["sse"] += 1
+            f["sse2"] += mn.endswith("sd") or "sd2" in mn
+            f["sseops"] += bool(re.match(r"(add|sub|mul|div|sqrt)s[sd]$", mn))
         text = ops + " " + " ".join(str(x) for x in raw if isinstance(x, str))
         if "security_check_cookie" in text or "security_cookie" in text or mn == "xor" and (
                 re.fullmatch(r"[er]ax, [er]sp", ops) or k < 16 and ops == "eax, ebp"):
@@ -1665,10 +1679,46 @@ def frame_lines(fa, fb):
             if big >= 16 else
             "8-byte data on the frame (two doubles or __int64 locals whose address is taken in a loop; frame.md 4.4), "
             "or a whole-program build's alignment decision (c2force `frame FUNC align on|off|pad`)"))
+    fl = float_line(fa, fb)
+    out += [fl] if fl and "/arch" in fl else []
     if out:
         out[-1] += ". Fix this first: every later class is measured through it"
+    out += [fl] if fl and "/arch" not in fl else []
     share = sharing_line(fa, fb)
     return out + ([share] if share else [])
+
+
+def float_line(fa, fb):
+    """One side's float code is x87 and the other's SSE scalar (a flag), or one side does more of its arithmetic on
+    x87 inside SSE code (a double in the expression)."""
+    def share(f):
+        n = f["x87"] + f["sse"]
+        return (f["x87"] / n, n) if n else (0.0, 0)
+    (xa, na), (xb, nb) = share(fa), share(fb)
+    if min(na, nb) >= 6 and abs(xa - xb) >= 0.5 and max(xa, xb) >= 0.7 and min(xa, xb) <= 0.3 and \
+            not (fa["sse"] and fb["sse"]):          # (SSE scalar code on both sides: both were built with /arch)
+        xs, ss = (("the original", fa), ("the draft", fb)) if xa > xb else (("the draft", fb), ("the original", fa))
+        arch = "/arch:SSE2" if ss[1]["sse2"] else "/arch:SSE"
+        fix = ("compile the draft with %s and /fp:fast (cl 15.00 computes on x87 under /fp:precise even with /arch:SSE)"
+               % arch if xs[0] == "the draft" else
+               "compile the draft without %s (or the original's unit was /fp:precise: cl 15.00 then computes on x87 even "
+               "with /arch:SSE)" % arch)
+        return ("%s's float code is x87 (%d of its %d float instructions: fld, fmul, fstp ..) and %s's is SSE scalar "
+                "(%d of %d: movss, mulss ..): %s. With the flag already there, the expressions are double on the x87 "
+                "side: under /arch:SSE only float arithmetic is SSE (docs/c2/x87.md 10; a `1.0` literal, sqrt(), a "
+                "double local). What the code says about its flags: docs/c2/lift2il.md \"Flags the code shows\" "
+                "(tools/flagfix.py)" % (xs[0], xs[1]["x87"], xs[1]["x87"] + xs[1]["sse"], ss[0],
+                                                     ss[1]["sse"], ss[1]["x87"] + ss[1]["sse"], fix))
+    if fa["sse"] and fb["sse"] and abs(fa["x87ops"] - fb["x87ops"]) >= 2 and \
+            max(fa["x87ops"], fb["x87ops"]) >= 2 * max(min(fa["x87ops"], fb["x87ops"]), 1):
+        more, less = (("the draft", fb), ("the original", fa)) if fb["x87ops"] > fa["x87ops"] else \
+            (("the original", fa), ("the draft", fb))
+        return ("both sides have SSE scalar code (both built with /arch:SSE), but %s does %d arithmetic operations on x87 (fmul, fdiv, fsqrt ..) and %s %d: "
+                "under /arch:SSE a float expression is SSE and anything that touches a double is x87 (docs/c2/x87.md "
+                "10, rule 6; crit1500-values.md T4): a `1.0` literal, sqrt() or another double function, a double "
+                "local or parameter in the expression on %s's side (`1.0f`, sqrtf, a float temporary keep it in "
+                "SSE)" % (more[0], more[1]["x87ops"], less[0], less[1]["x87ops"], more[0]))
+    return None
 
 
 def sharing_line(fa, fb):

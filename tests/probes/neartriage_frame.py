@@ -43,6 +43,16 @@ def neartriage_frame_tests():
           "names the side and both known causes",
           ("slot sharing is off in the original" in a, "slots.md 1a" in a, "volatile" in a and "inline helpers" in a,
            "slot sharing is off in the draft" in b), (True,) * 4)
+    sse = build("sse", "/GS-", "/arch:SSE", "/fp:fast")
+    a, b = run(sse, "fl", plain, "fl"), run(plain, "fl", sse, "fl")
+    check("neartriage: x87 float code on one side and SSE scalar on the other is the first line and names the flag "
+          "(either side)",
+          ("frame: the draft's float code is x87" in first(a), "compile the draft with /arch:SSE and /fp:fast" in first(a),
+           "frame: the original's float code is x87" in first(b), "without /arch:SSE" in first(b)), (True,) * 4)
+    a = run(sse, "nrm_f", sse, "nrm_d")
+    check("neartriage: both sides SSE, one with its arithmetic on x87: a line that names doubles in the expression",
+          ("the draft does" in a and "arithmetic operations on x87" in a, "x87.md" in a, "/arch:SSE2" in first(a)),
+          (True, True, False))
     a = run(plain, "gs", plain, "gs")
     check("neartriage: no frame line when the two sides agree", "frame:" in a, False)
 
