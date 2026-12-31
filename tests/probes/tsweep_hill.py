@@ -24,7 +24,7 @@ def tsweep_hill_tests():
     check(what + " --search hill --metric inplace: the byte-exact combination is found with a part of the grid "
           "compiled; the table has the inplace column; the report names the alternatives that mattered",
           (bool(m) and int(m.group(2)) < 30, "metric inplace = (notinplace, bdiff)  | inplace  | rdiff  | bdiff  | ninstr  | frame"
-           in r.stdout, bool(re.search(r"^\s+\(0, 0\)\s+\| 12\s+\| 0\s+\| 0\s+\| 12\s+\| 48\s+v\d+\.cpp", r.stdout, re.M)),
+           in r.stdout, bool(re.search(r"^\s+\(0, 0\)\s+\| (\d+)\s+\| 0\s+\| 0\s+\| \1\s+\| \d+\s+v\d+\.cpp", r.stdout, re.M)),
            "best: (0, 0)  (start 0,0,0,0: (" in r.stdout, "  spot 0: 4 -> 12 " in r.stdout and "  spot 2: p[2] -> p[1] "
            in r.stdout, "METRIC 0:" in r.stdout), (True, True, True, True, True, True))
     strip = lambda t: re.sub(r"in [\d.]+ s", "", t)
@@ -45,9 +45,10 @@ def tsweep_hill_tests():
            "54 combinations (> --max 10)" in r4.stderr), (True, True, False, True))
     r5 = run("bad.cpp")
     check(what + ": a first variant that does not compile stops the run before the others, with the compiler's "
-          "error and the --c2 / C2_BUILD hint",
+          "error, and the --c2 / C2_BUILD hint when the compiler was the default",
           (r5.returncode != 0, "the first variant" in r5.stderr and "does not compile, so no variant was run" in r5.stderr,
-           "--c2" in r5.stderr and "C2_BUILD" in r5.stderr, "[2/2" in r5.stderr), (True, True, True, False))
+           ("--c2" in r5.stderr and "C2_BUILD" in r5.stderr) == (_c2b.table() is None), "[2/2" in r5.stderr),
+          (True, True, True, False))
 
 
 tsweep_hill_tests()

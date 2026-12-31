@@ -91,6 +91,9 @@ def c2force_verdict_tests():
     check("c2force exit statuses: the verdicts and c2force's earlier statuses are distinct numbers (offline)",
           (sorted(set(C.EXIT.values())), C.EXIT["MATCH"], C.EXIT["STUCK"], C.EXIT["NOTHING_DERIVED"]),
           ([0, 1, 2, 3, 4, 5, 6, 7], 0, 5, 5))
+    if BUILD.startswith("17.") and not X64:
+        skip("c2force verdicts (4 checks)", "cl 17.00 x86 has c2force17.py's options, no --derive")
+        return
     d = _tf.mkdtemp(prefix="c2force_verdict_")
     src = os.path.join(HERE, "tests", "data", "c2force", "sched.c")
     rc, out = _c2f(src, "--func", "args", "--asm-vs", src, "--derive", "scrach", "--json", os.path.join(d, "e.json"))
@@ -257,6 +260,9 @@ def c2force_rounds_tests():
     check("c2force directive_set: the directive lines and `# dropped:` lines, sorted; other comments left out "
           "(offline)", (C.directive_set(f1) == C.directive_set(f2), C.directive_set(f1)),
           (True, ("# dropped: reg f a esi", "order f 0 2 < 1", "scratch f t1 eax")))
+    if BUILD.startswith("17.") and not X64:
+        skip("c2force --rounds / --revise (3 checks)", "cl 17.00 x86 has c2force17.py's options, no --derive")
+        return
     src = os.path.join(HERE, "tests", "data", "c2force", "sched.c")
     rc1, out1 = _c2f(src, "--func", "args", "--asm-vs", src, "--rounds", "5")
     rc2, out2 = _c2f(src, "--func", "args", "--asm-vs", src, "--revise")
