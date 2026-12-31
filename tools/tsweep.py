@@ -434,6 +434,8 @@ def _orig_instrs(path):
             else:
                 bt.update((int(w[1], 16) + k, int(x)) for k, x in enumerate(w[2:]))
             continue
+        if ";" in ln and not ln.startswith("#"):       # a trailing ` ; comment` (a value, a note) is no operand text
+            ln = re.sub(r"\s+;(?! -> ).*$", "", ln.rstrip("\n"))
         p = ln.split(None, 2)
         if len(p) >= 2 and p[0].startswith("+0x"):     # offset form: "+0xOFF  mn  ops", jumps to "+0xOFF"
             p[0] = p[0][1:]

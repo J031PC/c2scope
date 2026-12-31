@@ -6049,6 +6049,23 @@ NARROW = {"al": 8, "bl": 8, "cl": 8, "dl": 8, "ah": 8, "bh": 8, "ch": 8, "dh": 8
 
 
 def unspill_votes(asm, asm_func, asm_vs):
+    """unspill_votes_py in Rust (lib.rs, unspill_votes)."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return unspill_votes_py(asm, asm_func, asm_vs)
+    lst = tsweep.listing_cs_offsets(asm, asm_func)
+    ours = [[lst[o].split()[0], lst[o].split(None, 1)[1] if " " in lst[o] else ""] for o in sorted(lst)]
+    try:
+        got = json.loads(m.c2force("unspillvotes", json.dumps({"ours": ours, "orig": [list(x[:2]) for x in tsweep.orig_instrs(asm_vs)]})))
+    except (TypeError, ValueError):
+        return unspill_votes_py(asm, asm_func, asm_vs)
+    votes = collections.defaultdict(collections.Counter)
+    for k, r, n in got:
+        votes[k][r] += n
+    return votes
+
+
+def unspill_votes_py(asm, asm_func, asm_vs):
     """{k<value>: Counter(the original's register)}: aligned instructions (same mnemonic, operands of the same kind
     where an immediate and a register both count as a value) where we have an immediate and the original, in the same
     position, an integer register: the original keeps that constant in a register there (`mov byte [esi+0x188], 0`

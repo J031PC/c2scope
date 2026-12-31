@@ -1760,6 +1760,51 @@ def hookmore_cases():
     return n, bad
 
 
+def unspill_votes_cases():
+    """unspill_votes (lib.rs) against unspill_votes_py on generated listing pairs (ours with immediates, the
+    original with registers at some of those places, lines inserted and removed)."""
+    import random
+    if sys.modules.get("c2scope_py") is None:
+        return 0, 0
+    R = random.Random(97)
+    regs = ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp", "al", "bl", "ch", "dh", "ax", "si", "bp", "sp", "xmm1", "st(1)"]
+    imms = ["0", "1", "0xff", "-1", "0x80", "0xffff", "0xffffffff", "255", "0x7f", "-0x80", "0x12345678"]
+    mems = ["dword ptr [esi + 0x188]", "byte ptr [eax]", "word ptr [esp + 4]"]
+    n = bad = 0
+    old = (C.tsweep.listing_cs_offsets, C.tsweep.orig_instrs)
+    try:
+        for case in range(1500):
+            ours = []
+            for _ in range(R.randint(0, 30)):
+                mn = R.choice(["mov", "cmp", "add", "push", "FADDP", "fmul", "ret", "test"])
+                ops = [R.choice(mems + regs + imms) for _k in range(R.choice([0, 1, 2, 2, 2]))]
+                if mn.lower().startswith("f") and R.random() < 0.7:
+                    ops = R.choice([["st(1)", "st(0)"], ["ST(0)", "ST(2)"], ["st(3)"]])
+                ours.append((mn, ", ".join(ops)))
+            orig = []
+            for mn, ops in ours:
+                r = R.random()
+                if r < 0.08:
+                    continue
+                if r < 0.16:
+                    orig.append(("nop", ""))
+                o = [R.choice(regs) if x in imms and R.random() < 0.5 else R.choice(imms) if x in imms and R.random() < 0.2 else x
+                     for x in (ops.split(", ") if ops else [])]
+                orig.append((mn if R.random() < 0.95 else "sub", ", ".join(o)))
+            C.tsweep.listing_cs_offsets = lambda a_, f_, ours=ours: {4 * k: (m + " " + o).strip() for k, (m, o) in enumerate(ours)}
+            C.tsweep.orig_instrs = lambda p_, orig=orig: list(orig)
+            norm = lambda v: [(k, list(c.items())) for k, c in v.items()]  # noqa: E731
+            a_, b_ = norm(C.unspill_votes_py("a", "f", "o")), norm(C.unspill_votes("a", "f", "o"))
+            n += 1
+            if a_ != b_:
+                bad += 1
+                if bad <= 3:
+                    print("DIFF unspill_votes\n  ours %r\n  orig %r\n  py %r\n  rs %r" % (ours, orig, a_, b_))
+    finally:
+        C.tsweep.listing_cs_offsets, C.tsweep.orig_instrs = old
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1978,6 +2023,8 @@ def main():
         mn, mbad = branch_scan_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = hookmore_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = unspill_votes_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "unspillvotes" => unspill_votes(&inp).map(|v| v.to_string()),
         "hookmore" => hookmore::answer(&inp).map(|v| v.to_string()),
         "branchscan" => branch_scan(&inp).map(|v| v.to_string()),
         "frameshape" => frame_shape(&inp).map(|v| v.to_string()),
@@ -972,3 +973,75 @@ fn branch_scan(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
 }
 
 mod hookmore;
+
+/// unspill_votes (tools/c2force.py): aligned instructions where ours has an immediate and the original an integer
+/// register. IN {ours: [[mn, ops]], orig: [[mn, ops]]} -> [[k<value>, register, count]] in first-vote order.
+fn unspill_votes(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let two = regex::Regex::new(r"^\s*(st\(\d\))\s*,\s*(st\(\d\))\s*$").unwrap();
+    let side = |v: &serde_json::Value| -> Result<Vec<(String, Vec<String>)>, String> {
+        let mut out = vec![];
+        for x in v.as_array().ok_or("no listing")? {
+            let (mn, ops) = (x[0].as_str().ok_or("mn")?, x[1].as_str().ok_or("ops")?);
+            if !mn.is_ascii() || !ops.is_ascii() {
+                return Err("not ascii".to_string());
+            }
+            let (mn, mut ops) = (mn.to_lowercase(), ops.to_lowercase());
+            if mn.starts_with('f') {
+                if let Some(m) = two.captures(&ops) {
+                    ops = if &m[1] == "st(0)" { m[2].to_string() } else { m[1].to_string() };
+                }
+            }
+            let l = if ops.trim().is_empty() { vec![] } else { ops.split(',').map(|o| o.trim().to_string()).collect() };
+            out.push((mn, l));
+        }
+        Ok(out)
+    };
+    let (ours, orig) = (side(&inp["ours"])?, side(&inp["orig"])?);
+    let key = |x: &(String, Vec<String>)| format!("{}\x1f{}", x.0, x.1.iter().map(|o| if o.contains('[') { "M" } else { "V" }).collect::<Vec<_>>().join("\x1f"));
+    let (a, b): (Vec<String>, Vec<String>) = (ours.iter().map(key).collect(), orig.iter().map(key).collect());
+    let (x, y) = metrics::intern(&a, &b);
+    let imm = regex::Regex::new(r"^-?(?:0x[0-9a-f]+|\d+)$").unwrap();
+    let reg = regex::Regex::new(r"^(?:e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp)$").unwrap();
+    let mut votes: Vec<(String, String, u64)> = vec![];
+    for (tag, i1, i2, j1, j2) in metrics::opcodes(&x, &y) {
+        if !matches!(tag, metrics::Tag::Equal | metrics::Tag::Replace) || i2 - i1 != j2 - j1 {
+            continue;
+        }
+        for (i, j) in (i1..i2).zip(j1..j2) {
+            if a[i] != b[j] {
+                continue;
+            }
+            for (p, q) in ours[i].1.iter().zip(orig[j].1.iter()) {
+                if !(imm.is_match(p) && reg.is_match(q)) {
+                    continue;
+                }
+                let (neg, t) = match p.strip_prefix('-') { Some(t) => (true, t), None => (false, p.as_str()) };
+                let v = match t.strip_prefix("0x") {
+                    Some(h) => i128::from_str_radix(h, 16),
+                    None if t.len() > 1 && t.starts_with('0') && t.bytes().any(|c| c != b'0') => return Err("a decimal with a leading zero".to_string()),
+                    None => t.parse::<i128>(),
+                }.map_err(|e| e.to_string())?;
+                let v = if neg { -v } else { v };
+                let w: u32 = match q.as_str() {
+                    "al" | "bl" | "cl" | "dl" | "ah" | "bh" | "ch" | "dh" => 8,
+                    "ax" | "bx" | "cx" | "dx" | "si" | "di" | "bp" => 16,
+                    _ => 32,
+                };
+                let mut v = v & ((1i128 << w) - 1);
+                if v >= 1i128 << (w - 1) {
+                    v -= 1i128 << w;
+                }
+                let wide = match q.as_str() {
+                    "al" | "ah" | "ax" => "eax", "bl" | "bh" | "bx" => "ebx", "cl" | "ch" | "cx" => "ecx", "dl" | "dh" | "dx" => "edx",
+                    "si" => "esi", "di" => "edi", "bp" => "ebp", r => r,
+                };
+                let k = format!("k{}", v);
+                match votes.iter_mut().find(|e| e.0 == k && e.1 == wide) {
+                    Some(e) => e.2 += 1,
+                    None => votes.push((k, wide.to_string(), 1)),
+                }
+            }
+        }
+    }
+    Ok(serde_json::json!(votes))
+}
