@@ -1,6 +1,6 @@
 # callset: which callees one side calls and the other expands inline
 
-`uv run tools/callset.py ORIG.s DRAFT --func F [--json FILE]`. DRAFT is our /FAsc listing or object; ORIG.s the
+`uv run tools/callset.py ORIG.s DRAFT --func F [--names ADDR=NAME ..] [--names-file FILE] [--sequence] [--json FILE]`. DRAFT is our /FAsc listing or object; ORIG.s the
 original, `VA mnemonic operands` per line. No compile.
 
 A draft that has the original's logic and is kilobytes longer or shorter usually differs in inlining. The original's
@@ -22,6 +22,17 @@ Reading it:
 - An address never aligned: ours expands every site of that callee (or has it under a name the alignment never met).
   A name never aligned: the original expands every site.
 - Several addresses for one name: overloads behind one alignment, or a misalignment; read those rows by hand.
+- Several draft names for one address (`?one@@.. / ?uno@@.. = 0x500100`): one row, the calls summed. The linker folds
+  identical functions into one address, and one function can be declared under two names in a draft; counted apart,
+  each name would be a row with another count.
+- `compiler-inserted helpers ...`: `__security_check_cookie`, `__chkstk` / `__alloca_probe*`, `_ftol2*`, `__EH_prolog*`,
+  `___CxxFrameHandler*`, `__RTC_*` on one side only (or another number of times) are a flag or a frame property, said
+  per helper, not an inlining difference; they stand in their own section and are not paired with a call of the
+  original by position when the original has no cookie or EH frame at all (neartriage's `frame:` facts) or the names
+  file names that address otherwise. Fix them first.
+- `probably one function each`: an address and a name that were never aligned, with the same number of calls standing
+  at the same places of the two call sequences. A suggestion with the `--names ADDR=NAME` to confirm it; they stay
+  different callees until you do.
 
 What to do with a row: `__declspec(noinline)` or `__forceinline` on the helper tests the reading for all its sites
 at once. Per site: `c2force.py SRC --func F --force inlinelog: -- FLAGS` lists every inline site of ours with its
@@ -34,6 +45,19 @@ a lot the alignment pairs few calls (Spore 0x009f4660's old draft: one of five c
 call through an absolute address (`call dword ptr [0x13cc45c]`, an import or a function pointer) is counted like a
 direct call; only calls through a register are "indirect".
 
+`--names-file FILE` (repeatable) takes a symbol table: one `ADDR NAME` row per line (hex address with or without
+`0x`, then the name; `ADDR=NAME` and `ADDR,NAME` are read too; blank lines and `#` / `;` comments are skipped; two
+rows may give one address two names). Rows for addresses the original does not call are skipped, so a project can
+pass its whole table. An address it names is printed as `0xADDR [NAME]`, and paired with the draft callee of exactly
+that name (leading underscores apart), or the only one that contains it; no such draft callee: the row stays
+unpaired, with its name. `--names` pairs win over the file, and both win over the alignment.
+
+`--sequence` adds the two ordered call lists aligned with each other (difflib; direct calls by callee, calls through
+a register by form): `-` a call only the original makes there, `+` one only the draft makes, each with its address
+(the original's VA, the draft's offset in the function), `=` and `... N call(s) in the same order ...` between them. A
+call that moved is a `-` in one place and a `+` in another. This is the comparison for a dispatcher that is a chain of
+ifs with no jump table: the order of its branches is the order of its calls.
+
 Limits: pairing rests on the alignment, which is weakest exactly where the two sides differ most; indirect calls are
-counted by form only (callform.py); it does not say which inlining rule decided a site. Checked on a synthetic pair
-(`callset_tests`); the case it was written for is Spore 0x009f4660 (reported by that project, not rerun here).
+counted by form only (callform.py); it does not say which inlining rule decided a site. Checked on synthetic pairs
+(`callset_tests`, `tests/probes/callset_more.py`); the case it was written for is Spore 0x009f4660 (reported by that project, not rerun here).

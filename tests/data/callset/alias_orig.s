@@ -1,0 +1,21 @@
+00401000 push esi
+00401001 mov esi, ecx
+00401003 call 0x4098a0
+00401008 mov eax, dword ptr [esi + 4]
+0040100b push eax
+0040100c call 0x500100
+00401011 add esp, 4
+00401014 mov ecx, esi
+00401016 call 0x4098a0
+0040101b test eax, eax
+0040101d je 0x40102c
+0040101f push 1
+00401021 call 0x500200
+00401026 add esp, 4
+00401029 call 0x500300
+0040102c mov ecx, esi
+0040102e call 0x500100
+00401033 mov ecx, esi
+00401035 call 0x500400
+0040103a pop esi
+0040103b ret

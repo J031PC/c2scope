@@ -1,0 +1,5 @@
+# ADDR NAME rows: a symbol table (most rows are not called here)
+00400000 ?unrelated@@YAXXZ
+0x500400 ?four@@YAXXZ
+500100 ?one@@YAXH@Z
+500100 ?uno@@YAXH@Z
