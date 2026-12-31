@@ -914,6 +914,151 @@ fn diff_keys(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> Value {
     json!({"kidx": kidx, "bad": bad.into_iter().filter(|x| *x >= 0).collect::<Vec<_>>()})
 }
 
+const RESIDUAL_CLASSES: [&str; 9] = ["frame", "frame-kind", "icount", "layout", "order", "register", "slot", "fields", "pad"];
+const FRAME_WHY: &str = "an EBP frame comes from _alloca, a stack aligned beyond 4 (`and esp, -8`: an 8-byte or __declspec(align) \
+local), __try / setjmp, inline asm that names ebp, or /Oy-; c2force cannot change the frame kind \
+(docs/c2/frame.md; the source construct is the lever), except the double-aligned frame on cl 17.00 x86: \
+`frame FUNC align on|off|pad`, and on 14.00 / 15.00 a frame rounded up to a multiple of 8 (one unused \
+4-byte slot, push ecx / pop ecx): `frame FUNC align pad` (docs/c2/c2force.md \"Frame alignment\")";
+
+/// c2force.py's residual and residual_class: what is left after forcing, as [class, line] rows, and the --json
+/// summary {class, classes, detail}. frame_point: the build has a `frame` force point.
+fn residual(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>, win: i64, frame_point: bool) -> Value {
+    let frame = |x: &[(String, String)]| -> i64 {
+        for i in x.iter().take(12) {
+            if i.0 != "sub" {
+                continue;
+            }
+            let t = i.1.trim();
+            if let Some(r) = t.strip_prefix("esp,") {
+                let r = r.trim_start();
+                let v = match r.strip_prefix("0x") {
+                    Some(h) if !h.is_empty() && h.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) => i64::from_str_radix(h, 16).ok(),
+                    None if !r.is_empty() && r.bytes().all(|c| c.is_ascii_digit()) => r.parse::<i64>().ok(),
+                    _ => None,
+                };
+                if let Some(v) = v {
+                    return v;
+                }
+            }
+        }
+        0
+    };
+    let pcx = |x: &[(String, String)]| x.iter().take(6).any(|i| i.0 == "push" && i.1.trim() == "ecx") && x.iter().any(|i| i.0 == "pop" && i.1.trim() == "ecx");
+    let ebp = |x: &[(String, String)]| x.iter().take(8).any(|i| {
+        i.0 == "mov" && i.1.trim().strip_prefix("ebp,").map_or(false, |r| r.trim_start() == "esp")
+    });
+    let (a, b) = (&ours.cs, &orig.cs);
+    let (fa, fb) = (frame(a), frame(b));
+    let pad = if frame_point && (fb == fa + 4 || (pcx(b) && !pcx(a))) {
+        "; 4 bytes more in the original may be c2's whole-program pad: `--force frame:align=pad`"
+    } else {
+        ""
+    };
+    let mut out: Vec<(&str, String)> = vec![];
+    if fa != fb {
+        out.push(("frame", format!("frame size: ours {} bytes, the original {} (an element more or fewer, or another size): \
+`slotwant.py SRC --func F --asm-vs ORIG --diag` then `--want` (scope, share, size levers); \
+elements c2 made but coloured apart or together are `csplit` / `cjoin` (`--derive colour`){}", fa, fb, pad)));
+    } else if !pad.is_empty() {
+        out.push(("frame", format!("the original has push ecx / pop ecx around the body and ours not{}", pad)));
+    }
+    let (ea, eb) = (ebp(a), ebp(b));
+    if ea != eb {
+        out.push(("frame-kind", format!("frame kind: {} uses ebp as its frame pointer and {} does not: {}",
+            if ea { "ours" } else { "the original" }, if ea { "the original" } else { "ours" }, FRAME_WHY)));
+    }
+    let bp = bparts(cx, ours, orig, va0);
+    let rng = address_range(ours, va0);
+    let rp = rscore(cx, &bside(cx, ours, &rng).0, &bside(cx, orig, &rng).0, win);
+    let pads = pad_diffs(cx, ours, orig);
+    let n = |v: &Value, k: &str| v[k].as_i64().unwrap_or(0);
+    if n(&rp, "unmatched") != 0 {
+        out.push(("icount", format!("{} instruction(s) on one side only (instruction selection, an extra or missing load / \
+store / compare, a hoisted or sunk value, a value kept in memory in one stretch: a spill split): \
+`icount.py SRC --func F --asm-vs ORIG` names each one's pass and lever; a dead store kept or \
+dropped: `realize.py edit SRC --func F keep:VAR`; a split: `c2trace.py regs` / `rasim want`", n(&rp, "unmatched"))));
+    }
+    if n(&bp, "jumps") != 0 {
+        out.push(("layout", format!("block layout: {} aligned jump(s) to another target (the block order, a tail merged or \
+copied, jump threading): `c2trace.py il --diff` for the pass, docs/c2/layout.md; post-allocation \
+merges and copies: `--derive ...,flow`, `c2trace.py merges SRC --func F --pairs`", n(&bp, "jumps"))));
+    }
+    if n(&rp, "moved") != 0 {
+        out.push(("order", format!("issue order: {} instruction(s) moved within a region and no order line applies: \
+`schedwant.py SRC --func F --asm-vs ORIG` (the original's order per region, and --dagdiff for \
+the edge that blocks it)", n(&rp, "moved"))));
+    }
+    if n(&rp, "reads") != 0 {
+        out.push(("register", format!("registers: {} read(s) of another register than the value's binding, no reg / \
+scratch line derived for them (the `skip` lines above say why per value): `c2trace.py regmap`, \
+`rasim want`; eax/ecx/edx picks: `c2trace.py scratch --why`", n(&rp, "reads"))));
+    }
+    if n(&rp, "fields") != 0 && fa == fb {
+        out.push(("fields", format!("{} aligned instruction(s) differ in a displacement or immediate (a frame offset: \
+`c2trace.py slots SRC --func F --orig ORIG`; a constant or a member offset: the source's types, \
+`framefields.py`)", n(&rp, "fields"))));
+    }
+    if n(&bp, "addends") != 0 {
+        let rows: Vec<&Value> = bp["why"].as_array().into_iter().flatten().collect();
+        let mut names: Vec<&str> = vec![];
+        for r in &rows {
+            let nm = r[0].as_str().unwrap_or("");
+            if !names.contains(&nm) {
+                names.push(nm);
+            }
+        }
+        let sg = |v: i64| format!("{}{}", if v < 0 { "-" } else { "+" }, v.abs());
+        let mut cl: Vec<String> = names.iter().take(4).map(|nm| {
+            let rs: Vec<&&Value> = rows.iter().filter(|r| r[0].as_str().unwrap_or("") == *nm).collect();
+            format!("{} {} against the original's {}{} at {}", nm,
+                rs.iter().map(|r| sg(r[3].as_i64().unwrap_or(0))).collect::<Vec<_>>().join("/"),
+                rs.iter().map(|r| r[4].as_i64().map_or("another symbol".to_string(), sg)).collect::<Vec<_>>().join("/"),
+                if rs[0][5].as_bool().unwrap_or(false) || rs[0][5].as_i64().unwrap_or(0) != 0 { " (exchanged)" } else { "" },
+                rs.iter().map(|r| { let v = r[1].as_i64().unwrap_or(0); if v < 0 { format!("-{:#x}", -v) } else { format!("{:#x}", v) } }).collect::<Vec<_>>().join("/"))
+        }).collect();
+        if names.len() > 4 {
+            cl.push(format!("{} more symbol(s)", names.len() - 4));
+        }
+        out.push(("fields", format!("{} relocated field(s) read another offset of the same symbol than the original's: {} \
+(another member of the global in the source; exchanged: two loads of one global the other way \
+round, their registers traded: two `scratch` / `reg` lines, or the order the source mentions \
+the members in)", n(&bp, "addends"), cl.join("; "))));
+    }
+    let pl: Vec<String> = pads["pads"].as_array().into_iter().flatten().take(4).map(|p| {
+        let o = p[0].as_i64().unwrap_or(0);
+        if o < 0 { format!("+0x-{:x}", -o) } else { format!("+0x{:x}", o) }
+    }).collect();
+    if !pl.is_empty() {
+        out.push(("pad", format!("alignment pads at {}: `c2trace.py loopheads SRC --func F --orig ORIG`", pl.join(" "))));
+    }
+    let lines: Vec<Value> = out.iter().map(|(c, l)| json!([c, l])).collect();
+    // residual_class
+    let class = if n(&bp, "n") == 0 {
+        json!({"class": null, "classes": [], "detail": []})
+    } else {
+        let mut ks = out.clone();
+        if n(&rp, "n") == 0 && !ks.iter().any(|x| x.0 == "register") && n(&bp, "addends") == 0 {
+            if regdiff(cx, ours, orig) == 0 {
+                ks.push(("slot", "frame slots only (rdiff 0, regdiff 0): the same instructions and registers, other \
+[esp+N] / [ebp+N] offsets: elements paired or ordered another way: `slotwant.py SRC --func F \
+--asm-vs ORIG` (its wants; `--emit-c2force` writes them as cjoin / csplit lines), \
+`--derive slot,colour`".to_string()));
+            } else {
+                ks.push(("register", "registers only (rdiff 0): the same instructions, other registers: a reg or \
+scratch choice not forced or refused (the lines above), or an XMM scratch (not forced)".to_string()));
+            }
+        }
+        let ix = |c: &str| RESIDUAL_CLASSES.iter().position(|x| *x == c).unwrap_or(99);
+        let mut cls: Vec<&str> = ks.iter().map(|x| x.0).collect();
+        let first = cls.iter().min_by_key(|c| ix(c)).map_or("other", |c| *c);
+        cls.sort_by_key(|c| ix(c));
+        cls.dedup();
+        json!({"class": first, "classes": cls, "detail": ks.iter().map(|x| x.1.clone()).collect::<Vec<_>>()})
+    };
+    json!({"lines": lines, "class": class})
+}
+
 /// IN {x64, va0, win, want: [b | r | reg ..], ours: SIDE, orig: SIDE} or {x64, win, ka: [[key ..]], kb} (_rscore)
 /// SIDE {dec: [[mnemonic, operands, imm_sym, mem_sym]], addrs: [..] | null, relocs, has_dec, symat: [[address, imm
 /// symbol, disp symbol]] | null, cs: [[mnemonic, operands]] (regdiff's rows)}
@@ -934,6 +1079,9 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
     let va0 = inp["va0"].as_i64();
     let want: Vec<&str> = inp["want"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
     let mut out = json!({});
+    if want.contains(&"residual") {
+        out["residual"] = residual(&cx, &ours, &orig, va0, win, inp["frame_point"].as_bool().unwrap_or(false));
+    }
     if want.contains(&"pads") {
         out["pads"] = pad_diffs(&cx, &ours, &orig);
     }

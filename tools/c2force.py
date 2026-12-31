@@ -1183,7 +1183,31 @@ def rest_kinds(ours, orig, fname=None):
     return [x for _, x in residual(ours, orig, fname)]
 
 
+def _rs_residual(ours, orig):
+    """score.rs's residual answer ({lines, class}), or None (residual_py / residual_class_py run)."""
+    if getattr(ours, "decoded", None) is None or not all(
+            type(v) is int for l_ in (ours, orig) for v in (getattr(l_, "addrs", None) or [])):
+        return None
+    try:
+        a, b = tsweep._rs_side(ours, tsweep.cs_text(ours)), tsweep._rs_side(orig, list(orig))
+        va0 = getattr(orig, "va0", None)
+        m = sys.modules.get("c2scope_py")
+        if a is None or b is None or m is None or os.environ.get("C2SCOPE_PY") or (va0 is not None and type(va0) is not int):
+            return None
+        return json.loads(m.c2force("score", json.dumps(dict(
+            x64=tsweep.X64, va0=va0, win=8, want=["residual"], ours=a, orig=b,
+            frame_point=bool(c2trace.force_point("frame"))))))["residual"]
+    except (TypeError, ValueError, AttributeError, KeyError):
+        return None
+
+
 def residual(ours, orig, fname=None):
+    """residual_py in Rust (score.rs)."""
+    r = _rs_residual(ours, orig)
+    return residual_py(ours, orig, fname) if r is None else [tuple(x) for x in r["lines"]]
+
+
+def residual_py(ours, orig, fname=None):
     """rest_kinds' lines with their class (RESIDUAL_CLASSES): [(class, line)]."""
     out = []
     a, b = tsweep.cs_text(ours), list(orig)
@@ -1251,6 +1275,15 @@ def residual(ours, orig, fname=None):
 
 
 def residual_class(ours, orig):
+    """residual_class_py in Rust (score.rs)."""
+    r = _rs_residual(ours, orig)
+    if r is None:
+        return residual_class_py(ours, orig)
+    c = r["class"]
+    return {"class": c["class"], "classes": c["classes"], "detail": c["detail"]}
+
+
+def residual_class_py(ours, orig):
     """What is left after forcing, for --json: {class: the first of RESIDUAL_CLASSES that applies, classes: all of
     them, detail: rest_kinds' lines}; class None at bdiff 0. bdiff above 0 at rdiff 0 is `register` (the same
     instructions in the same order, other registers: a choice not forced, or refused), and a difference none of the

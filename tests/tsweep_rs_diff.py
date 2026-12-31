@@ -105,6 +105,8 @@ def main(argv):
                         ("rparts", lambda w: (T._rparts_py(L, o, 8, w), list(w)), lambda w: (T._rparts(L, o, 8, w), list(w))),
                         ("regdiff", lambda w: T.regdiff_py(L, o), lambda w: T.regdiff(L, o)),
                         ("pad_diffs", lambda w: C.pad_diffs_py(L, o), lambda w: C.pad_diffs(L, o)),
+                        ("residual", lambda w: C.residual_py(L, o), lambda w: C.residual(L, o)),
+                        ("residual_class", lambda w: C.residual_class_py(L, o), lambda w: C.residual_class(L, o)),
                         ("diff_keys", lambda w: C.diff_keys_py(L, o), lambda w: C.diff_keys(L, o))):
                     try:
                         x = py([])
