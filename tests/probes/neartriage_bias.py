@@ -198,3 +198,69 @@ def neartriage_eh_state_tests():
 
 
 neartriage_eh_state_tests()
+
+
+def neartriage_site_guard_tests():
+    # paired-site findings only where the sites are one site (args2_*.s, eff_*.s by hand; a switch built here)
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    nt = os.path.join(HERE, "tools", "neartriage.py")
+    run = lambda *a: subprocess.run([sys.executable, nt] + list(a), capture_output=True, text=True, cwd=HERE).stdout
+    r = run(os.path.join(D, "args2_orig.s"), os.path.join(D, "args2_draft.s"), "-v")
+    check("neartriage: the pops after two different callees (by name) are not a `calls (arguments)` finding",
+          ("calls (arguments)" in r, "the pops after two different calls were paired" in r), (False, True))
+    r = run(os.path.join(D, "eff_orig.s"), os.path.join(D, "eff_draft.s"), "-v")
+    import neartriage as N
+    A, B = (N.side(N.read_orig(os.path.join(D, "eff_%s.s" % x))) for x in ("orig", "draft"))
+    import collections as _c
+    check("neartriage: `[ebx+0x50]` against `add eax, 0x48 .. [eax+8]` is one address: no `another member` line (and the "
+          "site filter alone says so too)",
+          ("another member" in r, N.member_real(dict(i=2, j=3, k=0), A, B, {0: 0, 1: 1, 2: 3, 3: 4}, set(),
+                                                _c.Counter({(0x50, 8): 1}))), (False, False))
+    d = tempfile.mkdtemp(prefix="ntsw_")
+
+    def listing(name, order, table=True):
+        body = dict(A=["mov eax, 1", "push eax", "call 0x403000", "add esp, 4", "mov edx, dword ptr [esi + 0x10]",
+                       "add eax, edx", "mov dword ptr [esi + 0x14], eax", "mov ecx, dword ptr [esi + 0x18]",
+                       "sub eax, ecx", "jmp @J"],
+                    B=["mov ecx, dword ptr [esi + 4]", "push ecx", "push 2", "call 0x403100", "add esp, 8",
+                       "mov edx, dword ptr [esi + 0x20]", "imul eax, edx", "mov dword ptr [esi + 0x24], eax",
+                       "xor eax, 5", "jmp @J"],
+                    C=["mov eax, 3", "mov edx, dword ptr [esi + 0x30]", "push edx", "push eax", "push 7",
+                       "call 0x403200", "add esp, 0xc", "mov dword ptr [esi + 0x34], eax", "neg eax", "jmp @J"],
+                    D=["xor eax, eax", "jmp @J"])
+        b = [(None, "push esi"), (None, "mov esi, ecx"), (None, "mov eax, dword ptr [esi]"), (None, "cmp eax, 2"),
+             (None, "ja @D"), (None, "jmp dword ptr [eax*4 + 0x402000]")]
+        for k in order:
+            b += [(k if q == 0 else None, t) for q, t in enumerate(body[k])]
+        b += [("J", "mov dword ptr [esi + 8], eax"), (None, "pop esi"), (None, "ret")]
+        lab = {l: 0x401000 + 4 * k for k, (l, _t) in enumerate(b) if l}
+        text = "".join("%08x  %s\n" % (0x401000 + 4 * k, re.sub(r"@(\w+)", lambda m: "0x%x" % lab[m.group(1)], t))
+                       for k, (_l, t) in enumerate(b))
+        if table:
+            text += "#table 00402000 %s\n" % " ".join("%08x" % lab[x] for x in "ABC")
+        q = os.path.join(d, name)
+        open(q, "w").write(text)
+        return q
+    o, m = listing("o.s", "ABCD"), listing("m.s", "CABD")
+    r = run(o, m, "-v")
+    l1 = r.splitlines()[0] if r else ""
+    check("neartriage (default verdict) on a switch whose case bodies are in another order: line one is the original's "
+          "order, the next step is --by-case (not icount), and no paired-site finding is printed",
+          ("case bodies in another order: the original's order is 0, 1, 2, default (the draft's: 2, 0, 1, default)" in l1,
+           bool(re.search(r"^    next: uv run tools/neartriage\.py .* --by-case", r, re.M)), "icount.py" in r,
+           "calls (arguments)" in r or "values (member)" in r), (True, True, False, False))
+    r = run(o, m, "--regions")
+    check("neartriage --regions: a moved block that is a case body says so, without the branch-sense hint",
+          ("A case body in another position" in r, "which arm of the branch is the fall-through" in r,
+           "case bodies in another order: the original's order is 0, 1, 2, default" in r), (True, False, True))
+    r = run(listing("o2.s", "ABCD", table=False), m)
+    check("neartriage: a jump table that cannot be read: line one says the case order was not checked and what to give",
+          "switch: the function has a jump table and the order of its case bodies was not checked" in
+          (r.splitlines() or [""])[0] and "--image EXE" in r, True)
+    r = run(o, listing("s.s", "ABCD"), "-v")
+    check("neartriage: the same order: no case-order line", "case bodies" in r or "switch:" in r, False)
+
+
+neartriage_site_guard_tests()

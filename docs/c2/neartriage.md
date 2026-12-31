@@ -276,6 +276,18 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   at least twice more often. That side's source reads the member at each use (`p->n` written out, an accessor, a
   store or call between two reads), the other's keeps a local: docs/c2/loadcse.md says which reads c2 reuses and
   which it reloads.
+- `case bodies in another order: the original's order is 0, 7, 6, 4-5, 1-3 (the draft's: ..)` as line one of the
+  default verdict (and of `--regions`) for a function with a jump table whose case bodies the by-case walk finds
+  in another order; `next:` is then the `--by-case` command, not icount. The compiler emits the bodies in the order
+  of the `case` labels, so reorder them first. When the table cannot be read (an original's listing without
+  `--image EXE` or `#table` lines) line one is `switch: .. the order of its case bodies was not checked: ..` with
+  what to give. While the order disagrees, or while under 75% of the original's instructions pair in place, the
+  findings that pair single sites (`calls (arguments)`, `values (member)`) are left out and one `left out:` line
+  says why: they would pair sites of different cases. In `--regions` a `moved:` block is then (or when a case head
+  lies in it) `A case body in another position`, without the branch-sense hint.
+- `calls (arguments)` needs one call site on both sides: the two calls are each other's pair, the instruction
+  before each call's argument set-up is too, and the callees' names agree where both listings have names. Pops
+  after two different calls print `the pops after two different calls were paired .. : not compared`.
 - `frame (EH states): the stores to the EH state field, in listing order: original 8 (0, 1, 0, 2, 3, 2, 0, -1);
   draft 4 (0, 1, 0, -1). First difference at store 4: ..` (x86, both sides with an EH registration, the sequences
   different): each `mov [state], N` in listing order. The state field is `[ebp-4]` in an ebp frame; in an esp frame

@@ -239,6 +239,15 @@ def side(lst, va0=None, rng=None):
             out[i].target = at[t]
     out.frame_reg, out.frame = frame_info(out)
     out.frame_reg = getattr(lst, "frame_reg", None) or out.frame_reg
+    out.callee = {}                     # index -> the callee's name, where the listing names it (same_call)
+    try:
+        dec = lst.decoded
+        if len(dec) == len(out):
+            for k, d_ in enumerate(dec):
+                if d_[0] == "call" and re.search(r"[?@_A-Za-z]", re.sub(r"0x[0-9a-f]+|\b(dword|ptr|e[a-ds][xip]|e[sd]i)\b", "", d_[1])):
+                    out.callee[k] = d_[1].strip()
+    except Exception:
+        pass
     out.listing = bool(getattr(lst, "listing", False))
     out.walked = bool(getattr(lst, "walked", False))
     set_shapes(out, out.frame_reg)
@@ -396,9 +405,32 @@ def eh_line(A, B):
                len(va), show(va), len(vb), show(vb), p + 1, at(A, sa, p), at(B, sb, p), hint)
 
 
+def same_call(A, B, i, j, pos):
+    """True when the calls A[i] and B[j] are one call site: each other's pair, the same callee where both sides name
+    it (a listing with names; two addresses or a masked target say nothing), and standing in place (the instruction
+    before each is the other's pair, or the two before that)."""
+    if pos.get(i) != j:
+        return False
+    na, nb = getattr(A, "callee", {}).get(i), getattr(B, "callee", {}).get(j)
+    if na and nb and na != nb:
+        return False
+    def before(S, q):                   # the instruction before the call's own argument set-up (pushes, and the
+        q -= 1                          # loads between them): one more pushed argument must not hide the place
+        n = 0
+        while q >= 0 and n < 12 and (S[q].mn in ("push", "lea") or S[q].mn == "mov" and S[q].ops[0].kind == "r"):
+            q, n = q - 1, n + 1
+        return q
+    ia, jb = before(A, i), before(B, j)
+    return ia < 0 and jb < 0 or pos.get(ia) == jb or pos.get(i - 1) == j - 1
+
+
 def epilogue_follows(S, i):
     """True when S[i] (an `add esp, K`) is the frame's release: only the epilogue follows it (pops of saved registers,
     `mov esp, ebp`, the EH record's restore `mov ecx, [esp+N]; mov fs:[0], ecx`, then ret)."""
+    if getattr(S, "frame", None) is None and not any(x.mn == "sub" and x.ops and x.ops[0].reg == "esp" or
+                                                     x.mn == "push" and x.ops[0].text in ("-1", "0xffffffff")
+                                                     for x in S[:24] if x.ops):
+        return False                    # no locals and no EH record to release: it pops the last call's arguments
     for x in S[i + 1:i + 10]:
         if x.mn in ("ret", "retn", "leave"):
             return True
@@ -1126,6 +1158,7 @@ def classify(A, B):
     # same multiset on both sides
     cross = collections.defaultdict(list)
     vpairs, members, crossed, argdiff = [], [], set(), []
+    pos_of = dict(pairs)
     allsubs = collections.Counter(d for tg in tags for t, d in tg if t == "reg")
     k = 0
     while k < len(pairs):
@@ -1249,8 +1282,14 @@ def classify(A, B):
                 # an argument pop is the instruction after its call; an `add esp, K` in front of the epilogue is the
                 # frame's release, whatever K is (the EH record's 12 bytes, an alloca probe's size are in it)
                 if i and j and A[i - 1].mn == "call" and B[j - 1].mn == "call" and not epilogue_follows(A, i) and \
-                        not epilogue_follows(B, j):
+                        not epilogue_follows(B, j) and same_call(A, B, i - 1, j - 1, pos_of):
                     argdiff.append((a.va, b.va, d[0], d[1], ("0x%x" % A[i - 1].va) if A[i - 1].va is not None else "?"))
+                elif i and j and A[i - 1].mn == "call" and B[j - 1].mn == "call" and not epilogue_follows(A, i) \
+                        and not epilogue_follows(B, j):
+                    comp["calls"] += 1          # two different call sites paired: no finding about either
+                    if not any(x.startswith("the pops after") for x in det["calls"]):
+                        det["calls"].append("the pops after two different calls were paired (%s / %s): not compared" % (
+                            "0x%x" % a.va if a.va is not None else "?", "0x%x" % b.va if b.va is not None else "?"))
                 elif epilogue_follows(A, i) or epilogue_follows(B, j):
                     comp["frame-size"] += 1
                     det["frame-size"].append("%s -> %s (the epilogue's release)" % d)
@@ -2082,7 +2121,8 @@ def regions(A, B, min_lines=3, cut="all", every=1):
             oi = [i for q in best[1] for i in ra_[q]]
             moved.append(dict(draft_region=breg[rd[0]], draft_at=where(B, rd[0]), draft_n=len(rd),
                               orig_regions=sorted({reg_of[i] for i in oi}), orig_at=where(A, oi[0]), orig_n=len(oi),
-                              common=round(best[0], 2), _a=oi, _b=list(rd)))
+                              common=round(best[0], 2), _a=oi, _b=list(rd),
+                              orig_span=[A[oi[0]].va, A[oi[-1]].va], draft_span=[B[rd[0]].va, B[rd[-1]].va]))
     mv_a = {i for m_ in moved for i in m_["_a"]}
     mv_b = {j for m_ in moved for j in m_["_b"]}
     rows = []
@@ -2210,11 +2250,14 @@ def show_regions(r, top=30, min_lines=3):
               "c2force `swap`" % (len(sw), sw[0][2], sw[0][3], sw[0][0], sw[0][1], ", .." if len(sw) > 1 else ""))
     span = lambda v: "%d" % v[0] if len(v) == 1 else "%d-%d" % (v[0], v[-1])
     for m in r.get("moved", []):
-        print("  moved: draft region %d (%d instructions only in the draft, at %s) = original region%s %s (%d only in "
-              "the original, from %s; %d%% of the masked instructions in common). The same code at another place: "
-              "not missing or extra. The lever is the block's placement: which arm of the branch is the fall-through "
-              "(the condition's sense, `if (!c) continue;` against `if (c) { .. }`), where the body is written (a "
-              "body the original places at the loop's bottom); docs/c2/layout.md" % (
+        print(("  moved: draft region %d (%d instructions only in the draft, at %s) = original region%s %s (%d only in "
+               "the original, from %s; %d%% of the masked instructions in common). The same code at another place: "
+               "not missing or extra. " + ("A case body in another position: the order of the `case` labels in the "
+                                           "source (`--by-case` gives the original's order), not a branch's sense"
+                                           if m.get("case_body") else
+               "The lever is the block's placement: which arm of the branch is the fall-through "
+               "(the condition's sense, `if (!c) continue;` against `if (c) { .. }`), where the body is written (a "
+               "body the original places at the loop's bottom); docs/c2/layout.md")) % (
                   m["draft_region"], m["draft_n"], m["draft_at"], "s" if len(m["orig_regions"]) > 1 else "",
                   span(m["orig_regions"]), m["orig_n"], m["orig_at"], round(100 * m["common"])))
     rows = sorted(r["rows"], key=lambda x: -(x["missing"] + x["extra"] - x.get("moved", 0)))
@@ -2255,7 +2298,8 @@ def first_tag(d):
     """A first line with its tag: `counts:` for the opcode counts, `frame:` for the rest."""
     return ("counts: " if d.startswith(("opcode counts", "operations that read a frame slot")) or
             " more store(s) to frame slots" in d else
-            "values: " if " reads memory through a pointer " in d else "frame: ") + d
+            "values: " if " reads memory through a pointer " in d else
+            "" if d.startswith(("case bodies in another order:", "switch: ")) else "frame: ") + d
 
 
 MEMBER_READ = re.compile(r"\[(e[a-ds][xi]|e[sd]i|ebp|r[a-ds]x|r[sd]i|rbp|r\d+)(?: \+ (0x[0-9a-f]+|\d+))?\]")
@@ -2496,6 +2540,71 @@ def addend_values(res, orig_lst, draft_lst):
     res["components"] = {c: comp[c] for c in ORDER if comp.get(c)}
     if res["class"] == "match" or ORDER.index(res["class"]) > ORDER.index("values"):
         res["class"], res["sub"] = "values", None
+
+
+def case_check(orig, draft, read=None):
+    """What the by-case walk says about a function with a jump table, for the default verdict and --regions:
+    None (no indirect table jump on either side), else dict(order: the original's case order as text when the bodies
+    are laid out in another order in the draft, else None; draft_order; unread: why the order could not be checked,
+    else None; heads: ({case head addresses of the original}, {of the draft}))."""
+    import neartriage_cases as NC
+    try:
+        A, B = sides(orig, draft)
+        if not (is_table_jump(A) or is_table_jump(B)):
+            return None
+        _rows, notes, n = NC.rows(orig, draft, read)
+    except Exception as e:
+        return dict(order=None, draft_order=None, unread="the by-case walk failed (%s)" % e, heads=(set(), set()))
+    out = dict(order=None, draft_order=None, unread=None, heads=(set(), set()))
+    for x in notes:
+        m = re.search(r"laid out in another order.*\n    original: (.*)\n    draft:    (.*)\n", x, re.S)
+        if m and out["order"] is None:
+            out["order"], out["draft_order"] = m.group(1), m.group(2)
+    if out["order"] is None:
+        why = [x for x in notes if "is not known" in x or "outside the listing" in x or "no counterpart" in x]
+        if why or not n:
+            out["unread"] = "; ".join(why) or "no switch was found on both sides"
+    try:
+        for q, (lst, rd) in enumerate(((orig, read), (draft, None))):
+            c = NC.Code(lst, rd)
+            out["heads"][q].update(c.addrs[h] for sw in c.switches for h in sw.heads if h is not None)
+    except Exception:
+        pass
+    return out
+
+
+PAIRED_SITE = ("calls (arguments)", "values (member)")
+
+
+def distrust_sites(r, cc, share, ctx):
+    """The default verdict of a function whose case bodies lie in another order (or whose instructions pair in place
+    under 75%): the order first, the findings that pair single sites left out (they pair sites of different
+    cases), the next step the by-case comparison."""
+    low = share is not None and share < 0.75
+    order = cc and cc.get("order")
+    if cc and cc.get("unread") and not order:
+        r["frame"].insert(0, "switch: the function has a jump table and the order of its case bodies was not checked: "
+                          "%s. Until it is, findings that pair single sites may pair two different cases" % cc["unread"])
+    if not (order or low):
+        return
+    O, D = ctx.get("orig") or "orig.s", ctx.get("draft") or "my.s"
+    if order:
+        import shlex
+        cmd = (lambda c: with_build(c, ctx["build"]) if ctx.get("build") else c)(
+            "uv run tools/neartriage.py %s %s --by-case%s -v" % (
+            shlex.quote(O), shlex.quote(D), " --image %s" % shlex.quote(ctx["image"]) if ctx.get("image") else ""))
+        r["frame"].insert(0, "case bodies in another order: the original's order is %s (the draft's: %s). The compiler "
+                          "emits the bodies in the order of the `case` labels in the source: reorder them first; every "
+                          "whole-function figure below pairs code of different cases until then. next: %s" % (
+                              order, cc["draft_order"], cmd))
+        r["next"] = cmd + "   (one row per case, paired by value; then `--regions` for what is left)"
+    gone = [d for d in r["detail"] if d.startswith(PAIRED_SITE)]
+    if gone:
+        r["detail"] = [d for d in r["detail"] if not d.startswith(PAIRED_SITE)]
+        r["detail"].insert(0, "left out: %s: findings that pair single sites are unreliable %s" % (
+            ", ".join("`%s`" % d.split(":")[0] for d in gone),
+            "until the case order agrees" if order else
+            "while only %.0f%% of the original's instructions pair in place (`--regions`)" % (100 * share)))
 
 
 def triage(orig_lst, draft_lst, ctx=None):
@@ -3136,6 +3245,22 @@ def main(argv=None):
         for d in frame_lines(frame_facts(orig), frame_facts(lst)):
             print("%-24s %s" % (os.path.basename(draft), first_tag(d)))
         rr = regions(A, B, a.min_lines, a.cut, a.every)
+        try:
+            rr["cases"] = case_check(orig, lst, Img(a.image).read if a.image else None)
+        except Exception:
+            rr["cases"] = None
+        if rr["cases"]:
+            cc = rr["cases"]
+            ho, hd = cc.pop("heads")
+            for m in rr.get("moved", []):
+                inside = lambda sp, hs: sp and None not in sp and any(sp[0] <= h <= sp[1] for h in hs)
+                m["case_body"] = bool(cc["order"] or inside(m.get("orig_span"), ho) or inside(m.get("draft_span"), hd))
+            if cc["order"]:
+                print("%-24s case bodies in another order: the original's order is %s (the draft's: %s): `--by-case` "
+                      "pairs the cases by value" % (os.path.basename(draft), cc["order"], cc["draft_order"]))
+            elif cc["unread"]:
+                print("%-24s switch: the order of the case bodies was not checked: %s" % (os.path.basename(draft),
+                                                                                          cc["unread"]))
         if a.region is not None:
             print("\n".join(region_full(A, B, rr, a.region)))
             return 0
@@ -3147,6 +3272,16 @@ def main(argv=None):
         return 0
     r = triage(orig, lst, ctx)
     r["name"] = os.path.basename(draft)
+    if r["class"] != "match" and not X64:
+        try:                                    # a switch: the case order first; paired-site findings only when sound
+            cc = case_check(orig, lst, Img(a.image).read if a.image else None)
+            A_, B_ = sides(orig, lst)
+            share = regions(A_, B_, a.min_lines, a.cut, a.every)["in_place_share"]
+            distrust_sites(r, cc, share, dict(ctx, image=a.image, build=c2build.cli_name() if c2build.table() is not None else None))
+            r["case_order"] = cc and {k: cc[k] for k in ("order", "draft_order", "unread")}
+            r["in_place_share"] = share
+        except Exception as e:
+            r["notes"].append("the case-order / in-place check failed (%s)" % e)
     if a.image and not X64 and r["class"] != "match":
         import rettype                          # what the original's callers do with eax against the draft's declaration
         h = rettype.hint(a.image, int(a.va, 16), int(a.size, 0), f)
