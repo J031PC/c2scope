@@ -8,13 +8,16 @@ loops, float code, calls, functions that call another) declared inline / static 
 that use them on members, constants, sums and locals, as values and as conditions. It is compiled twice: with /Ob0
 (the library, and which caller calls what) and with /Ob2 (the code searched). A callee called in the first and not in
 the second was inlined. A reported candidate is right when it, or a function with the same code reported beside it,
-is one of those."""
-import argparse, collections, os, random, sys, tempfile
+is one of those.
+
+The search is `tools/inlinefind.py scan` on an image made of the /Ob2 object (tests/inlinefind_image.py)."""
+import argparse, collections, json, os, random, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(HERE, "tools"))
+sys.path[:0] = [os.path.join(HERE, "tools"), os.path.join(HERE, "tests")]
 import c2build
-import codeflow as CF
+import coff
 import inlinefind as I
+import inlinefind_image as M
 
 HEAD = """
 struct T { int a, b, c, d; float x, y, z, w; T* next; unsigned flags; short s; unsigned char k; int arr[8]; };
@@ -128,44 +131,30 @@ class Gen:
         self.text.append("\n".join(out))
 
 
-class ObjStats:
-    """What Finder needs of an index, from the functions of an object instead of an image."""
-
-    def __init__(self, fns, arch):
-        self.count, self.total, self.feat, self.at, self.rows, self.by_va = collections.Counter(), collections.Counter(), {}, {}, [], {}
-        self.fns, self.pop = fns, {}
-        self.img = None
-        for n, s in fns.items():
-            fs = [x for ev, v, t, _p, _s in s.blocks.values() for x in I.features(ev, v, t)]
-            self.count.update(fs)
-            self.feat[n] = frozenset(x for x in fs if x[0] != "op")
-        for (c, _k), n in self.count.items():
-            self.total[c] += n
-    bits = I.Index.bits
-
-    def slim(self, n):
-        return self.fns[n]
-
-
-def calls(o, n):
-    out = collections.Counter()
-    for i in o.insns(n).values():
-        if i.mn in ("call", "jmp") and i.ops and i.ops[0][0] == "i" and i.ops[0][1] and i.ops[0][1][:2] == ("a", "sym"):
-            out[i.ops[0][1][2]] += 1
-    return out
+def object_calls(path):
+    """{function: Counter of the functions its code calls or jumps to} of an object, and {function: size}."""
+    o, out, size = coff.Object(path), {}, {}
+    for name, si, off, n in o.functions:
+        d, c = o.sections[si]["data"], collections.Counter()
+        for r in o.sections[si]["relocs"]:
+            if off < r[0] < off + n and d[r[0] - 1] in (0xe8, 0xe9):
+                c[o.names[r[1]]] += 1
+        out[name], size[name] = c, n
+    return out, size
 
 
 def inlined(o0, o2, n):
-    """Counter of the functions inlined in n: called in the /Ob0 object (through inlined ones too), not called in /Ob2's."""
-    left, out, todo = calls(o2, n) if n in o2.fns else collections.Counter(), collections.Counter(), collections.Counter(calls(o0, n))
+    """Counter of the functions inlined in n: called in the /Ob0 object (through inlined ones too), not called in /Ob2's.
+    o0, o2: object_calls's {function: calls}."""
+    left, out, todo = collections.Counter(o2.get(n, ())), collections.Counter(), collections.Counter(o0.get(n, ()))
     for _ in range(6):
         nxt = collections.Counter()
         for c, k in todo.items():
             gone = k - min(k, left[c])
             left[c] -= k - gone
-            if gone > 0 and c in o0.fns:
+            if gone > 0 and c in o0:
                 out[c] += gone
-                for d, m in calls(o0, c).items():
+                for d, m in o0[c].items():
                     nxt[d] += m * gone
         todo = nxt
     return out
@@ -183,44 +172,80 @@ def program(seed, nh, nc, flags, tmp):
     return src, out[0], out[1]
 
 
+def engine(*args):
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "inlinefind.py")] + [str(x) for x in args],
+                       capture_output=True, text=True, cwd=HERE)
+    if r.returncode not in (0, 3):
+        raise SystemExit("inlinefind.py %s: %s" % (args[0], r.stderr[-800:]))
+
+
+def scan(exe, functions, vas, tmp, *args):
+    """{va: row} of a scan of the addresses."""
+    listed, out = os.path.join(tmp, "vas"), os.path.join(tmp, "hits.jsonl")
+    open(listed, "w").write("".join("%x\n" % v for v in vas))
+    engine("scan", "--image", exe, "--functions", functions, "--vas", listed, "--out", out, *args)
+    return {int(r["va"], 16): r for r in map(json.loads, open(out)) if "va" in r}
+
+
+def direct_calls(exe, functions, vas):
+    """{va: Counter of the addresses the function calls directly} of an image's functions."""
+    import capstone, pefile
+    pe = pefile.PE(exe, fast_load=True)
+    base, mem = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if pe.FILE_HEADER.Machine == 0x8664 else capstone.CS_MODE_32)
+    size = {int(r["va"], 16) & 0xffffffff: r["size"] for r in functions}
+    out = {}
+    for va in vas:
+        c, lo = collections.Counter(), va
+        at = lo - (base & 0xffffffff)
+        for i in md.disasm(mem[at:at + size[va]], lo):
+            if i.mnemonic in ("call", "jmp") and i.op_str.startswith("0x"):
+                t = int(i.op_str, 16) & 0xffffffff
+                if i.mnemonic == "call" or not lo <= t < lo + size[va]:
+                    c[t] += 1
+        out[va] = c
+    return out
+
+
 def project(a):
     """The same on a real image: a corpus (tools/corpus.py: {va, size, sym, src, status}) whose matched rows show what is
-    inlined. The unit's /Ob0 object says which functions the source calls, the original which calls are left."""
-    import json, random as R
+    inlined. The unit's /Ob0 object says which functions the source calls, the original which calls are left. A wrong
+    report is counted "under another function's name" only at high confidence (a scan's source_twin)."""
+    import random as R
+    import ccache
     rows = [json.loads(x) for x in open(a.corpus)]
     head, rows = rows[0], [r for r in rows[1:] if r.get("sym") and r.get("src")]
-    ix = I.Index(a.image, a.corpus)
-    lib = I.Lib.load(a.lib)
     va_of = {r["sym"]: int(r["va"], 16) for r in rows}
     name_at = {v: k for k, v in va_of.items()}
-    size = lib.sizes
-    finders = [(k, I.Finder(ix, [lib] if k != "image" else [], 300, k != "project", a.min_evidence, names=I.read_names(a.names))) for k in a.sources.split(",")]
+    inl = {r["sym"]: r for r in rows}
     todo = [r for r in rows if r["status"] == "matched" and r["size"] >= 60]
     R.Random(a.first).shuffle(todo)
-    log = []
-    objs, res, n = {}, {k: [collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)] for k, _f in finders}, 0
-    inl = {r["sym"]: r for r in rows}
+    objs, sizes, chosen = {}, {}, []
     for r in todo:
-        if n >= a.sample:
+        if len(chosen) >= a.sample:
             break
         src = r["src"]
         if src not in objs:
             args = (r.get("flags", head["flags"]) + " " + " ".join(head["src_inc"])).split()
-            import ccache
             k = ccache.key(src, ["/nologo", "/c"] + args + ["/Ob0"], ("inlinefind", c2build.name()))
             d = ccache.get(k)
-            objs[src] = CF.Obj(os.path.join(d, "o.obj")) if d and os.path.exists(os.path.join(d, "o.obj")) else None
-        o0 = objs[src]
-        if o0 is None or r["sym"] not in o0.fns:
-            continue
-        va = int(r["va"], 16)
-        f = ix.slim(va)
-        left, unknown = collections.Counter(), 0
-        for ev, _v, _t, _p, _s in f.blocks.values():
-            for e in ev:
-                if e[0] == "call" and CF.is_c(e[1]):
-                    left[e[1][1]] += 1
-        truth, maybe, work = collections.Counter(), set(), collections.Counter(calls(o0, r["sym"]))
+            path = os.path.join(d, "o.obj") if d else None
+            objs[src] = None
+            if path and os.path.exists(path):
+                calls_, size_ = object_calls(path)
+                objs[src] = (path, calls_)
+                sizes.update(size_)
+        if objs[src] and r["sym"] in objs[src][1]:
+            chosen.append(r)
+    if not chosen:
+        sys.exit("no matched function was checked: no /Ob0 object of a unit in the cache for build %s (--c2? run inlinefind.py lib first)" % c2build.name())
+    vas = [int(r["va"], 16) & 0xffffffff for r in chosen]
+    orig = direct_calls(a.image, rows, vas)
+    truths = {}
+    for r, va in zip(chosen, vas):
+        o0 = objs[r["src"]][1]
+        left = collections.Counter(orig[va])
+        truth, maybe, work = collections.Counter(), set(), collections.Counter(o0[r["sym"]])
         spare = sum(k for v, k in left.items() if v not in name_at)
         for _ in range(6):
             nxt = collections.Counter()
@@ -234,122 +259,106 @@ def project(a):
                 if k > stay:
                     if not (v is None and spare):
                         truth[c] += k - stay
-                    if c in o0.fns:
-                        for d, m in calls(o0, c).items():
-                            nxt[d] += m * (k - stay)
+                    for d, m in o0.get(c, {}).items():
+                        nxt[d] += m * (k - stay)
             work = nxt
-        n += 1
-        code = lambda c: size.get(c, r["size"] if c not in inl else inl[c]["size"])
-        for key, fd in finders:
-            st, byc = res[key]
-            ins = CF.image_insns(ix.img, va, r["size"])
-            c = I.Caller(CF.analyse(ins, va, ix.img.arch, ix.img, ix.pop.get), r["sym"], va, r["size"], ins)
-            hits = fd.find(c.slim, va, r["sym"], 0, None, c)
-            by_name = collections.defaultdict(list)
-            for h in fd.helpers:
-                for m in [h.name] + [z.name for z in h.same]:
-                    if m in truth:
-                        by_name[m].append(h)
-            loose = I.Search(ix.bits, ix.img, 3.0, 0.5, 0.5, 3.0)
-            loose.m.resolve = fd.by_name.get
-            left_, got = collections.Counter(truth), collections.Counter()
-            bin_ = lambda m: next(b for b in BINS if b[0] <= code(m) <= b[1])
-            for x in hits:
-                gs = [x.h] + x.h.same + [z for y in x.also for z in [y.h] + y.h.same]
-                names = [g.name for g in gs]
-                cf = I.confidence(x.evidence, x.w.ratio, c.result(x.w)[1], c.twin(x.w))
-                ok = next((m for m in names if left_[m] > 0), None)
-                dup = ok is None and any(m in truth for m in names)
-                b = bin_(ok) if ok else next(b for b in BINS if b[0] <= x.h.size <= b[1])
-                other = None
-                if ok is None and not dup:                 # the code of a function the source calls, under another name
-                    for m in truth:
-                        for g in by_name.get(m, ()):
-                            if other is None and any(y.w.at & x.w.at for y in loose.place(g, c.slim, True)):
-                                other = m
-                if other:
-                    st[b]["reported"] += 1
-                    st[b]["other"] += 1
-                    byc[cf]["reported"] += 1
-                    byc[cf]["other"] += 1
-                elif ok is None and not dup and any(m in maybe for m in names):
-                    st[b]["unsure"] += 1
-                    continue
-                if not other:
+        truths[va] = truth, maybe
+    code = lambda c, r: sizes.get(c, r["size"] if c not in inl else inl[c]["size"])
+    log = []
+    with tempfile.TemporaryDirectory() as tmp:
+        drafts = os.path.join(tmp, "drafts.jsonl")
+        with open(drafts, "w") as f:
+            for r, va in zip(chosen, vas):
+                o0 = objs[r["src"]][0]
+                f.write(json.dumps(dict(va="%x" % va, obj=o0, func=r["sym"], ob0=o0, unit=r["src"])) + "\n")
+        for key in a.sources.split(","):
+            args = ["--drafts", drafts, "--min-evidence", a.min_evidence, "--allow-missing"]
+            args += ["--no-image-helpers"] * (key == "project") + (["--lib", a.lib] if key != "image" else [])
+            for n in a.names:
+                args += ["--names", n]
+            found = scan(a.image, a.corpus, vas, tmp, *args)
+            st, byc = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
+            for r, va in zip(chosen, vas):
+                truth, maybe = truths[va]
+                left, got = collections.Counter(truth), collections.Counter()
+                bin_ = lambda m: next(b for b in BINS if b[0] <= code(m, r) <= b[1])
+                for x in found[va].get("hits", ()):
+                    names = [x["helper"]] + [s[0] for s in x["also"]]
+                    cf = x["confidence"]
+                    ok = next((m for m in names if left[m] > 0), None)
+                    dup = ok is None and any(m in truth for m in names)
+                    b = bin_(ok) if ok else next(b for b in BINS if b[0] <= x["size"] <= b[1])
+                    other = x.get("source_twin") if ok is None and not dup and x.get("source_twin") in truth else None
+                    if not other and ok is None and not dup and any(m in maybe for m in names):
+                        st[b]["unsure"] += 1
+                        continue
                     st[b]["reported"] += 1
                     byc[cf]["reported"] += 1
-                if a.log:
-                    log.append(json.dumps(dict(src=key, va=r["va"], caller=r["sym"], helper=x.h.name, hva=x.h.va, size=x.h.size, kind=x.kind, clash=c.result(x.w)[1],
-                                               ev=round(x.evidence, 1), bits=round(x.w.bits, 1), ratio=round(x.w.ratio, 3), right=bool(ok or dup), other=other, heads=len(x.h.heads()),
-                                               ranges=c.ranges(x.w), also=names[1:], n=len(x.w.at))))
-                if ok or dup:
-                    st[b]["right"] += 1
-                    byc[cf]["right"] += 1
-                    if ok:
-                        left_[ok] -= 1
-                        got[ok] += 1
-                        for h in x.h.spliced:
-                            if left_[h] > 0:
-                                left_[h] -= 1
-                                got[h] += 1
-                elif a.v and not other:
-                    print("WRONG", key, r["va"], r["sym"][:50], "|", x.h.name[:60], "%x" % (x.h.va or 0), x.h.size, x.kind, round(x.evidence, 1),
-                          round(x.w.ratio, 2), cf, ["%x-%x" % t for t in c.ranges(x.w)][:3], "truth", [I.undecorate(m)[:30] for m in truth][:8])
-            for m, k in truth.items():
-                if m not in size and m not in inl:
-                    continue
-                st[bin_(m)]["known"] += 1
-                st[bin_(m)]["found"] += got[m] > 0
-                if a.v and not got[m] and code(m) > 15:
-                    print("MISSED", key, r["va"], r["sym"][:40], "|", m[:70], code(m), "%d of %d" % (got[m], k))
+                    if other:
+                        st[b]["other"] += 1
+                        byc[cf]["other"] += 1
+                    if a.log:
+                        log.append(json.dumps(dict(x, src=key, va=r["va"], caller=r["sym"], right=bool(ok or dup), other=other)))
+                    if ok or dup:
+                        st[b]["right"] += 1
+                        byc[cf]["right"] += 1
+                        if ok:
+                            left[ok] -= 1
+                            got[ok] += 1
+                            for h in x["spliced"]:
+                                if left[h] > 0:
+                                    left[h] -= 1
+                                    got[h] += 1
+                    elif a.v and not other:
+                        print("WRONG", key, r["va"], r["sym"][:50], "|", x["helper"][:60], "%x" % (x["va"] or 0), x["size"], x["kind"],
+                              x["evidence"], x["ratio"], cf, ["%x-%x" % tuple(t) for t in x["ranges"]][:3], "truth", [m[:30] for m in truth][:8])
+                for m, k in truth.items():
+                    if m not in sizes and m not in inl:
+                        continue
+                    st[bin_(m)]["known"] += 1
+                    st[bin_(m)]["found"] += got[m] > 0
+                    if a.v and not got[m] and code(m, r) > 15:
+                        print("MISSED", key, r["va"], r["sym"][:40], "|", m[:70], code(m, r), "%d of %d" % (got[m], k))
+            print("\n%s: %d matched functions, candidates from %s" % (
+                os.path.basename(a.image), len(chosen), dict(image="the image", project="the project's units", both="both").get(key, key)))
+            table(st, byc)
+            u = sum(c["unsure"] for c in st.values())
+            if u:
+                print("  %d more reports where the original still calls an unnamed function that may be the candidate (not counted)" % u)
     if a.log:
         open(a.log, "w").write("\n".join(log) + "\n")
-    if not n:
-        sys.exit("no matched function was checked: no /Ob0 object of a unit in the cache for build %s (--c2? run inlinefind.py lib first)" % c2build.name())
-    for key, fd in finders:
-        print("\n%s: %d matched functions, candidates from %s (%d searched, %d too generic)" % (
-            os.path.basename(a.image), n, dict(image="the image", project="the project's units", both="both").get(key, key),
-            fd.considered - fd.generic, fd.generic))
-        table(*res[key])
-        u = sum(c["unsure"] for c in res[key][0].values())
-        if u:
-            print("  %d more reports where the original still calls an unnamed function that may be the candidate (not counted)" % u)
 
 
 BINS = ((0, 15), (16, 25), (26, 40), (41, 60), (61, 100), (101, 1000))
 
 
-def measure(paths, verbose=False, min_evidence=14.0, conf=None):
-    """Counters by size bin: known, found, reported, right; and by confidence."""
+def measure(paths, verbose=False, min_evidence=14.0):
+    """Counters by size bin: known, found, reported, right; and by confidence. paths: program()'s answers."""
     st, byc = collections.defaultdict(collections.Counter), collections.defaultdict(collections.Counter)
     for src, p0, p2 in paths:
-        o0, o2 = CF.Obj(p0), CF.Obj(p2)
-        lib = I.make_lib([p0], 300)
-        fns = {}
-        for n in o2.fns:
-            a = CF.analyse(o2.insns(n), 0, o2.arch, None, None, o2.data)
-            fns[n] = a
-        ix = ObjStats({n: CF.Slim(a, o2.fns[n][2]) for n, a in fns.items()}, o2.arch)
-        lib.fns = {n: r for n, r in lib.fns.items() if not n.startswith("?c")}
-        fd = I.Finder(ix, [lib], 300, False, min_evidence)
-        size = lib.sizes
+        with tempfile.TemporaryDirectory() as tmp:
+            o0, size = object_calls(p0)
+            o2, _size = object_calls(p2)
+            size = {n: z for n, z in size.items() if z <= 300}
+            exe, functions = M.make_image(p2, os.path.join(tmp, "p"))
+            lib = os.path.join(tmp, "p.lib")
+            engine("lib", p0, "--out", lib)
+            at = {r["name"]: int(r["address"], 16) & 0xffffffff for r in __import__("csv").DictReader(open(functions))}
+            found = scan(exe, functions, [at[n] for n in o2 if n.startswith("?c")], tmp, "--lib", lib, "--no-image-helpers",
+                         "--skip", "?c", "--min-evidence", min_evidence)
         bin_ = lambda n: next(b for b in BINS if b[0] <= size.get(n, 0) <= b[1])
-        for n in o2.fns:
+        for n in o2:
             if not n.startswith("?c"):
                 continue
             truth = inlined(o0, o2, n)
-            ins = o2.insns(n)
-            c = I.Caller(fns[n], n, 0, o2.fns[n][2], ins)
-            hits = fd.find(c.slim, None, n, 0, None, c)
             left = collections.Counter(truth)
             got = collections.Counter()
-            for x in hits:
-                names = [x.h.name] + [g.name for g in x.h.same] + [z.name for y in x.also for z in [y.h] + y.h.same]
-                _t, clash = c.result(x.w)
-                cf = I.confidence(x.evidence, x.w.ratio, clash, c.twin(x.w))
+            for x in found[at[n]].get("hits", ()):
+                names = [x["helper"]] + [s[0] for s in x["also"]]
+                cf = x["confidence"]
                 ok = next((m for m in names if left[m] > 0), None)
                 dup = ok is None and any(m in truth for m in names)
-                b = bin_(ok or x.h.name)
+                b = bin_(ok or x["helper"])
                 st[b]["reported"] += 1
                 byc[cf]["reported"] += 1
                 # a nested callee's own copy inside its caller's copy is explained by the larger one
@@ -358,7 +367,7 @@ def measure(paths, verbose=False, min_evidence=14.0, conf=None):
                     got[ok] += 1
                     st[b]["right"] += 1
                     byc[cf]["right"] += 1
-                    for h in x.h.spliced:
+                    for h in x["spliced"]:
                         if left[h] > 0:
                             left[h] -= 1
                             got[h] += 1
@@ -367,16 +376,14 @@ def measure(paths, verbose=False, min_evidence=14.0, conf=None):
                     byc[cf]["right"] += 1
                     st[b]["again"] += 1
                 elif verbose:
-                    print("WRONG", os.path.basename(src), n, x.h.name, x.kind, round(x.evidence, 1), round(x.w.ratio, 2), cf,
-                          c.ranges(x.w), dict(truth))
+                    print("WRONG", os.path.basename(src), n, x["helper"], x["kind"], x["evidence"], x["ratio"], cf, x["ranges"], dict(truth))
             for m, k in truth.items():
                 if m not in size:
                     continue
                 st[bin_(m)]["known"] += 1                 # per caller and callee: /Ob0 calls it twice for a `while`
                 st[bin_(m)]["found"] += got[m] > 0
                 if verbose and not got[m]:
-                    g = any(h.name == m or any(z.name == m for z in h.same) for h in fd.helpers)
-                    print("MISSED", os.path.basename(src), n, m, size[m], "%d of %d" % (got[m], k), "" if g else "(too generic)")
+                    print("MISSED", os.path.basename(src), n, m, size[m], "%d of %d" % (got[m], k))
     return st, byc
 
 

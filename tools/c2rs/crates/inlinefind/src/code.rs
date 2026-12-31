@@ -482,6 +482,19 @@ fn tables64(ar: &Arena, ins: &Insns) -> Vec<(usize, u32)> {
     out
 }
 
+/// An x86 or AMD64 COFF object, or one of cl's anonymous objects (/GL, /bigobj), by its first bytes (coff.is_object).
+pub fn is_object(path: &str) -> Result<bool, String> {
+    let mut b = vec![];
+    let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, 20), &mut b).map_err(|e| format!("{path}: {e}"))?;
+    if b.len() < 20 {
+        return Ok(false);
+    }
+    let u = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let (machine, sections, optional) = (u(0), u(2), u(16));
+    Ok(matches!(machine, 0x14c | 0x8664) && optional == 0 && sections > 0 || (machine, sections) == (0, 0xffff))
+}
+
 /// A COFF object's functions, the relocated fields as symbols, and the constants they name.
 pub struct Obj {
     pub arch: Arch,
@@ -595,6 +608,23 @@ impl Obj {
 
     pub fn function(&self, name: Sym) -> Option<(Sym, usize, u32, u32)> {
         self.fns.iter().find(|f| f.0 == name).copied()
+    }
+
+    /// (name, how often) of the symbols a function's `call` / `jmp` rel32 are relocated to, in the order of the code.
+    pub fn called(&self, name: Sym) -> Vec<(Sym, usize)> {
+        let mut out: Vec<(Sym, usize)> = vec![];
+        let Some((_n, si, off, size)) = self.function(name) else { return out };
+        let Some(sc) = self.sections.get(si) else { return out };
+        for (at, k, _) in &sc.relocs {
+            if off < *at && *at < off + size && matches!(sc.data.get(*at as usize - 1), Some(0xe8 | 0xe9)) {
+                let sym = self.names.get(k).copied().unwrap_or_else(|| Sym::new("?"));
+                match out.iter_mut().find(|x| x.0 == sym) {
+                    Some(x) => x.1 += 1,
+                    None => out.push((sym, 1)),
+                }
+            }
+        }
+        out
     }
 
     /// The instructions of a function at 0, its relocated fields as symbols, its jump tables read.

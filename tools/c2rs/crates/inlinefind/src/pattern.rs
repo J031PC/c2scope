@@ -159,19 +159,11 @@ pub struct Need {
     pub kind: Kind,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Source {
     Image,
     Project,
-}
-
-impl Source {
-    pub fn name(self) -> &'static str {
-        match self {
-            Source::Image => "image",
-            Source::Project => "project",
-        }
-    }
 }
 
 /// Another candidate with the same code.

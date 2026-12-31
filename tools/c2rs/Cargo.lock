@@ -153,9 +153,13 @@ dependencies = [
 name = "inlinefind"
 version = "0.1.0"
 dependencies = [
+ "c2core",
  "hashbrown",
  "iced-x86",
+ "opsites",
  "rayon",
+ "regex",
+ "serde",
  "serde_json",
 ]
 
