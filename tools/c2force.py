@@ -6370,6 +6370,101 @@ def report_orders(odirs, base, ev, echo, picks, fname, dead=None, dags=None):
     return counts
 
 
+def report_regs_py(dirs, ev, echo, fn0, fn1, fname, asm_vs, asm0, xdirs, dead, base, counts):
+    """One line per reg directive (index k) and its events; counts and dead are added to."""
+    for k, (f, v, r) in enumerate(dirs):
+        es = ev.get(k, [])
+        head = "  reg %-12s %-6s" % (v, r)
+        if echo.get(k) in ("unsupported", "bad"):
+            print(head + " BAD directive (the DLL could not read it)")
+            counts["bad"] += 1
+            dead.add(base + k)
+            continue
+        ebpw = ""
+        if r == "ebp" and (not es or any(e["what"] == "refused" and (e["why"] or "").startswith("reserved")
+                                         for e in es)):
+            eo, ea = (ebp_frame(tsweep.orig_instrs(asm_vs)) if asm_vs else None,
+                      ebp_frame(tsweep.cs_text(tsweep.listing_instrs(asm0, fname))))
+            if ea:
+                ebpw = ("      (ebp is this function's frame pointer in our compile (`mov ebp, esp`): _regAvail has no "
+                        "ebp, so no web gets it%s; %s)" % (
+                            "; the original's is an ESP frame, so the frame kind differs" if eo is False else
+                            "; the original's ebp is its frame pointer too, so the value it wants is elsewhere: this "
+                            "line's votes paired an ebp-relative address" if eo else "", FRAME_WHY))
+            elif eo:
+                ebpw = ("      (the original uses ebp as its frame pointer, ours does not: a frame difference, not a "
+                        "register choice; %s)" % FRAME_WHY)
+        if not es:
+            print(head + " not reached: " + not_reached(fn0 if f == fname else None, v))
+            if ebpw:
+                print(ebpw)
+            counts["not reached"] += 1
+            dead.add(base + k)
+            continue
+        for e in es:
+            if e["what"] == "applied":
+                print(head + " applied  web %x (colouring #%d): %s -> %s" % (e["web"], e["nth"], e["had"], e["want"]))
+            elif e["what"] == "same":
+                print(head + " applied  web %x (colouring #%d): already %s (the compiler's own choice)" % (e["web"], e["nth"], e["had"]))
+            else:
+                why = e["why"]
+                if why.startswith("interferes"):
+                    why = "interferes: " + holder(fn1, e)
+                print(head + " REFUSED  web %x (colouring #%d): kept %s; %s; avail %s" % (
+                    e["web"], e["nth"], e["had"], why, ",".join(e["avail"])))
+        if ebpw and es:
+            print(ebpw)
+        sd = spilled_webs(fn0 if f == fname else None, v)
+        # M&B 0x4f66e0: "already ebx" was read as covering every k0 web (16 more were spilled or deferred)
+        if sd and not any(d[2] == "unspill" and d[1] == v for d in xdirs if is_spill(d)):
+            print("      (%s: %d more web(s) of that name %s spilled or deferred (benefit <= 0): no ChoosePhysReg call, "
+                  "so this line does not reach %s; `unspill %s` gives such a web the least positive benefit)" % (
+                      v, sd, "was" if sd == 1 else "were", "it" if sd == 1 else "them", v))
+        kinds = {e["what"] for e in es}
+        counts["refused" if kinds == {"refused"} else "applied"] += 1
+        if kinds == {"refused"}:
+            dead.add(base + k)
+
+
+def _ebp_note(asm_vs, asm0, fname):
+    """The frame-pointer note of a `reg VAR ebp` line that was refused `reserved` or not reached ('' for none)."""
+    eo, ea = (ebp_frame(tsweep.orig_instrs(asm_vs)) if asm_vs else None,
+              ebp_frame(tsweep.cs_text(tsweep.listing_instrs(asm0, fname))))
+    if ea:
+        return ("      (ebp is this function's frame pointer in our compile (`mov ebp, esp`): _regAvail has no "
+                "ebp, so no web gets it%s; %s)" % (
+                    "; the original's is an ESP frame, so the frame kind differs" if eo is False else
+                    "; the original's ebp is its frame pointer too, so the value it wants is elsewhere: this "
+                    "line's votes paired an ebp-relative address" if eo else "", FRAME_WHY))
+    if eo:
+        return ("      (the original uses ebp as its frame pointer, ours does not: a frame difference, not a "
+                "register choice; %s)" % FRAME_WHY)
+    return ""
+
+
+def report_regs(dirs, ev, echo, fn0, fn1, fname, asm_vs, asm0, xdirs, dead, base, counts):
+    """report_regs_py's rows from regs.rs (report_regs); the frame-pointer note and c2regs.missing are Python's."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY") or \
+            any(f is not None and not isinstance(f.get("rows"), list) for f in (fn0, fn1)):
+        return report_regs_py(dirs, ev, echo, fn0, fn1, fname, asm_vs, asm0, xdirs, dead, base, counts)
+    evs = [ev.get(k, []) for k in range(len(dirs))]
+    ebpw = [_ebp_note(asm_vs, asm0, fname) if r == "ebp" and echo.get(k) not in ("unsupported", "bad") and (
+        not es or any(e["what"] == "refused" and (e["why"] or "").startswith("reserved") for e in es)) else None
+        for k, ((_f, _v, r), es) in enumerate(zip(dirs, evs))]
+    try:
+        rest = json.dumps(dict(dirs=[list(d) for d in dirs], echo=[echo.get(k) for k in range(len(dirs))], evs=evs, fname=fname,
+                               ebpw=ebpw, unspill=[d[1] for d in xdirs if is_spill(d) and d[2] == "unspill"],
+                               missing=[list(x) for x in (c2regs.missing(fn0) or [])] if fn0 and not all(evs) else []))
+        text = '{"op": "report_regs", "fn": %s, "fn1": %s, %s' % (_rs_fn(fn0 or None), _rs_fn(fn1 or None), rest[1:])
+    except (TypeError, ValueError, AttributeError, IndexError):
+        return report_regs_py(dirs, ev, echo, fn0, fn1, fname, asm_vs, asm0, xdirs, dead, base, counts)
+    if os.environ.get("C2FORCE_RS_RECORD"):
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write('{"cmd": "regs", %s\n' % text[1:])
+    _rows_out(json.loads(m.c2force("regs", text)), base, dead, counts)
+
+
 def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None, bev=None, pev=None, gev=None, dev=None):
     """One line per swap / fpreg / spill / prio directive (index base + k); -> Counter of outcomes."""
     dead = set() if dead is None else dead
@@ -10523,58 +10618,7 @@ def _main(argv):
     PARTLY.clear()
     PARTGOT.clear()
     ORDERWHY.clear()
-    for k, (f, v, r) in enumerate(dirs):
-        es = ev.get(k, [])
-        head = "  reg %-12s %-6s" % (v, r)
-        if echo.get(k) in ("unsupported", "bad"):
-            print(head + " BAD directive (the DLL could not read it)")
-            counts["bad"] += 1
-            dead.add(base + k)
-            continue
-        ebpw = ""
-        if r == "ebp" and (not es or any(e["what"] == "refused" and (e["why"] or "").startswith("reserved")
-                                         for e in es)):
-            eo, ea = (ebp_frame(tsweep.orig_instrs(a.asm_vs)) if a.asm_vs else None,
-                      ebp_frame(tsweep.cs_text(tsweep.listing_instrs(asm0, fname))))
-            if ea:
-                ebpw = ("      (ebp is this function's frame pointer in our compile (`mov ebp, esp`): _regAvail has no "
-                        "ebp, so no web gets it%s; %s)" % (
-                            "; the original's is an ESP frame, so the frame kind differs" if eo is False else
-                            "; the original's ebp is its frame pointer too, so the value it wants is elsewhere: this "
-                            "line's votes paired an ebp-relative address" if eo else "", FRAME_WHY))
-            elif eo:
-                ebpw = ("      (the original uses ebp as its frame pointer, ours does not: a frame difference, not a "
-                        "register choice; %s)" % FRAME_WHY)
-        if not es:
-            print(head + " not reached: " + not_reached(fn0 if f == fname else None, v))
-            if ebpw:
-                print(ebpw)
-            counts["not reached"] += 1
-            dead.add(base + k)
-            continue
-        for e in es:
-            if e["what"] == "applied":
-                print(head + " applied  web %x (colouring #%d): %s -> %s" % (e["web"], e["nth"], e["had"], e["want"]))
-            elif e["what"] == "same":
-                print(head + " applied  web %x (colouring #%d): already %s (the compiler's own choice)" % (e["web"], e["nth"], e["had"]))
-            else:
-                why = e["why"]
-                if why.startswith("interferes"):
-                    why = "interferes: " + holder(fn1, e)
-                print(head + " REFUSED  web %x (colouring #%d): kept %s; %s; avail %s" % (
-                    e["web"], e["nth"], e["had"], why, ",".join(e["avail"])))
-        if ebpw and es:
-            print(ebpw)
-        sd = spilled_webs(fn0 if f == fname else None, v)
-        # M&B 0x4f66e0: "already ebx" was read as covering every k0 web (16 more were spilled or deferred)
-        if sd and not any(d[2] == "unspill" and d[1] == v for d in xdirs if is_spill(d)):
-            print("      (%s: %d more web(s) of that name %s spilled or deferred (benefit <= 0): no ChoosePhysReg call, "
-                  "so this line does not reach %s; `unspill %s` gives such a web the least positive benefit)" % (
-                      v, sd, "was" if sd == 1 else "were", "it" if sd == 1 else "them", v))
-        kinds = {e["what"] for e in es}
-        counts["refused" if kinds == {"refused"} else "applied"] += 1
-        if kinds == {"refused"}:
-            dead.add(base + k)
+    report_regs(dirs, ev, echo, fn0, fn1, fname, a.asm_vs, asm0, xdirs, dead, base, counts)
     if sdirs:                                       # T32 M2: slot directives follow the reg lines in the file
         if "# c2force slotpoint" not in log1 or "# c2force slotpoint -1" in log1:
             sys.exit("c2force: the traced c2trace.dll did not set up the slot point (old DLL? run `c2trace.py install`)")

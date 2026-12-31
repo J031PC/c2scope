@@ -312,6 +312,104 @@ fn rows(inp: &Value, op: &str) -> Value {
     json!(out)
 }
 
+/// master64 (c2force.py): a c2 or capstone register name -> its 64-bit GPR or xmm<n>.
+fn master64(name: &str) -> Option<String> {
+    if name.is_empty() || name == "-" {
+        return None;
+    }
+    for (full, ws) in [("rax", "eax ax al ah"), ("rbx", "ebx bx bl bh"), ("rcx", "ecx cx cl ch"), ("rdx", "edx dx dl dh"),
+                       ("rsi", "esi si sil"), ("rdi", "edi di dil"), ("rbp", "ebp bp bpl"), ("rsp", "esp sp spl")] {
+        if name == full || ws.split(' ').any(|w| w == name) {
+            return Some(full.to_string());
+        }
+    }
+    static R: std::sync::OnceLock<(regex::Regex, regex::Regex)> = std::sync::OnceLock::new();
+    let (gp, xmm) = R.get_or_init(|| (regex::Regex::new(r"^(r(?:[89]|1[0-5]))[dwb]?$").unwrap(), regex::Regex::new(r"^[fdi]?[xy]mm(\d+)[lsh]?$").unwrap()));
+    if let Some(m) = gp.captures(name) {
+        return Some(m[1].to_string());
+    }
+    xmm.captures(name).map(|m| format!("xmm{}", &m[1]))
+}
+
+/// The `reg` rows of the x64 report (c2force.py main64): IN dirs [[func, var, reg]], echo / evs per directive, fname,
+/// rec0 / rec1: the NColor record of the unforced / forced compile ({cands: [{name, regions: [{reg, first, last}],
+/// final}], given}) | null. -> [{"lines", "count", "dead"}]
+fn regs64(inp: &Value) -> Value {
+    let fname = s(&inp["fname"]);
+    let (rec0, rec1) = (&inp["rec0"], &inp["rec1"]);
+    let mut out = vec![];
+    for (k, d) in arr(&inp["dirs"]).iter().enumerate() {
+        let (f, v, r) = (s(&d[0]), s(&d[1]), s(&d[2]));
+        let es = arr(&inp["evs"][k]);
+        let head = format!("  reg {:<12} {:<6}", v, r);
+        if matches!(s(&inp["echo"][k]), "unsupported" | "bad") {
+            out.push(json!({"lines": [head + " BAD directive (the DLL could not read it)"], "count": "bad", "dead": true}));
+            continue;
+        }
+        if es.is_empty() {
+            let why = if f != fname || rec0.is_null() {
+                "the function was not register-allocated (not compiled, inlined away, or another name)".to_string()
+            } else {
+                let mut p = v.splitn(2, '#');
+                let (base, nth) = (p.next().unwrap_or(""), p.next().unwrap_or(""));
+                static R: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+                let strip = R.get_or_init(|| regex::Regex::new(r"\$\d+$").unwrap());
+                let cs: Vec<&Value> = arr(&rec0["cands"]).iter().filter(|c| s(&c["name"]) == base || (!base.contains('$') && strip.replace(s(&c["name"]), "") == base)).collect();
+                let n: usize = cs.iter().map(|c| arr(&c["regions"]).len()).sum();
+                if cs.is_empty() {
+                    format!("no NColor candidate named {} (candidates: {})", base, arr(&rec0["cands"]).iter().take(30).map(|c| s(&c["name"])).collect::<Vec<_>>().join(" "))
+                } else if !nth.is_empty() && nth.parse::<usize>().map_or(false, |x| x > n) {
+                    format!("{} has {} region(s), not {}", base, n, nth)
+                } else {
+                    "not seen in the forced compile (an earlier forced choice changed the regions?)".to_string()
+                }
+            };
+            out.push(json!({"lines": [format!("{} not reached: {}", head, why)], "count": "not reached", "dead": true}));
+            continue;
+        }
+        let mut lines = vec![];
+        for e in es {
+            let (var, nth, first, last, had, want) = (s(&e["var"]), int(&e["nth"]), int(&e["first"]), int(&e["last"]), py(&e["had"]), py(&e["want"]));
+            let wm = master64(&want);
+            if matches!(s(&e["what"]), "applied" | "same") {
+                let c = arr(&rec1["cands"]).iter().filter(|c| s(&c["name"]) == var).last();
+                let fin: Vec<&str> = c.map(|c| arr(&c["final"]).iter().map(s).filter(|x| *x != "-").collect()).unwrap_or_default();
+                let undone = if !fin.is_empty() && !fin.iter().any(|x| master64(x) == wm) {
+                    format!("; UNDONE later: final {}{}", fin.join(","), if arr(&rec1["given"]).iter().any(|g| master64(s(g)) == wm) { " (given back by NColPostspill)" } else { "" })
+                } else { String::new() };
+                if e["what"] == "applied" {
+                    let why = s(&e["why"]);
+                    let part = if why.starts_with("partial (") { format!("; a partial cover, as NColBestCoverage takes one ({})", &why["partial (".len()..why.len().saturating_sub(1).max("partial (".len())]) } else { String::new() };
+                    lines.push(format!("{} applied  {} region #{} {:x}..{:x}: {} -> {}{}{}", head, var, nth, first, last, had, want, part, undone));
+                } else {
+                    lines.push(format!("{} applied  {} region #{} {:x}..{:x}: already {} (the compiler's own choice){}", head, var, nth, first, last, had, undone));
+                }
+            } else {
+                let mut why = match s(&e["why"]) { "" => "?".to_string(), w => w.to_string() };
+                if why.starts_with("interferes") {
+                    let hold = if rec1.is_null() { String::new() } else {
+                        let cands = arr(&rec1["cands"]);
+                        let me = cands.iter().position(|c| s(&c["name"]) == var).unwrap_or(cands.len());
+                        let hit = cands[..me].iter().find_map(|c| arr(&c["regions"]).iter().find(|r| master64(s(&r["reg"])) == wm && int(&r["first"]) <= last && first <= int(&r["last"])).map(|r| (c, r)));
+                        let w = wm.clone().unwrap_or_else(|| "None".to_string());
+                        match hit {
+                            Some((c, r)) => format!("{} holds {} over {:x}..{:x}", s(&c["name"]), s(&r["reg"]), int(&r["first"]), int(&r["last"])),
+                            None if matches!(w.as_str(), "rax" | "rcx" | "rdx" | "r8" | "r9" | "r10" | "r11" | "xmm0" | "xmm1" | "xmm2" | "xmm3" | "xmm4" | "xmm5") =>
+                                format!("no candidate holds it: a call's clobber, an argument / return register or a fixed operand in {:x}..{:x}", first, last),
+                            None => format!("no candidate holds it: a fixed use of {} in {:x}..{:x}", w, first, last),
+                        }
+                    };
+                    why = format!("interferes: {}", hold);
+                }
+                lines.push(format!("{} REFUSED  {} region #{} {:x}..{:x}: kept {}; {}; useable {}", head, var, nth, first, last, had, why, arr(&e["avail"]).iter().map(s).collect::<Vec<_>>().join(",")));
+            }
+        }
+        let refused = es.iter().all(|e| e["what"] == "refused");
+        out.push(json!({"lines": lines, "count": if refused { "refused" } else { "applied" }, "dead": refused}));
+    }
+    json!(out)
+}
+
 /// str.strip() for the ASCII whitespace the DLL writes.
 fn pystrip(t: &str) -> &str {
     t.trim_matches(|c: char| c.is_whitespace() || ('\x1c'..='\x1f').contains(&c))
@@ -320,6 +418,7 @@ fn pystrip(t: &str) -> &str {
 pub fn answer(inp: &Value) -> Result<Value, String> {
     match s(&inp["op"]) {
         op @ ("scratch" | "colours" | "pads" | "slots" | "orders") => return Ok(rows(inp, op)),
+        "regs64" => return Ok(regs64(inp)),
         _ => {}
     }
     match s(&inp["op"]) {

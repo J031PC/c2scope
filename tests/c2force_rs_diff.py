@@ -474,6 +474,49 @@ def report_cases(c):
                                 bad += 1
                                 if bad <= 3:
                                     print("DIFF report %s %s es=%d\n  py %r\n  rs %r" % (w, v, len(es), res[0], res[1]))
+        # the reg rows (report_regs): several directives at once, events made from the rows
+        saved = (C._ebp_note, C.ebp_frame, C.FRAME_WHY, C.tsweep.cs_text, C.tsweep.listing_instrs, C.tsweep.orig_instrs)
+        C.ebp_frame, C.FRAME_WHY = (lambda _x: True), "why"
+        C.tsweep.cs_text = C.tsweep.listing_instrs = C.tsweep.orig_instrs = lambda *_a: []
+        try:
+            for trial in range(12):
+                dirs, ev, echo = [], {}, {}
+                for k in range(R.randint(1, 6)):
+                    v = R.choice(vars_)
+                    f_ = R.choice([fn.get("name") or "F"] * 4 + ["other"])
+                    dirs.append((f_, v, R.choice(["esi", "ebp", "eax"])))
+                    mine = [r for r in rows if C.named(r, v.partition("#")[0])][:2]
+                    if mine and R.random() < 0.75:
+                        ev[k] = [dict(what=R.choice(["applied", "same", "refused"]), func=f_, var=v, web=r.get("id") or 0, gr=r.get("gr"),
+                                      nth=q + 1, had=r.get("out") or "eax", want=dirs[-1][2],
+                                      avail=["eax", "ecx"], why=R.choice(["interferes with web 3", "reserved (ebp)", "byte"]))
+                                 for q, r in enumerate(mine)]
+                    if R.random() < 0.1:
+                        echo[k] = "bad"
+                xd = [(fn.get("name") or "F", R.choice(vars_), "unspill")]
+                res = []
+                for py in (True, False):
+                    dead, counts, buf = set(), collections.Counter(), io.StringIO()
+                    if py:
+                        os.environ["C2SCOPE_PY"] = "1"
+                    try:
+                        with contextlib.redirect_stdout(buf):
+                            (C.report_regs_py if py else C.report_regs)(dirs, ev, echo, fn, fn2, fn.get("name") or "F", "o.s", "a.asm",
+                                                                         xd, dead, 0, counts)
+                    except (KeyError, TypeError):
+                        buf.write("EXC")
+                    finally:
+                        os.environ.pop("C2SCOPE_PY", None)
+                    res.append((buf.getvalue(), sorted(dead), dict(counts)))
+                if "EXC" in res[0][0]:
+                    continue
+                n += 1
+                if res[0] != res[1]:
+                    bad += 1
+                    if bad <= 3:
+                        print("DIFF report regs %s\n  py %r\n  rs %r" % (dirs, res[0], res[1]))
+        finally:
+            C._ebp_note, C.ebp_frame, C.FRAME_WHY, C.tsweep.cs_text, C.tsweep.listing_instrs, C.tsweep.orig_instrs = saved
     finally:
         C.c2regs.missing = old_missing
         C.SPK.clear(); C.FPK.clear(); C.PARTLY.clear()
