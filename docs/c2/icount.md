@@ -112,6 +112,14 @@ has no `/fp:fast`. /fp:precise stores and reloads every float assignment; /fp:fa
 slice was built without /fp:fast; with it (and the returns in the original's order) the function matches. Not on
 13.10, which has no /fp switch. Probe `fp` (`#pragma float_control(precise, off)` on the X_orig side).
 
+A run may carry a `pointer:` line beside its lever, for one shape that has a known source spelling: our two-address
+`add r, r2` (often with `mov r3, r` after it) where the original has one `lea r3, [a + b]`. The address is used
+twice in the original's source: read it once more as an expression of its own (the first test through the array,
+`if (arr[i].flag ..)`, with the pointer `p = &arr[i]` kept for the rest), so the sum is a value with several uses
+that the add defines directly; a single-use sum copied into the pointer local is merged into the index's register
+and no register or order choice gives the `lea` (docs/c2/c2force.md "Mount & Blade F17"; test:
+`tests/probes/icount_lea.py`, the traced pair on 13.10).
+
 A run takes the most frequent informative class among its instructions (`structure` only when nothing else
 applies). `--json` keeps every instruction's class, tuple, birth, history and reason.
 

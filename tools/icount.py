@@ -1754,6 +1754,30 @@ def run_lines(an):
     return out
 
 
+ADDR_TWICE = ("the address is used twice: read it once more as an expression of its own (a second pointer from the "
+              "same expression: `if (arr[i].flag ..)` written through the array with the pointer `p = &arr[i]` kept "
+              "for the rest). The sum is then a value with several uses, defined by the add itself, and c2 emits the "
+              "three-address `lea`; a single-use sum copied into the pointer local is merged into the index's "
+              "register (`add r, r2`) and no register or order choice undoes it: docs/c2/c2force.md \"Mount & Blade "
+              "F17\"")
+
+
+def lea_vs_add(ours, orig):
+    """Ours has a two-address `add r, r2` (then perhaps `mov r3, r`) where the original has one `lea r3, [a + b]`:
+    ours / orig are the instruction texts around one run of extra or missing instructions. The pair (our add, the
+    original's lea) or None."""
+    reg = r"(?:e[a-d]x|e[sd]i|ebp|r[a-d]x|r[sd]i|rbp|r\d+d?)"
+    add = next((t for t in ours if re.fullmatch(r"add\s+%s,\s*%s" % (reg, reg), t.strip().lower())), None)
+    lea = next((t for t in orig if re.fullmatch(r"lea\s+%s,\s*(?:dword ptr )?\[%s\s*\+\s*%s\]" % (reg, reg, reg),
+                                                t.strip().lower())), None)
+    if not add or not lea:
+        return None
+    if any(re.fullmatch(r"lea\s+%s,\s*(?:dword ptr )?\[%s\s*\+\s*%s\]" % (reg, reg, reg), t.strip().lower())
+           for t in ours) or any(t.strip().lower() == add.strip().lower() for t in orig):
+        return None                         # both sides have the form: not this difference
+    return add.strip(), lea.strip()
+
+
 def report(an, show_il=False, show_all=False):
     na, nb = an.counts()
     runs = an.runs()
@@ -1797,7 +1821,18 @@ def report(an, show_il=False, show_all=False):
         lv = lever(ent["verdict"])
         if lv:
             ent["lever"] = lv
+        try:                                # our `add r, r2` (+ mov) against the original's one `lea r3, [a + b]`
+            lo, hi = max(r["prev"], 0), min(r["next"], an.main_end - 1)
+            ours_w = [an.cs_a(k) for k in range(max(lo - 1, 0), min(hi + 2, an.main_end))]
+            orig_w = [an.cs_b(j) for j in range(max(r["oprev"] - 1, 0), min(r["onext"] + 2, len(an.kb)))]
+            hit = lea_vs_add(ours_w, orig_w)
+            if hit and hit not in rep.setdefault("_ptr", []):
+                rep["_ptr"].append(hit)
+                ent["pointer"] = "ours `%s`, the original `%s`: %s" % (hit[0], hit[1], ADDR_TWICE)
+        except Exception:
+            pass
         rep["runs"].append(ent)
+    rep.pop("_ptr", None)
     rep["classes"] = dict(collections.Counter(r["verdict"] for r in rep["runs"]))
     rep["moved"] = [dict(kind=m["kind"], ins=[an.cs_a(k) if m["kind"] == "extra" else an.cs_b(k) for k in m["idx"]],
                          where=[an.off_of.get(k) if m["kind"] == "extra" else an.va_of.get(k) for k in m["idx"]])
@@ -1882,6 +1917,8 @@ def show(rep):
                 print("           front end: `%s`; removed elsewhere by %s (effectmine mine --want '%s')" % (
                     it["fe"].rsplit(":", 1)[0], ", ".join("%s %d/%d" % x for x in found) if found else
                     "no measured mutation yet", it["fe"]))
+        if r.get("pointer"):
+            print("   pointer: %s" % r["pointer"])
         if r.get("lever"):
             print("   lever: %s" % r["lever"])
         for c in r.get("cands", []):
