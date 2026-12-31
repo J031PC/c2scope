@@ -162,7 +162,7 @@ later, 0x107914c4), and `@StkColorCmp@12+0x48` the compare after both divisions.
 ## 3. The tool
 
 ```sh
-uv run tools/c2trace.py slots SRC --func F [--export SNAP.json] [--what EDIT ...] [--orig ORIG.s [--search]] -- FLAGS
+uv run tools/c2trace.py slots SRC --func F [--export SNAP.json] [--what EDIT ...] [--orig ORIG.s [--diff] [--search]] -- FLAGS
 uv run tools/c2slots.py what SNAP.json EDIT ...             # what-if without a compile
 uv run tools/c2slots.py search SNAP.json --asm OUR.asm --orig ORIG.s
 uv run tools/c2slots.py orig --orig ORIG.s                  # (or --image EXE --va VA) the original's slots alone
@@ -174,6 +174,14 @@ listing the same compile keeps with `--keep DIR` (`DIR/<source stem>.asm`), so e
 `c2trace.py slots SRC --func F --export SNAP.json --keep DIR -- FLAGS`, then
 `c2slots.py search SNAP.json --asm DIR/SRC.asm --orig ORIG.s`. Without `--asm` (or with a missing file), or without
 `--orig` / `--image --va`, it stops with a message saying so (`--help` says the same).
+
+`--orig ORIG.s --diff` prints the differences only: the elements whose offset is not the original's where every use
+of the original's that was aligned with one of ours votes for one offset (2 votes or more), by our offset, and one
+line that counts the rest (elements at the original's offset; elements that differ on one vote or on votes for
+several offsets, which are weak evidence and are not listed; elements no aligned instruction pairs). The packing
+report is cut to its summary line. An element only one side has is not a row: the original's elements are known only
+through instructions aligned with ours. `--asm-vs` is read as `--orig` (the other tools' spelling), and slotwant.py
+takes `--orig` for its `--asm-vs`.
 
 The report (`tests/data/slots.c`, `--func big`, 14.00):
 

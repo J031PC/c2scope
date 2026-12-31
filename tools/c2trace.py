@@ -10,7 +10,7 @@ usage: c2trace.py install                      build c2trace.dll and patch the t
        c2trace.py scratch <src> --func S [--why] [--color] [-- <cl args>]   scratch-register picks -> listing offsets, and
                                      which registers are Color's instead (C rows); --why: why each pick (c2scratch.py)
        c2trace.py regs <src> [--func S] [--why a,b] [-- <cl args>]   register-allocation report (tools/c2regs.py)
-       c2trace.py slots <src> --func S [--what EDIT..] [--orig ORIG.s] [--search] [-- <cl args>]   stack-slot packing:
+       c2trace.py slots <src> --func S [--what EDIT..] [--orig ORIG.s [--diff]] [--search] [-- <cl args>]   stack-slot packing:
                                      colours, elements, replay model, what-if (tools/c2slots.py)
        c2trace.py loopheads <src> --func S [--orig ORIG.s] [--search] [-- <cl args>]   why each loop head has (or
                                      lacks) its alignment pad: the loop-head flag's history, AlignmentWins, the

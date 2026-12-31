@@ -17,7 +17,7 @@ compile: ...`, `original: ...`, `wants: ...`, `model search: N candidate edits .
 by line, so a run stopped by a shell timeout leaves what it had found. On a big function the base compile (a traced
 compile of the whole unit) is the usual long phase: a run that stops after its first line never reached the model.
 
-`--asm-vs ORIG.s` is the original as `VA mnemonic operands` lines; `--image EXE --va VA` reads it from the image and
+`--asm-vs ORIG.s` (or `--orig ORIG.s`, as `c2trace.py slots` spells it) is the original as `VA mnemonic operands` lines; `--image EXE --va VA` reads it from the image and
 uses the callees' `ret N` for the push depth (for Mount & Blade: `work/mb.analysis.bin`). Options: `--max-compiles N`
 (16), `--jobs J` (4 compiles at once), `--depth 1|2` (single model edits, or pairs too), `--no-verify` (print the
 levers, compile nothing), `--keep DIR` (default `work/slotwant/<stem>-<hash>/`, with `base/` and one `vK/` per lever).

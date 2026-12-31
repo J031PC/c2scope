@@ -1056,7 +1056,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="slotwant.py", usage=__doc__)
     ap.add_argument("src")
     ap.add_argument("--func", required=True)
-    ap.add_argument("--asm-vs")
+    ap.add_argument("--asm-vs", "--orig", dest="asm_vs", help="the original's listing (--orig: the spelling of c2trace.py slots)")
     ap.add_argument("--image")
     ap.add_argument("--va")
     ap.add_argument("--want", action="append", default=[])

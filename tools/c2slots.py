@@ -1931,9 +1931,24 @@ def print_orig_info(oi, out=sys.stdout):
               "(params)\n" % (oi["total"], oi["reached"], oi["conflicts"], oi["pairs"], oi["shift"], oi["pshift"]))
 
 
-def side_by_side(s, om, res, out=sys.stdout):
+def side_by_side(s, om, res, out=sys.stdout, diff=False):
     w = out.write
     agree = sum(1 for i, (o, n, t) in om.items() if res["offs"].get(i) == o)
+    if diff:
+        # the differences only: an element at another offset than the original's, where the original's uses agree
+        # on that offset (every vote, at least 2). The rest is one line: a weak vote is no evidence of a difference
+        sure = [i for i, (o, n, t) in om.items() if res["offs"].get(i) != o and n >= 2 and n == t]
+        weak = [i for i, (o, n, t) in om.items() if res["offs"].get(i) != o and not (n >= 2 and n == t)]
+        w("\n## differences from the original (confident rows: every vote for one offset, 2 or more)\n")
+        w("%-28s %5s %5s %7s %7s %s\n" % ("element", "size", "uses", "ours", "orig", "votes"))
+        for i in sorted(sure, key=lambda i: (res["offs"].get(i) or 0)):
+            o, n, t = om[i]
+            w("%-28s %5d %5d %7s %7s %d/%d\n" % (ename(s, i)[:28], s["elems"][i]["size"], s["elems"][i]["uses"],
+                                                 res["offs"].get(i), o, n, t))
+        w("# %d element(s) at the original's offset, %d more differ on weak votes (one vote, or votes for several "
+          "offsets) and are not listed, %d of our %d elements were not paired with the original (no use aligned); "
+          "the full table: without --diff\n" % (agree, len(weak), len(s["elems"]) - len(om), len(s["elems"])))
+        return agree
     w("\n## ours against the original (offsets in our packer's coordinates)\n")
     w("# %d of %d elements seen in both are at the original's offset\n" % (agree, len(om)))
     w("%-28s %5s %5s %7s %7s %s\n" % ("element", "size", "uses", "ours", "orig", "votes"))
@@ -2087,10 +2102,13 @@ def main(argv):
     ap.add_argument("--all", action="store_true", help="every function --func selects (default: the first)")
     ap.add_argument("--tried", type=int, default=8, help="colours shown per element (default 8)")
     ap.add_argument("--what", nargs="+", default=[], metavar="EDIT")
-    ap.add_argument("--orig")
+    ap.add_argument("--orig", "--asm-vs", dest="orig", help="the original's listing (--asm-vs: the spelling of the other tools)")
     ap.add_argument("--image")
     ap.add_argument("--va")
     ap.add_argument("--search", action="store_true")
+    ap.add_argument("--diff", action="store_true", help="with --orig: only the elements whose offset differs from "
+                    "the original's where its votes agree (2 or more), by offset; one line counts the rest; the "
+                    "packing report is cut to its summary line")
     ap.add_argument("--top", type=int, default=15)
     ap.add_argument("--limit", type=int, default=800)
     ap.add_argument("--quiet", action="store_true", help="only the summary and model lines")
@@ -2127,7 +2145,7 @@ def run_one(F, info, asm, a):
     res = model_of(s).run(base_order(s), record=True)
     bad = check(s, res)
     s["_bad"] = bad
-    if a.quiet:
+    if a.quiet or a.diff and (a.orig or a.image):
         fin = final_offsets(s, res)
         lst_ = ""
         if fin is not None:
@@ -2150,7 +2168,7 @@ def run_one(F, info, asm, a):
         ins = read_orig(a.orig, a.image, int(a.va, 16) if a.va else None)
         om, oi = orig_map(s, asm, ins, image_callee_pop(a.image) if a.image else None)
         print_orig_info(oi)
-        side_by_side(s, om, res)
+        side_by_side(s, om, res, diff=a.diff)
         if a.search:
             search(s, om, a.top, a.limit)
     return s
@@ -2199,7 +2217,7 @@ def offline(argv):
     ap = argparse.ArgumentParser(prog="c2slots.py " + argv[0], epilog=SEARCH if argv[0] == "search" else None)
     ap.add_argument("snap", nargs="?" if argv[0] == "orig" else None)
     ap.add_argument("edits", nargs="*")
-    ap.add_argument("--orig", help="the original function: 'VA mnemonic operands' lines")
+    ap.add_argument("--orig", "--asm-vs", dest="orig", help="the original function: 'VA mnemonic operands' lines")
     ap.add_argument("--image", help="the original image (with --va VA, hex)")
     ap.add_argument("--va")
     ap.add_argument("--asm", metavar="OUR.asm",
