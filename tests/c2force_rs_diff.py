@@ -237,6 +237,10 @@ def regs_cases(c):
     miss = c.get("missing") or [["nosuch", "local", "optimised away"]]
     asks = [("colourings", dict(name=n), lambda n=n: rowno(C.colourings_py(fn, n))) for n in names]
     asks += [("prio_rows", dict(var=v), lambda v=v: rowno(C.prio_rows_py(fn, v))) for v in vars_]
+    notes = ["mixed votes (eax->esi:3 eax->ecx:1)", "mixed votes (ebx->esi:1)", "mixed votes (esi->edi:2 edi->esi:12 x)",
+             "mixed votes", "a->b:1c->d:22 e_1->f:", "x->->y:3 q->:4 z->w:5:6"]
+    asks += [("mixed_note", dict(name=n, note=t, searched=bool(k % 2)),
+              lambda n=n, t=t, k=k: _mixed(C, fn, n, t, bool(k % 2))) for k, n in enumerate(names[:40]) for t in notes]
     asks += [("fp_rows", dict(var=v), lambda v=v: rowno(C.fp_rows_py(fn, v))) for v in names]
     asks += [("so_pass", dict(row=k), lambda k=k: [C._so_pass_py(fn, rows[k])]) for k in range(len(rows))]
     ords = lambda o: {"k": sorted([a, b, j] for (a, b), j in o.items() if a != "_seen"),
@@ -529,6 +533,19 @@ def report_cases(c):
         C.c2regs.missing = old_missing
         C.SPK.clear(); C.FPK.clear(); C.PARTLY.clear()
     return n, bad
+
+
+def _mixed(C, fn, n, t, searched):
+    old = dict(C.WSEG)
+    C.WSEG.clear()
+    C.KSEG.pop(n, None)
+    if searched:
+        C.WSEG[n] = 1
+    try:
+        return C.mixed_note_py(fn, n, t)
+    finally:
+        C.WSEG.clear()
+        C.WSEG.update(old)
 
 
 def plain_report_cases():

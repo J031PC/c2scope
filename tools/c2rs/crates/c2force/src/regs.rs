@@ -306,6 +306,68 @@ impl<'a> Fn_<'a> {
                        cols.iter().map(|&r| s(&self.rows[r]["out"])).collect::<Vec<_>>().join(" "), which, fr.unwrap_or("None"))])
     }
 
+    /// mixed_note (c2force.py): the skip line of a value whose regmap votes disagree.
+    fn mixed_note(&self, var: &str, note: &str, searched: bool) -> String {
+        // re.findall(r"(\w+)->(\w+):(\d+)", note)
+        let w = |c: char| c.is_alphanumeric() || c == '_';
+        let ch: Vec<char> = note.chars().collect();
+        let mut votes: Vec<(String, String, String)> = vec![];
+        let mut i = 0;
+        while i < ch.len() {
+            let mut j = i;
+            while j < ch.len() && w(ch[j]) { j += 1; }
+            let mut hit = None;
+            // the regex backtracks on the first word's length; a match needs "->" right after some prefix end
+            let mut e = j;
+            while e > i {
+                if e + 1 < ch.len() && ch[e] == '-' && ch[e + 1] == '>' {
+                    let mut k = e + 2;
+                    while k < ch.len() && w(ch[k]) { k += 1; }
+                    // second word, backtracking to a ':' followed by digits
+                    let mut q = k;
+                    while q > e + 2 {
+                        if q < ch.len() && ch[q] == ':' {
+                            let mut d = q + 1;
+                            while d < ch.len() && ch[d].is_numeric() { d += 1; }
+                            if d > q + 1 {
+                                hit = Some((e, q, d));
+                                break;
+                            }
+                        }
+                        q -= 1;
+                    }
+                    if hit.is_some() { break; }
+                }
+                e -= 1;
+            }
+            match hit {
+                Some((e, q, d)) => {
+                    votes.push((ch[i..e].iter().collect(), ch[e + 2..q].iter().collect(), ch[q + 1..d].iter().collect()));
+                    i = d;
+                }
+                None => i += 1,
+            }
+        }
+        let cols = self.colourings(var);
+        let out = |k: usize| self.rows[cols[k]]["out"].as_str().unwrap_or("").to_string();
+        if cols.is_empty() {
+            return format!("{}; {} has no coloured web, so no `reg` line reaches it", note, var);
+        }
+        if cols.len() == 1 {
+            return format!("{}; {} is one web ({}) whose uses want different registers: the original keeps it in two registers \
+(two values, or a split at a call or a loop: `c2trace.py regs --why {}`, `rasim want`), or regmap \
+paired some uses wrongly; no single `reg` line gives it", note, var, out(0), var);
+        }
+        let per: Vec<String> = votes.iter().map(|(fr, to, nv)| {
+            let ks: Vec<String> = (0..cols.len()).filter(|k| out(*k) == *fr).map(|k| format!("#{}", k + 1)).collect();
+            format!("{} ({}) wants {} ({} vote{})", if ks.is_empty() { "a web".to_string() } else { ks.join(",") }, fr, to, nv, if nv == "1" { "" } else { "s" })
+        }).collect();
+        format!("{}; {} has {} coloured webs ({}), and the votes differ per web: {}. A line for the whole name moves them \
+all; `reg FUNC {}#k REG` moves the k-th colouring only{}", note, var, cols.len(),
+            (0..cols.len()).map(|k| format!("#{} {}", k + 1, out(k))).collect::<Vec<_>>().join(" "), per.join("; "), var,
+            if searched { format!(" (the derive's web search tries them next: `# {} web search`)", var) } else { " (no web search for this one: write the `#k` line by hand)".to_string() })
+    }
+
     fn fp_candidates(&self) -> Value {
         let fields = self.f["_fields"].as_object();
         let mut k: HashMap<&str, i64> = HashMap::new();
@@ -802,6 +864,7 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
         "spilled_webs" => json!(if none || st("var").contains('#') { 0 } else { f.rows.iter().filter(|r| named(r, st("var")) && r["out"] == "spill/defer").count() }),
         "reg_targets" => f.reg_targets(st("name"), inp["fr"].as_str()),
         "fp_candidates" => f.fp_candidates(),
+        "mixed_note" => json!(f.mixed_note(st("name"), st("note"), inp["searched"].as_bool().unwrap_or(false))),
         "not_reached" => json!(if none { "the function was not register-allocated (not compiled, inlined away, or another name)".to_string() } else { f.not_reached(st("var"), &inp["missing"]) }),
         op => return Err(format!("regs: unknown op {}", op)),
     })

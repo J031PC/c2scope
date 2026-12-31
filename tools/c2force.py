@@ -1128,6 +1128,12 @@ def reg_targets_py(fn, name, fr):
 
 
 def mixed_note(fn, var, note):
+    """mixed_note_py in Rust (regs.rs)."""
+    got = rs_regs("mixed_note", fn, name=var, note=note, searched=var in WSEG or var in KSEG) if fn and note.isascii() else None
+    return mixed_note_py(fn, var, note) if got is None else got
+
+
+def mixed_note_py(fn, var, note):
     """The skip line of a value whose regmap votes disagree (`mixed votes (eax->esi:3 eax->ecx:1)`): which of its
     webs want which register (a vote is cast at a use in our register R, so it belongs to the colourings that got R),
     and what names one of them: `reg VAR#k REG` (the web search tries those lines), or, for one web, a split."""
