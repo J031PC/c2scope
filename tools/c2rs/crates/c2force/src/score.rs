@@ -1059,6 +1059,67 @@ scratch choice not forced or refused (the lines above), or an XMM scratch (not f
     json!({"lines": lines, "class": class})
 }
 
+/// One listing for the typed entry points below (crates/neartriage).
+pub struct Listing<'a> {
+    /// per instruction: capstone's mnemonic and operands, and whether the immediate / displacement is relocated
+    pub dec: &'a [(String, String, bool, bool)],
+    pub addrs: Option<&'a [i64]>,
+    pub relocs: bool,
+    pub symat: Option<&'a [(i64, Option<String>, Option<String>)]>,
+}
+
+fn typed(s: &Listing) -> Side {
+    Side {
+        dec: s.dec.to_vec(),
+        addrs: match s.addrs {
+            Some(a) if !a.is_empty() => a.iter().map(|x| Some(*x)).collect(),
+            _ => vec![None; s.dec.len()],
+        },
+        relocs: s.relocs,
+        has_dec: true,
+        has_addrs: s.addrs.is_some_and(|a| !a.is_empty()),
+        raw_addrs: s.addrs.map(<[i64]>::to_vec).unwrap_or_default(),
+        symat: s.symat.map(|a| a.iter().map(|r| (r.0, (r.1.clone(), r.2.clone()))).collect()),
+        cs: vec![],
+    }
+}
+
+/// tsweep.address_range: the image addresses (low, high) and the constants of that range `ours` holds.
+pub fn range_of(x64: bool, ours: &Listing, va0: Option<i64>) -> (i64, i64, HashSet<i64>) {
+    let r = address_range(&typed(ours), va0);
+    let _ = x64;
+    (r.lo, r.hi, r.known)
+}
+
+/// tsweep._bside: (keys, {address: key index}, {key index: jump target address}).
+pub fn keys_of(x64: bool, s: &Listing, lo: i64, hi: i64, known: &HashSet<i64>) -> (Vec<Vec<String>>, BTreeMap<i64, usize>, HashMap<usize, i64>) {
+    bside(&Cx::new(x64), &typed(s), &Rng { lo, hi, known: known.clone() })
+}
+
+/// A relocated field that reads another offset of its symbol (tsweep._addend_diffs).
+pub struct Addend {
+    pub symbol: String,
+    pub our_va: i64,
+    pub orig_va: i64,
+    pub ours: i64,
+    pub orig: Option<i64>,
+    pub exchanged: bool,
+}
+
+/// (bdiff, its addend rows).
+pub fn bdiff_of(x64: bool, ours: &Listing, orig: &Listing, va0: Option<i64>) -> (i64, Vec<Addend>) {
+    let v = bparts(&Cx::new(x64), &typed(ours), &typed(orig), va0);
+    let why = v["why"].as_array().into_iter().flatten().map(|r| Addend {
+        symbol: r[0].as_str().unwrap_or("").to_string(),
+        our_va: r[1].as_i64().unwrap_or(0),
+        orig_va: r[2].as_i64().unwrap_or(0),
+        ours: r[3].as_i64().unwrap_or(0),
+        orig: r[4].as_i64(),
+        exchanged: r[5].as_bool().unwrap_or(false),
+    }).collect();
+    (v["n"].as_i64().unwrap_or(0), why)
+}
+
 /// IN {x64, va0, win, want: [b | r | reg ..], ours: SIDE, orig: SIDE} or {x64, win, ka: [[key ..]], kb} (_rscore)
 /// SIDE {dec: [[mnemonic, operands, imm_sym, mem_sym]], addrs: [..] | null, relocs, has_dec, symat: [[address, imm
 /// symbol, disp symbol]] | null, cs: [[mnemonic, operands]] (regdiff's rows)}
