@@ -244,7 +244,9 @@ def case_order(name, A, B, s, t, groups):
     groups: [(label, row of A, row of B)], one per case body both sides have. cl emits the bodies of a switch in the
     order of the `case` labels in the source (blocks a later pass moves aside), so the original's order is the
     source's. Bodies that only leave the switch (their head is what follows it) have no place and are left out."""
-    g = [(l, A.addrs[h], B.addrs[m]) for l, h, m in groups if h not in s.join and m not in t.join]
+    na, nb = collections.Counter(h for _l, h, _m in groups), collections.Counter(m for _l, _h, m in groups)
+    g = [(l, A.addrs[h], B.addrs[m]) for l, h, m in groups if h not in s.join and m not in t.join and
+         na[h] == 1 and nb[m] == 1]     # (cases that share a body on one side only have no one place: `shared`)
     oa = [x[0] for x in sorted(g, key=lambda x: (x[1], x[2]))]
     ob = [x[0] for x in sorted(g, key=lambda x: (x[2], x[1]))]
     if oa == ob:
@@ -260,6 +262,54 @@ def case_order(name, A, B, s, t, groups):
             "function's size, its jumps and a whole-function comparison stay off\n"
             "    original: %s\n    draft:    %s\n    moved:    %s" % (
                 name and name + ": ", off, len(oa), k + 1, ", ".join(oa), ", ".join(ob), where))
+
+
+def shared(name, A, B, groups):
+    """Notes for cases that are one body on one side and several on the other. That is not a layout order, and
+    reordering the labels does nothing for it: either the source has the labels on one body, or the bodies were
+    identical and merged (cl merges identical tails after register allocation), so the other side's differ somewhere."""
+    out = []
+    for q, (one, many, S) in enumerate((("original", "draft", A), ("draft", "original", B))):
+        by = collections.defaultdict(list)
+        for l, h, m in groups:
+            by[(h, m)[q]].append((l, (m, h)[q]))
+        for head, ls in sorted(by.items()):
+            if len({o for _l, o in ls}) < 2:
+                continue
+            labels = ", ".join(l for l, _o in ls)
+            out.append("%scases %s share one body in the %s (at %#x) and have %d bodies in the %s: not a layout order, "
+                       "reordering the `case` labels does not change it. Either the %s's source has these labels on one "
+                       "body (`case A: case B:`), or its bodies were identical and merged (identical tails are merged "
+                       "after register allocation; `c2trace.py merges SRC --func F` lists the pairs and the first "
+                       "difference that kept two apart). Make the %s's bodies %s: the rows of these cases show what "
+                       "differs" % (name and name + ": ", labels, one, S.addrs[head], len({o for _l, o in ls}), many, one,
+                                    "draft" , "identical, or one body" if q == 0 else
+                                    "differ as the original's do (it has one per case)"))
+    return out
+
+
+def nesting(c, switches):
+    """{index of a switch: (index of the switch it lies inside, [case values / 'default' whose body holds it])} on one
+    side: its table jump is reached from some bodies of the other switch and not from most of them."""
+    out = {}
+    for i, s in enumerate(switches):
+        best = None
+        for j, o in enumerate(switches):
+            if i == j:
+                continue
+            heads = {}
+            for v in sorted(o.cases):
+                heads.setdefault(o.cases[v], []).append(v)
+            if o.default is not None:
+                heads.setdefault(o.default, []).append("default")
+            hit = [h for h in heads if s.row in c.reach(h, o.row)]
+            if not hit or len(hit) >= 2 and 3 * len(hit) > 2 * len(heads) or len(hit) == len(heads) > 1:
+                continue                        # behind the other switch (most bodies lead there), not inside it
+            if best is None or len(hit) < best[0]:
+                best = (len(hit), j, [v for h in hit for v in heads[h]])
+        if best:
+            out[i] = (best[1], best[2])
+    return out
 
 
 def rows(orig, draft, read=None):
@@ -308,8 +358,17 @@ def rows(orig, draft, read=None):
                 break
         out.append(dict(name=name, values=values, orig=pa, draft=pb, note=note))
     add("outside", None, 0, None, 0, None)
+    nest = nesting(A, [s for s, _t in pairs])
+
+    def inside(i):                      # ` (in switch 1 case 7)`: the body of another switch this one lies in
+        if i not in nest:
+            return ""
+        j, vs = nest[i]
+        nums = [v for v in vs if v != "default"]
+        what = " ".join((["case " + spell(nums, 16)] if nums else []) + (["default"] if "default" in vs else []))
+        return "(in switch %d %s) " % (j + 1, what)
     for i, (s, t) in enumerate(pairs):
-        pre = "switch %d " % (i + 1) if len(pairs) > 1 else ""
+        pre = "switch %d %s" % (i + 1, inside(i)) if len(pairs) > 1 else ""
         groups = collections.defaultdict(list)
         for v in sorted(set(s.cases) | set(t.cases)):
             groups[s.head(v), t.head(v)].append(v)
@@ -327,6 +386,7 @@ def rows(orig, draft, read=None):
         order = case_order(pre.strip(), A, B, s, t, both)
         if order:
             orders.append(order)
+        orders += shared(pre.strip(), A, B, both)
     notes[:0] = orders                  # first: it explains most of what the rows and the other notes say
     if empty:
         notes.append("%d case(s) do nothing but leave the switch on both sides: no row" % empty)
@@ -374,6 +434,10 @@ def run(orig, draft, ctx, read=None):
 
 def show(out, notes, verbose=False):
     import neartriage as N
+    for x in notes:                     # above the rows: a function has hundreds of them, and these explain them
+        print("note: " + x)
+    if notes:
+        print()
     w = max([len(r["name"]) for r in out] + [8])
     print("%-*s  %-26s %6s  %11s  %s" % (w, "row", "class", "bdiff", "n", "also"))
     for r in out:
@@ -383,8 +447,6 @@ def show(out, notes, verbose=False):
         if verbose:
             for d in r["detail"]:
                 print("    " + d)
-    for x in notes:
-        print("note: " + x)
     N.summary(out)
     seen = set()
     for c in N.ORDER:

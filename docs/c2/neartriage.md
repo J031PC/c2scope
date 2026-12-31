@@ -92,7 +92,11 @@ sides as control flow and compares one row per case:
   blocks come in walk order: jumps followed, pads dropped, each jcc in one polarity (`jne` as `je` with its arms
   exchanged). What most cases reach (more than two thirds of a switch's targets) is the code behind the switch and is in
   `outside`. A case that goes on into another case ends there when both sides do so; otherwise both are walked through.
-- The table is one line per row, then `batch`'s summary and the next command per class; `-v` prints the details, `--json` both.
+- The notes come first (above the rows: a big function has hundreds), then one line per row, `batch`'s summary and the
+  next command per class; `-v` prints the details, `--json` both.
+- With several switches the rows are `switch N case V`. A switch that lies inside one body of another is named with it:
+  `switch 4 (in switch 1 case 7) case 1` (its table jump is reached from that body and not from most of the outer
+  switch's bodies; a switch behind another one has no such part).
 - Notes name what is not compared: a switch of one side only, a table that is not known, cases that only leave the switch,
   instructions no path reaches.
 - The first note, when it applies, is the order of the case bodies: `the case bodies are laid out in another order`, then
@@ -102,6 +106,12 @@ sides as control flow and compares one row per case:
   whole-function comparison stay off until then (Spore 0x010b48b0, cl 13.10, 24 cases: bdiff 4,598 to 2,362 and the exact
   size). Bodies that only leave the switch have no place and are left out; a switch compiled to compares (no table) is
   not read.
+- `cases 4, 6 share one body in the original (at 0x..) and have 2 bodies in the draft` is another matter than the order,
+  and has its own note: the original's source had the labels on one body (`case 4: case 6:`), or its bodies were
+  identical and c2 merged them (identical tails are merged after register allocation; `c2trace.py merges SRC --func F`
+  lists the pairs and the first difference that kept two apart). Reordering labels does nothing for it: the draft's
+  bodies must become identical, and the rows of those cases show what differs. Such cases are left out of the order
+  note. The reverse (`in the draft`) says the draft's bodies are one where the original has one per case.
 - A `structure` row's next step names, beside the function's own (lift.py, callset.py), the variant search for one case's
   statements: `rwsweep.py`, and `tsweep.py` for spellings you write.
 
