@@ -69,6 +69,12 @@ KEYWORDS = {"return", "if", "else", "while", "for", "do", "switch", "case", "def
 
 # ================================================================ progress
 T0 = time.time()
+LEVER_NOTE = {     # what a line of `## levers` is worth
+    False: "candidates: the model's predictions, written as source edits. None is compiled at this point; the "
+           "`## verified` table below compiles each and says what it really did (`no`: the frame and the wants are "
+           "as before; do not apply such a lever)",
+    True: "candidates only: the model's predictions, NOT compiled (--no-verify). A lever here may change nothing when "
+          "applied: run without --no-verify to have each one compiled and judged"}
 QUIET = True        # main() turns the lines on: a tool that imports search() prints none
 
 
@@ -1211,6 +1217,8 @@ def main(argv=None):
     body = src.body(func_line)
     lev = levers_for(src, body, s, rows, wants, focus, lea_names(base["asm"], func))
     print("\n## levers (%d source edits%s)" % (len(lev), "" if not a.no_verify else ", not compiled"))
+    if lev:
+        print("  " + LEVER_NOTE[bool(a.no_verify)])
     for k, (ed, why) in enumerate(lev):
         print("  [%d] %-32s %s   (from %s)%s" % (k, ed.name, ed.what, why, ("  NOTE " + ed.note) if ed.note else ""))
     if not lev:
@@ -1318,7 +1326,9 @@ def main(argv=None):
                                                      "no" if info["mw"] == base_s[0] else "worse")
         print("  [%d] %-30s %-6s weight %d/%d  frame %s  bdiff %s (base %s)  code changed %s  regrouped %d%s" % (
             k, ed.name, verdict, info["mw"], tot, info["frame"], info["bd"], b0, info["cc"], len(info["regroup"]),
-            ("" if info["exact"] else "  (model inexact)") + ("  at orig %d/%d" % (info["at_o"], ngood) if om else "")))
+            ("" if info["exact"] else "  (model inexact)") + ("  at orig %d/%d" % (info["at_o"], ngood) if om else "") +
+            ("  [compiled: the frame is unchanged, %s]" % frame0 if info["frame"] == frame0 else
+             "  [compiled: frame %s -> %s]" % (frame0, info["frame"]))))
         if info["mw"] > base_s[0] or verdict == "WANT":
             print("      met: " + "; ".join(info["met"]))
             print(ed.diff(src))

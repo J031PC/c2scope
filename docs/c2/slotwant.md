@@ -87,7 +87,12 @@ Two consequences the tool's "why" line prints when they apply:
    in the traced packing (`WANT` = all, `better`, `no`, `worse`), the frame, bdiff against the original, `code
    changed` (regdiff of the variant's listing against ours: 0 = only frame offsets differ), `regrouped` (elements
    whose slot-mates changed: offsets all shift when the frame size changes, slot-mates are what really moved), and the
-   number of elements at the original's address. `verified.json` in the work dir holds the table.
+   number of elements at the original's address. `verified.json` in the work dir holds the table. Each row ends
+   `[compiled: frame A -> B]` or `[compiled: the frame is unchanged, A]`.
+
+   The `## levers` list above this table is not a result: its lines are the model's predictions written as edits,
+   printed before any of them is compiled (and with `--no-verify` never compiled). A lever the table calls `no`
+   changed neither the wants nor the frame; apply only `WANT` / `better` rows.
 
 ## 3. Results
 

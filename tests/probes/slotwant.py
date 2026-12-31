@@ -89,6 +89,12 @@ def slotwant_compile_tests():
         top = re.findall(r"^  \[\d+\] (\S+)\s+(WANT|better|no|worse)", r, re.M)
         check("slotwant %s: the original's frame wanted; top verified lever %s, every want met" % (ours, lever),
               (top[0] if top else None), (lever, "WANT"))
+        nrow = len(re.findall(r"^  \[\d+\] \S+\s+(?:WANT|better|no|worse)", r, re.M))
+        check("slotwant %s: the levers section says its lines are predictions the table below compiles; each "
+              "verified row says what the compile did to the frame" % ours,
+              ("candidates: the model's predictions" in r and "None is compiled at this point" in r,
+               nrow > 0 and len(re.findall(r"\[compiled: (?:the frame is unchanged, \d+|frame \d+ -> \d+)\]", r)) == nrow),
+              (True, True))
 
 
 slotwant_compile_tests()
