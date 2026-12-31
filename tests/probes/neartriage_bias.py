@@ -411,3 +411,70 @@ def neartriage_round7_tests():
 
 
 neartriage_round7_tests()
+
+
+def neartriage_round9_tests():
+    # tests/data/neartriage_tab/fc_*.s: fc.cpp (cl 14.00 /O2 /TP) as `neartriage.py listing` prints it (the draft,
+    # `__real@` names) and the same at 0xd9a000 with its constants at absolute addresses (the original)
+    if X64 or ARCH:
+        return
+    import neartriage as NT
+    D = os.path.join(HERE, "tests", "data", "neartriage_tab")
+    code = ("import sys, struct; sys.path.insert(0, %r); import neartriage as NT\n"
+            "tab = {0x1470f20: struct.pack('<d', 3.5), 0x1470f28: struct.pack('<d', float(sys.argv.pop(1)))}\n"
+            "class Img:\n    def __init__(self, p): pass\n    def read(self, v, n): return tab[v][:n]\n"
+            "NT.Img = Img\nsys.exit(NT.main(sys.argv[1:]))\n" % os.path.join(HERE, "tools"))
+    run = lambda v, *a: subprocess.run([sys.executable, "-c", code, v, os.path.join(D, "fc_orig.s"),
+                                        os.path.join(D, "fc_draft.s"), "--image", "x"] + list(a),
+                                       capture_output=True, text=True, cwd=HERE).stdout
+    same, other = run("0.25", "--region", "3"), run("0.5", "--region", "3")
+    check("neartriage --region K --image: the same float constant (the original's value at its address, the draft's "
+          "`__real@` hex) is an equal line, with the value after it",
+          (bool(re.search(r"^= 0xd9a035\s+0x35\s+fmul qword ptr \[A\]\s+; \[0x1470f28\] = 0\.25$", same, re.M)),
+           "0 only in the original (-), 0 only in the draft (+)" in same, "!" in same), (True, True, False))
+    check("neartriage --region K --image: another constant in the draft is a `!` line with both values, counted in "
+          "the region's first line",
+          (bool(re.search(r"^! 0xd9a035\s+0x35\s+fmul qword ptr \[A\].*ANOTHER CONSTANT in the draft: 0\.25 \(original 0\.5\)$",
+                          other, re.M)), "1 paired line(s) read another float constant (!)" in other), (True, True))
+    check("neartriage --image: the verdict names a paired float constant that is another number, also on a byte match",
+          ("values: 1 paired instruction(s) read another float constant than the original's (original / draft): "
+           "0xd9a035 0.5 / 0x35 0.25" in run("0.5"), "another float constant" in run("0.25")), (True, False))
+    r = dict(components={"calls": 4, "registers": 60, "slots": 10}, sub=None, regs="callee-saved")
+    r["class"] = "calls"
+    NT.headline_share(r)
+    r2 = dict(components={"calls": 30, "registers": 40}, sub=None)
+    r2["class"] = "calls"
+    NT.headline_share(r2)
+    check("neartriage: `calls` with under a fifth of the counted differences and a class three times as large: that "
+          "class is the headline, with the shares; otherwise the headline stays and a note gives its share",
+          (r["class"], r["sub"], r["notes"][0][:54], r2["class"], r2["notes"][0][:42]),
+          ("registers", "callee-saved", "headline: registers explains 60 of the 74 counted diff", "calls",
+           "headline: calls is the first class in the "))
+
+
+neartriage_round9_tests()
+
+
+def neartriage_instances_tests():
+    # inst_orig.s / inst_draft.s (generated, `#table` lines): three switches over the same four case values; the
+    # original lays the second out as 2, 0, 3, 1, the draft has all three in the labels' order
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_tab")
+    run = lambda *a: subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"),
+                                     os.path.join(D, "inst_orig.s")] + list(a), capture_output=True, text=True, cwd=HERE).stdout
+    r = run(os.path.join(D, "inst_draft.s"), "--by-case")
+    check("neartriage --by-case: one source switch instantiated several times with different body orders in the "
+          "original: one note, per instance, and no advice to reorder the labels",
+          ("the same source switch appears 3 times (switches 1, 2, 3: the same 4 case values) with different body "
+           "orders in the original: layout per instance, not the source's label order" in r,
+           "    switch 2: 2, 0, 3, 1 / 0, 1, 2, 3" in r, "reorder the `case` labels in the source" in r), (True, True, False))
+    r = run(os.path.join(D, "inst_draft.s"))
+    check("neartriage: the verdict's first line names that instance and does not say `reorder them first`",
+          (r.startswith("inst_draft.s") and "case bodies in another order: the original's order is 2, 0, 3, 1 in switch 2"
+           in r.splitlines()[0], "reorder them first" in r), (True, False))
+    check("neartriage --by-case: the draft in the original's order per instance: no order note",
+          "source switch" in run(os.path.join(D, "inst_orig.s"), "--by-case"), False)
+
+
+neartriage_instances_tests()

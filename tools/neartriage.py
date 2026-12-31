@@ -2365,13 +2365,77 @@ def float_consts(orig, read):
     return out
 
 
-def annotate_consts(lines, consts):
-    """region_full's lines with the original's float constants' values appended (by the original's address column)."""
+def const_values(orig, read):
+    """{instruction address: (value, size)} behind float_consts: the number itself, to compare with the draft's."""
+    import struct
+    out = {}
+    for va, d in zip(orig.addrs, orig.decoded):
+        m = FLOAT_MN.match(d[0]) and re.search(r"\b(dword|qword) ptr \[(0x[0-9a-f]+)\]", d[1])
+        if not m:
+            continue
+        n = 4 if m.group(1) == "dword" else 8
+        try:
+            raw = read(int(m.group(2), 16), n)
+        except Exception:
+            raw = b""
+        if len(raw) == n:
+            out[va] = (struct.unpack("<f" if n == 4 else "<d", raw)[0], n)
+    return out
+
+
+def draft_const_values(lst):
+    """{instruction address: (value, size)} of the draft's float instructions that read a `__real@XXXXXXXX` constant:
+    the symbol's hex digits are the value (8 digits a float, 16 a double). The symbol comes from the relocation (an
+    object, a /FAsc listing: `symat`) or from the text (a listing with names)."""
+    import struct
+    out = {}
+    sym = getattr(lst, "symat", None) or {}
+    dec = getattr(lst, "decoded", None) or [tuple(x) for x in lst]
+    for k, va in enumerate(getattr(lst, "addrs", None) or []):
+        d = dec[k]
+        if not FLOAT_MN.match(d[0]):
+            continue
+        names = [n for n in (sym.get(va) or ()) if n] + re.findall(r"__real@[0-9a-f]+", str(d[1])) + \
+            re.findall(r"__real@[0-9a-f]+", str(lst[k][1]) if k < len(lst) else "")
+        m = next((q for q in (re.fullmatch(r"__real@([0-9a-f]{8}|[0-9a-f]{16})", n) for n in names) if q), None)
+        if m:
+            h = m.group(1)
+            out[va] = (struct.unpack(">f" if len(h) == 8 else ">d", bytes.fromhex(h))[0], len(h) // 2)
+    return out
+
+
+def const_diffs(A, B, pairs, co, cd):
+    """[(original va, draft va, original value, draft value)] of the paired instructions whose float constants are
+    known on both sides and are not the same number (the masked operands are equal: `[A]` both)."""
     out = []
+    for i, j in pairs:
+        x, y = co.get(A[i].va), cd.get(B[j].va)
+        if x and y and x[1] == y[1] and x[0] != y[0] and not (x[0] != x[0] and y[0] != y[0]):
+            out.append((A[i].va, B[j].va, x[0], y[0]))
+    return out
+
+
+def const_text(v, n):
+    return ("%.9g" % v if n == 4 else "%.17g" % v) + ("f" if n == 4 else "")
+
+
+def annotate_consts(lines, consts, diffs=()):
+    """region_full's lines with the original's float constants' values appended (by the original's address column;
+    after the comparison: the text is no part of any key). diffs (const_diffs): a paired line whose constant is
+    another number in the draft is marked `!` in place of `=` / `~`, with both values."""
+    out = []
+    bad = {d[0]: d for d in diffs}
     for ln in lines:
         m = re.match(r"[=~-] (0x[0-9a-f]+)\b", ln)
-        c = consts.get(int(m.group(1), 16)) if m else None
+        va = int(m.group(1), 16) if m else None
+        c = consts.get(va) if m else None
+        if va in bad and ln[0] in "=~":
+            ln = "!" + ln[1:]
+            c = (c or "") + "   <- ANOTHER CONSTANT in the draft: %.9g (original %.9g)" % (bad[va][3], bad[va][2])
         out.append(ln + c if c else ln)
+    if diffs and len(out) > 1 and any(x.startswith("!") for x in out):
+        out[0] += "; %d paired line(s) read another float constant (!): a `values` difference" % sum(
+            x.startswith("!") for x in out)
     return out
 
 
@@ -2831,6 +2895,13 @@ def case_check(orig, draft, read=None):
         m = re.search(r"laid out in another order.*\n    original: (.*)\n    draft:    (.*)\n", x, re.S)
         if m and out["order"] is None:
             out["order"], out["draft_order"] = m.group(1), m.group(2)
+        if "layout per instance" in x and "instance(s) differ" in x and out["order"] is None:
+            for k_, oa_, ob_ in re.findall(r"^    switch (\d+): (.*) / (.*)$", x, re.M):
+                if oa_ != ob_:                  # one source switch several times: the first instance that differs
+                    out["order"] = "%s in switch %s (one source switch instantiated several times, each with its " \
+                                   "own layout in the original: not the order of the labels)" % (oa_, k_)
+                    out["draft_order"] = ob_
+                    break
     if out["order"] is None:
         why = [x for x in notes if "is not known" in x or "outside the listing" in x or "no counterpart" in x]
         if why or not n:
@@ -2864,10 +2935,14 @@ def distrust_sites(r, cc, share, ctx):
         cmd = (lambda c: with_build(c, ctx["build"]) if ctx.get("build") else c)(
             "uv run tools/neartriage.py %s %s --by-case%s -v" % (
             shlex.quote(O), shlex.quote(D), " --image %s" % shlex.quote(ctx["image"]) if ctx.get("image") else ""))
-        r["frame"].insert(0, "case bodies in another order: the original's order is %s (the draft's: %s). The compiler "
-                          "emits the bodies in the order of the `case` labels in the source: reorder them first; every "
+        r["frame"].insert(0, "case bodies in another order: the original's order is %s (the draft's: %s). %s; every "
                           "whole-function figure below pairs code of different cases until then. next: %s" % (
-                              order, cc["draft_order"], cmd))
+                              order, cc["draft_order"],
+                              "Reordering the `case` labels does not give it (the other instances have the labels' "
+                              "order): look at what differs around that instance, the code inlined there and the "
+                              "constants its caller passes" if "instantiated several times" in order else
+                              "The compiler emits the bodies in the order of the `case` labels in the source: reorder "
+                              "them first", cmd))
         r["next"] = cmd + "   (one row per case, paired by value; then `--regions` for what is left)"
     gone = [d for d in r["detail"] if d.startswith(PAIRED_SITE)]
     if gone:
@@ -2889,9 +2964,37 @@ def triage(orig_lst, draft_lst, ctx=None):
         res["bdiff"] = tsweep.bdiff(draft_lst, orig_lst)
     except Exception:
         res["bdiff"] = None
+    headline_share(res)
     res["next"] = next_step(res, ctx)
     res["types"] = type_evidence(A, B) if res["class"] != "match" else []
     return res
+
+
+def headline_share(res):
+    """The headline is the first class in ORDER with a finding, whatever its size. Say its share of the counted
+    differences when it is under half; and when the headline is `calls` with under a fifth of them and another class
+    has three times as many, that class is the headline (the call sequences pair except at a few sites: the calls are
+    an `also:`, and `next:` follows the larger class)."""
+    comp = res.get("components") or {}
+    cls = res.get("class")
+    total = sum(comp.values())
+    if cls in (None, "match", "structure") or not total or cls not in comp or len(comp) < 2:
+        return
+    mine = comp[cls]
+    big = max((c for c in comp if c != cls), key=lambda c: (comp[c], -ORDER.index(c)))
+    if cls == "calls" and 5 * mine < total and comp[big] >= 3 * mine:
+        res["demoted"] = cls
+        res["class"] = big
+        res["sub"] = res.get("regs") if big == "registers" else None
+        res.setdefault("notes", []).insert(0, (
+            "headline: %s explains %d of the %d counted differences (%.0f%%); `calls` comes first in the order of "
+            "classes but has only %d (%.0f%%: the call sequences pair except at those sites), so it is an `also:` "
+            "here" % (big, comp[big], total, 100.0 * comp[big] / total, mine, 100.0 * mine / total)))
+    elif 2 * mine < total:
+        res.setdefault("notes", []).insert(0, (
+            "headline: %s is the first class in the order of classes and explains %d of the %d counted differences "
+            "(%.0f%%); the largest part is %s with %d (%.0f%%)" % (cls, mine, total, 100.0 * mine / total, big,
+                                                                  comp[big], 100.0 * comp[big] / total)))
 
 
 def show(name, r, verbose=False):
@@ -3570,7 +3673,9 @@ def main(argv=None):
             lines = region_full(A, B, rr, a.region)
             if a.image and not X64:             # the original's float constants by value
                 try:
-                    lines = annotate_consts(lines, float_consts(orig, Img(a.image).read))
+                    rd_ = Img(a.image).read
+                    lines = annotate_consts(lines, float_consts(orig, rd_), const_diffs(
+                        A, B, rr["pairs"], const_values(orig, rd_), draft_const_values(lst)))
                 except Exception:
                     pass
             print("\n".join(lines))
@@ -3593,6 +3698,19 @@ def main(argv=None):
             r["in_place_share"] = share
         except Exception as e:
             r["notes"].append("the case-order / in-place check failed (%s)" % e)
+    if a.image and not X64:                     # paired float constants that are another number in the draft: the
+        try:                                    # keys mask both as `[A]`, so a match by bytes can still hide one
+            A_, B_ = sides(orig, lst)
+            cdf = const_diffs(A_, B_, regions(A_, B_, a.min_lines, a.cut, a.every)["pairs"],
+                              const_values(orig, Img(a.image).read), draft_const_values(lst))
+            if cdf:
+                r["const_diffs"] = cdf
+                r["notes"].insert(0, "values: %d paired instruction(s) read another float constant than the "
+                                  "original's (original / draft): %s" % (len(cdf), "; ".join(
+                                      "0x%x %.9g / %s %.9g" % (o_, vo, "0x%x" % d_ if d_ is not None else "?", vd)
+                                      for o_, d_, vo, vd in cdf[:6])))
+        except Exception:
+            pass
     if a.image and a.va and a.size and not X64 and r["class"] != "match":
         import rettype                          # what the original's callers do with eax against the draft's declaration
         h = rettype.hint(a.image, int(a.va, 16), int(a.size, 0), f)

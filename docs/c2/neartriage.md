@@ -317,6 +317,22 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   (`N of the paired instructions were paired across a region border`). A region end one side lacks (a call the
   draft does not make) no longer leaves its code `only in the original` in region K and `only in the draft` in
   K+1. A block that stands elsewhere inside its own region is not a `moved:` line.
+- `--region K --image EXE`: a paired line whose float constant is another number in the draft is `!` in place of
+  `=` / `~`, with both values (`<- ANOTHER CONSTANT in the draft: 0.25 (original 0.5)`), and the region's first
+  line counts them. The original's value is read from the image at the operand's address; the draft's is its
+  `__real@XXXXXXXX` symbol, whose hex digits are the value (from the relocation of an object or /FAsc listing, or
+  from the name in a listing with names). The same number is an equal line: the keys mask both operands as `[A]`,
+  and the annotation is added after the comparison. The verdict with `--image` prints `note: values: N paired
+  instruction(s) read another float constant ..`, also when the bytes match under the masks.
+- `note: headline: ..`: the headline is the first class in a fixed order that has a finding. When it explains
+  under half of the counted differences, the note says its share and the largest class. When the headline would
+  be `calls` with under a fifth of them and another class has three times as many, that class is the headline
+  (and gives `next:`); `calls` stays in `also:`.
+- `--by-case`, several switches over the same case values (three or more values; an inline helper or macro with a
+  switch, used several times) whose bodies the original lays out in different orders: `the same source switch
+  appears N times .. layout per instance, not the source's label order`, with each instance's order on both sides,
+  in place of the advice to reorder the labels (no order of the labels gives them all). Printed when an instance
+  of the draft differs; the verdict's `case bodies in another order` line then names that instance.
 - `--regions --region K` prints that region only: the function-wide `frame:` / `counts:` first lines come with the
   run without `--region`.
 - An object as the draft, without `--func`: with one function it is taken; with several, the one named after the

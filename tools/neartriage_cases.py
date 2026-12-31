@@ -239,7 +239,7 @@ def spell(values, width=30):
     return text
 
 
-def case_order(name, A, B, s, t, groups):
+def case_order(name, A, B, s, t, groups, both_orders=None):
     """A note when the case bodies of one switch lie in another order in the original than in the draft, else None.
     groups: [(label, row of A, row of B)], one per case body both sides have. cl emits the bodies of a switch in the
     order of the `case` labels in the source (blocks a later pass moves aside), so the original's order is the
@@ -249,6 +249,8 @@ def case_order(name, A, B, s, t, groups):
          na[h] == 1 and nb[m] == 1]     # (cases that share a body on one side only have no one place: `shared`)
     oa = [x[0] for x in sorted(g, key=lambda x: (x[1], x[2]))]
     ob = [x[0] for x in sorted(g, key=lambda x: (x[2], x[1]))]
+    if both_orders is not None:
+        both_orders.append((oa, ob))
     if oa == ob:
         return None
     k = next(i for i, (x, y) in enumerate(zip(oa, ob)) if x != y)
@@ -333,7 +335,7 @@ def rows(orig, draft, read=None):
             c.switches.remove(s)
             notes.append("%s: the switch at %#x (%s) has no counterpart on the other side" % (
                 side, c.addrs[s.row], spell(s.cases)))
-    out, empty, orders = [], 0, []
+    out, empty, orders, per_switch = [], 0, [], []
 
     def case_of(q, e):
         """The least switch value whose case starts at row e of the side q belongs to, None at another place."""
@@ -383,10 +385,35 @@ def rows(orig, draft, read=None):
                 continue
             add(name, vs, h, s, g, t)
             both.append((name[len(pre):].replace("case ", "", 1), h, g))
-        order = case_order(pre.strip(), A, B, s, t, both)
-        if order:
-            orders.append(order)
+        bo = []
+        order = case_order(pre.strip(), A, B, s, t, both, bo)
+        per_switch.append((i, frozenset(s.cases), tuple(bo[0][0]) if bo else (), tuple(bo[0][1]) if bo else (), order))
         orders += shared(pre.strip(), A, B, both)
+    # one source switch instantiated several times (an inline helper or a macro used N times): the switches have the
+    # same case values. When the original lays their bodies out in different orders, the order is each instance's
+    # layout (what the code around it made of it), not the order of the labels in the source: no advice to reorder
+    inst = collections.defaultdict(list)
+    for row in per_switch:
+        if len(row[1]) >= 3 and row[2]:
+            inst[row[1]].append(row)
+    per_instance = set()
+    front = []
+    for cs, rs in inst.items():
+        if len(rs) >= 2 and len({r_[2] for r_ in rs}) >= 2:
+            per_instance |= {r_[0] for r_ in rs}
+            off = [r_ for r_ in rs if r_[2] != r_[3]]
+            if not off:
+                continue                        # (the draft has every instance in the original's order: nothing to say)
+            front.append(
+                "the same source switch appears %d times (switches %s: the same %d case values) with different body "
+                "orders in the original: layout per instance, not the source's label order. Reordering the `case` "
+                "labels cannot give all of them; %s. Per instance, original / draft:\n%s" % (
+                    len(rs), ", ".join(str(r_[0] + 1) for r_ in rs), len(cs),
+                    "%d instance(s) differ from the original's order (switch %s): what differs is the code around "
+                    "that instance (what is inlined there, which cases its caller's constants leave), not the labels"
+                    % (len(off), ", ".join(str(r_[0] + 1) for r_ in off)),
+                    "\n".join("    switch %d: %s / %s" % (r_[0] + 1, ", ".join(r_[2]), ", ".join(r_[3])) for r_ in rs)))
+    orders[:0] = front + [row[4] for row in per_switch if row[4] and row[0] not in per_instance]
     notes[:0] = orders                  # first: it explains most of what the rows and the other notes say
     if empty:
         notes.append("%d case(s) do nothing but leave the switch on both sides: no row" % empty)
