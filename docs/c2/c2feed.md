@@ -13,7 +13,7 @@ source exists.
 
 | piece | what it does |
 |---|---|
-| c2trace.dll `ipoint` (tools/c2trace.py, the `c2feed` section of DLL_SRC) | at `Lower`'s entry, for each function named in `%C2FEED%`: dump the stream as FIL (`mode dump`), or build a new stream from FIL with c2's own `TupAlloc`, `newlabel`, `SymMakeTmpReg` and `TupAddToBranchList`, splice it between ENTRY and EXIT, and rebuild the flow graph (`FgBuildFlowGraph`) |
+| c2trace.dll `ipoint` (tools/c2trace_dll.c, its `c2feed` section) | at `Lower`'s entry, for each function named in `%C2FEED%`: dump the stream as FIL (`mode dump`), or build a new stream from FIL with c2's own `TupAlloc`, `newlabel`, `SymMakeTmpReg` and `TupAddToBranchList`, splice it between ENTRY and EXIT, and rebuild the flow graph (`FgBuildFlowGraph`) |
 | `tools/c2feed.py` | `dump`, `feed`, `roundtrip` (FIL dump fed back), `textrt` (c2il's text dump through il2fil fed back) |
 | `tools/il2fil.py` | IL text (the c2il / lift2il dialect) -> FIL against a skeleton; `lifted_prepass` for lift2il's output |
 | `tools/lfeed.py VA..` | Spore rows: lift, write the lifted C++ (the skeleton), feed the lifted IL, score with lbench's scorer |

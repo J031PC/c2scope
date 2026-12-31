@@ -87,8 +87,11 @@ def ask(root, url):
 
 
 def _dll_source(root, rev):
-    t = git(root, "show", rev + ":tools/c2trace.py") or ""
-    return t.partition("DLL_SRC = r'''")[2].partition("'''")[0]
+    c = git(root, "show", rev + ":tools/c2trace_dll.c")
+    if c:
+        return c.replace("\r\n", "\n").rstrip("\n")
+    t = git(root, "show", rev + ":tools/c2trace.py") or ""   # (until 2026-12-31 the C text was a string in there)
+    return t.partition("DLL_SRC = r'''")[2].partition("'''")[0].rstrip("\n")
 
 
 def after(root, base):
@@ -99,7 +102,7 @@ def after(root, base):
         out.append("uv sync")
     if any(f.startswith("tools/c2rs/") for f in files):
         out.append("cargo build --release --manifest-path tools/c2rs/Cargo.toml")
-    if "tools/c2trace.py" in files and _dll_source(root, base) != _dll_source(root, REF):
+    if {"tools/c2trace.py", "tools/c2trace_dll.c"} & set(files) and _dll_source(root, base) != _dll_source(root, REF):
         out.append("C2_BUILD=<build> uv run tools/c2trace.py install     (each compiler you set up: the tracer DLL changed)")
     return out
 

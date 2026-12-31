@@ -66,6 +66,13 @@ class UpdateCheckTests(unittest.TestCase):
         for x in ("c2trace.py install", "cargo build", "uv sync"):
             self.assertIn(x, t)
 
+    def test_tracer_source_in_a_file_of_its_own(self):
+        self.commit("tools/c2trace_dll.c", "one\n")            # moved out of c2trace.py, the same text
+        self.commit("tools/c2trace.py", "DLL_SRC = open(...).read()\n")
+        self.assertNotIn("install", self.check(force=True))
+        self.commit("tools/c2trace_dll.c", "two\n")
+        self.assertIn("c2trace.py install", self.check(force=True))
+
     def test_own_commits(self):
         self.commit("mine/x", "1", self.me)
         self.assertIsNone(self.check())

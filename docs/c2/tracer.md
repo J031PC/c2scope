@@ -102,7 +102,7 @@ only in the embedded obj path and the COFF timestamp. Traced compiles take about
      `jmp __DllMainCRTStartup@12`.
    - LoadLibraryA finds c2trace.dll in cl.exe's directory (`VC/Bin`). If the DLL is missing, the call returns 0
      and c2 runs normally.
-2. **c2trace.dll** (C source embedded in c2trace.py as `DLL_SRC`, built `/O2 /MT /LD` with our own cl). Its
+2. **c2trace.dll** (C source: `tools/c2trace_dll.c`, built `/O2 /MT /LD` with our own cl). Its
    DllMain runs while c2's DllMain is still pending, which is after the loader has applied c2's relocations.
    - If `%C2TRACE_CFG%` is unset it does nothing, so the traced toolchain can also be used as a normal compiler
      (CONFIRMED: the output is identical).
@@ -1540,7 +1540,7 @@ rasim check snap.json --predict --pieces [--chain]   # the decisions with the pi
 ```
 
 `regs --pieces` adds one hook, `@ColProcessSplitGlobregs@12`, whose spec dumps the whole function as the globreg view
-(`^`, DLL_SRC `dumpg` in c2trace.py; snapshot key `gdumps`, one per split round, with `npass`, `cls`, `after_pop`):
+(`^`, `dumpg` in c2trace_dll.c; snapshot key `gdumps`, one per split round, with `npass`, `cls`, `after_pop`):
 blocks with their predecessors, successors, live-in / live-out / present SBVs, loop and loop level (`T G B`), every
 instruction with each REG leaf's GLOBREG number and the flags c2 keeps on it (`T G I`: tie index, last use, bottom
 piece, airlock, store-needed, the leaf's type), split points with their webs (`T G S`), every GLOBREG record (`T G R`:
