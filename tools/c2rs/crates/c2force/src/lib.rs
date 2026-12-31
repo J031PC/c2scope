@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "branchscan" => branch_scan(&inp).map(|v| v.to_string()),
         "frameshape" => frame_shape(&inp).map(|v| v.to_string()),
         "shrinkshape" => shrink_shape(&inp).map(|v| v.to_string()),
         "cstext" => cs_text_cmd(&inp).map(|v| v.to_string()),
@@ -940,4 +941,31 @@ fn frame_shape(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
         need(&mut probs, "frame_6", p6, c, format!("MdmFixFrameAlignment's relies test (node from `[edx]`, then `test [eax+0x{:x}], 0x{:x}`; the TLS word +0x{:x} read before it)", f_nflags, f_relies, v[13]));
     }
     Ok(serde_json::json!(probs))
+}
+
+/// The byte scan of the installer checks: every rel8 / rel32 jmp, jcc or call byte pattern of .text whose target
+/// lies inside a span's displaced bytes. IN {path, spans: [[at, n]]} -> [[span index, address of the pattern]]
+fn branch_scan(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let (base, img, lo, hi) = pe_image(inp["path"].as_str().unwrap_or(""))?;
+    let spans: Vec<(i64, i64)> = inp["spans"].as_array().into_iter().flatten().map(|x| (x[0].as_i64().unwrap_or(0), x[1].as_i64().unwrap_or(0))).collect();
+    let i32at = |o: usize| i32::from_le_bytes([img[o], img[o + 1], img[o + 2], img[o + 3]]) as i64;
+    let mut out: Vec<(usize, u64)> = vec![];
+    for o in lo..hi.saturating_sub(1).min(img.len().saturating_sub(6)) {
+        let b = img[o];
+        let tg = if (b == 0xe8 || b == 0xe9) && o + 5 <= hi {
+            base as i64 + o as i64 + 5 + i32at(o + 1)
+        } else if b == 0x0f && (0x80..=0x8f).contains(&img[o + 1]) && o + 6 <= hi {
+            base as i64 + o as i64 + 6 + i32at(o + 2)
+        } else if (0x70..=0x7f).contains(&b) || b == 0xeb {
+            base as i64 + o as i64 + 2 + (img[o + 1] as i8) as i64
+        } else {
+            continue;
+        };
+        for (k, (at, n)) in spans.iter().enumerate() {
+            if *at < tg && tg < at + n {
+                out.push((k, base + o as u64));
+            }
+        }
+    }
+    Ok(serde_json::json!(out))
 }

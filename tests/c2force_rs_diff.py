@@ -1663,6 +1663,43 @@ def frame_shape_cases():
     return n, bad
 
 
+def branch_scan_cases():
+    """branch_scan (lib.rs) against the Python byte scan of hookchk_more, on spans placed at branch targets and elsewhere."""
+    import pefile, random, struct
+    R = random.Random(71)
+    path = os.path.join(C.c2trace.ROOT, "Bin", "c2.dll")
+    m = sys.modules.get("c2scope_py")
+    if not os.path.exists(path) or m is None:
+        return 0, 0
+    pe = pefile.PE(path, fast_load=True)
+    base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
+    t = next(x for x in pe.sections if x.Name.rstrip(b"\0") == b".text")
+    lo, hi = t.VirtualAddress, t.VirtualAddress + t.Misc_VirtualSize
+    tg = []
+    for o in range(lo, hi - 1):
+        b = img[o]
+        v = None
+        if b in (0xe8, 0xe9) and o + 5 <= hi:
+            v = base + o + 5 + struct.unpack_from("<i", img, o + 1)[0]
+        elif b == 0x0f and 0x80 <= img[o + 1] <= 0x8f and o + 6 <= hi:
+            v = base + o + 6 + struct.unpack_from("<i", img, o + 2)[0]
+        elif 0x70 <= b <= 0x7f or b == 0xeb:
+            v = base + o + 2 + struct.unpack_from("<b", img, o + 1)[0]
+        if v is not None:
+            tg.append((v, base + o))
+    n = bad = 0
+    for _ in range(40):
+        spans = [[R.choice(tg)[0] - R.randint(0, 6) if R.random() < 0.7 else base + R.randrange(lo, hi), R.randint(5, 9)] for _k in range(R.randint(1, 6))]
+        want = sorted([k, o] for v, o in tg for k, (at, w) in enumerate(spans) if at < v < at + w)
+        got = sorted(json.loads(m.c2force("branchscan", json.dumps({"path": path, "spans": spans}))))
+        n += 1
+        if want != got:
+            bad += 1
+            if bad <= 3:
+                print("DIFF branch_scan %r: py %d hit(s) %r, rs %d %r" % (spans, len(want), want[:4], len(got), got[:4]))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1877,6 +1914,8 @@ def main():
         mn, mbad = shrink_shape_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = frame_shape_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = branch_scan_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

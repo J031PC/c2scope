@@ -7976,6 +7976,18 @@ def hookchk_more(build):
         if kind == "sched_region" and not (ins[0].mnemonic == "mov" and ins[0].op_str.startswith("dword ptr [0x")):
             probs.append("sched_region: %x is not a store of the region's entry node" % at)
         spans.append((kind, at, n))
+    m = sys.modules.get("c2scope_py")
+    if m is not None and hasattr(m, "c2force") and not os.environ.get("C2SCOPE_PY"):
+        try:                                # the byte scan below in Rust (lib.rs, branch_scan)
+            hits = json.loads(m.c2force("branchscan", json.dumps({"path": path, "spans": [[at, n] for _k, at, n in spans]})))
+        except (TypeError, ValueError):
+            hits = None
+        if hits is not None:
+            for k, va in hits:
+                kind, at, n = spans[k]
+                if _insn_start(build, md, img, base, va):
+                    probs.append("%s: %x may branch into the displaced bytes %x..%x" % (kind, va, at, at + n))
+            return probs
     for o in range(lo, hi - 1):
         b = img[o]
         tg = None
