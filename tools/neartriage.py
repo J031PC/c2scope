@@ -342,6 +342,17 @@ def align(A, B, coarse=False):
 
 # ---- one aligned pair ----
 
+def epilogue_follows(S, i):
+    """True when S[i] (an `add esp, K`) is the frame's release: only the epilogue follows it (pops of saved registers,
+    `mov esp, ebp`, the EH record's restore `mov ecx, [esp+N]; mov fs:[0], ecx`, then ret)."""
+    for x in S[i + 1:i + 10]:
+        if x.mn in ("ret", "retn", "leave"):
+            return True
+        if x.mn not in ("pop", "mov"):
+            return False
+    return False
+
+
 def member_tag(a, b, fr_a, fr_b):
     """[("member", (original operand, draft operand))] when the two paired instructions read or write through one
     non-frame register with another displacement and nothing else about the address differs: another member."""
@@ -1123,8 +1134,18 @@ def classify(A, B):
                 if len(det["values"]) < 4:
                     det["values"].append("%s %s" % (a.mn, d))
             elif t == "args":
-                call = next((A[q] for q in range(i - 1, max(i - 12, -1), -1) if A[q].mn == "call"), None)
-                argdiff.append((a.va, b.va, d[0], d[1], ("0x%x" % call.va) if call and call.va is not None else "?"))
+                # an argument pop is the instruction after its call; an `add esp, K` in front of the epilogue is the
+                # frame's release, whatever K is (the EH record's 12 bytes, an alloca probe's size are in it)
+                if i and j and A[i - 1].mn == "call" and B[j - 1].mn == "call" and not epilogue_follows(A, i) and \
+                        not epilogue_follows(B, j):
+                    argdiff.append((a.va, b.va, d[0], d[1], ("0x%x" % A[i - 1].va) if A[i - 1].va is not None else "?"))
+                elif epilogue_follows(A, i) or epilogue_follows(B, j):
+                    comp["frame-size"] += 1
+                    det["frame-size"].append("%s -> %s (the epilogue's release)" % d)
+                else:
+                    comp["values"] += 1
+                    if len(det["values"]) < 4:
+                        det["values"].append("%s esp %s/%s" % ((a.mn,) + tuple(d)))
             elif t == "member":
                 members.append((k, a.va, b.va, a.mn, b.mn) + tuple(d))
             elif t == "choice":

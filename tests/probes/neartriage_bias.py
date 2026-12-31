@@ -127,6 +127,11 @@ def neartriage_args_tests():
           ("frame-size" in r, "calls (arguments): 1 call(s) pop another number of argument bytes (the draft pushes more"
            in r, "after the call at 0x40100d: add esp, 0x8 at 0x401012 / add esp, 0xc at 0x13" in r,
            all(w in r for w in ("/GL + /LTCG", "c2ltcg.py", "--ltcg", "ltcgstub.py"))), (False, True, True, True))
-
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "epi_orig.s"),
+                        os.path.join(D, "epi_draft.s"), "-v"], capture_output=True, text=True, cwd=HERE).stdout
+    check("neartriage: the epilogue's `add esp, K` of an EH frame (K = the locals and the EH record) is the frame's "
+          "release, not an argument pop",
+          ("calls (arguments)" in r, "frame-size: 0x1bc -> 0x148; 0x1c8 -> 0x154 (the epilogue's release)" in r),
+          (False, True))
 
 neartriage_args_tests()

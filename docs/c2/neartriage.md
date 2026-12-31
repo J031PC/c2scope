@@ -277,9 +277,11 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   store or call between two reads), the other's keeps a local: docs/c2/loadcse.md says which reads c2 reuses and
   which it reloads.
 - `calls (arguments): N call(s) pop another number of argument bytes ..: after the call at 0x..: add esp, 0x8 at ..
-  / add esp, 0xc at ..` (a detail line of the row): an `add esp, K` that is not the epilogue's (K is not the
-  prologue's `sub esp, N`) pops a call's arguments, so it is never `frame-size`, which is read from the prologue
-  alone. One argument more on the stack at a call to the same function means the other side passes it in a
+  / add esp, 0xc at ..` (a detail line of the row): an `add esp, K` directly after a call on both sides, with more
+  than the epilogue after it, pops that call's arguments, so it is never `frame-size`. An `add esp, K` in front of
+  the epilogue (pops, `mov esp, ebp`, the EH record's restore, `ret`) is the frame's release whatever K is (an EH
+  frame releases its record's 12 bytes with the locals: `sub esp, 0x1bc` .. `add esp, 0x1c8`) and counts as
+  `frame-size`. One argument more on the stack at a call to the same function means the other side passes it in a
   register: a custom calling convention, which only a whole-program build makes (/GL + /LTCG). Tools: `c2ltcg.py`,
   `c2force.py --ltcg`, `ltcgstub.py callees EXE VA`.
 - `values (member): another member at 2 paired site(s), original / draft: 0x401003 \`movsx word ptr [esi+0x2bc]\` /
