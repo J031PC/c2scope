@@ -8674,6 +8674,20 @@ def obj_func64(obj, fname):
 
 
 def orig_rows64(path):
+    """orig_rows64_py in Rust (lib.rs)."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return orig_rows64_py(path)
+    text = open(path, errors="replace").read()
+    if not text.isascii() or any(c < " " and c not in "\t\n" for c in text):
+        return orig_rows64_py(path)
+    try:
+        return [tuple(x) for x in json.loads(m.c2force("origrows64", json.dumps({"text": text})))]
+    except (TypeError, ValueError):
+        return orig_rows64_py(path)
+
+
+def orig_rows64_py(path):
     """Rows (offset, key) of an original listing file (`+0x0000  mov  qword ptr [rsp + 8], rbx` per line, or the
     orig.s form `VA mnemonic operands`), in x64check.listing's spelling: [rip ...] -> [rip], a direct call -> call <target>."""
     rows, base, absl = [], None, []

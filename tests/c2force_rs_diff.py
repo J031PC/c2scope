@@ -1425,6 +1425,36 @@ def x64_helper_cases():
     return n, bad
 
 
+def orig_rows64_cases():
+    """orig_rows64 (lib.rs) against orig_rows64_py on the saved x64 listings and made-up lines."""
+    import glob, random, tempfile
+    R = random.Random(66)
+    n = bad = 0
+    files = sorted(glob.glob(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "work", "fo4tickets", "**", "*.s"), recursive=True))[:60]
+    texts = [open(f, errors="replace").read() for f in files]
+    mk = ["+0x0000  mov  qword ptr [rsp + 8], rbx", "+0x0010 call 0x140001000", "+0x14 call rax", "+0x18 call qword ptr [rip + 0x20]",
+          "+0x20 lea rcx, [rip + 0x1234]", "0x140001000  mov   rax, [rip+0x10]", "140001004: call 0x140001000", "140001009 jne 0x140001004",
+          "14000100b jmp 0x150000000", "14000100d call r8", "14000100f  ret", "; comment", "", "140001011 call qword ptr [rax]",
+          "  +0x30   ret   ", "140000ff0 nop", "+0x40 call   foo", "abcdef12 mov.x eax,  ebx"]
+    for _ in range(600):
+        k = R.random()
+        pool = [x for x in mk if not x.startswith("+")] if k < 0.5 else mk
+        texts.append("\n".join(R.choice(pool) for _k in range(R.randint(0, 12))) + R.choice(["", "\n"]))
+    with tempfile.TemporaryDirectory() as d:
+        for t in texts:
+            p = os.path.join(d, "o.s")
+            with open(p, "w") as f:
+                f.write(t)
+            a_, b_ = C.orig_rows64_py(p), C.orig_rows64(p)
+            n += 1
+            if a_ != b_:
+                bad += 1
+                if bad <= 3:
+                    k = next((i for i, (x, y) in enumerate(zip(a_, b_)) if x != y), min(len(a_), len(b_)))
+                    print("DIFF orig_rows64 at row %d of %d/%d: py %r rs %r" % (k, len(a_), len(b_), a_[k:k + 2], b_[k:k + 2]))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1629,6 +1659,8 @@ def main():
         mn, mbad = name_map_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = x64_helper_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = orig_rows64_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

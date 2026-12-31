@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "origrows64" => orig_rows64(inp["text"].as_str().unwrap_or("")).map(|v| v.to_string()),
         "resolvepad" => Ok(resolve_pad(&inp).to_string()),
         "inlinecands" => Ok(inline_cands(&inp).to_string()),
         _ => Err(format!("unknown command {}", cmd)),
@@ -271,4 +272,50 @@ scope numbers: update the file, or write _{}#{})", v, nm, g.len(), st, st, g.ite
         }
     }
     done(&map, &say, None)
+}
+
+/// orig_rows64 (c2force.py): rows [offset, key] of an original x64 listing's text (`+0x0000  mov ...` lines, or the
+/// orig.s form `VA mnemonic operands`), in x64check.listing's spelling.
+fn orig_rows64(text: &str) -> Result<serde_json::Value, String> {
+    use regex::Regex;
+    use serde_json::json;
+    let re1 = Regex::new(r"^\s*(\+0x[0-9a-f]+)\s+(\S+)\s*(.*?)\s*$").unwrap();
+    let re2 = Regex::new(r"^\s*(?:0x)?([0-9a-fA-F]{6,}):?\s+([a-z][\w.]*)\s*(.*?)\s*$").unwrap();
+    let ws = Regex::new(r"\s+").unwrap();
+    let rip = Regex::new(r"\[rip[^\]]*\]").unwrap();
+    let reg = Regex::new(r"\[|^r\w+$").unwrap();
+    let hex = Regex::new(r"^0x[0-9a-f]+$").unwrap();
+    let (mut rows, mut absl): (Vec<(String, String)>, Vec<(i64, String, String)>) = (vec![], vec![]);
+    for ln in text.split('\n') {
+        let Some(m) = re1.captures(ln) else {
+            if let Some(m2) = re2.captures(ln) {
+                let va = i64::from_str_radix(&m2[1], 16).map_err(|e| e.to_string())?;
+                absl.push((va, m2[2].to_string(), ws.replace_all(&m2[3], " ").to_string()));
+            }
+            continue;
+        };
+        let mn = &m[2];
+        let mut ops = rip.replace_all(&ws.replace_all(&m[3], " "), "[rip]").to_string();
+        if mn == "call" && !reg.is_match(&ops) {
+            ops = "<target>".to_string();
+        }
+        rows.push((m[1].to_string(), format!("{} {}", mn, ops).trim().to_string()));
+    }
+    if rows.is_empty() && !absl.is_empty() {
+        let base = absl[0].0;
+        let end = absl[absl.len() - 1].0 + 16;
+        for (va, mn, ops) in &absl {
+            let mut ops = rip.replace_all(ops, "[rip]").to_string();
+            if (mn == "call" || mn.starts_with('j')) && hex.is_match(&ops) {
+                let t = i64::from_str_radix(&ops[2..], 16).map_err(|e| e.to_string())?;
+                ops = if base <= t && t < end { format!("+0x{:x}", t - base) } else { "<target>".to_string() };
+            } else if mn == "call" && !reg.is_match(&ops) {
+                ops = "<target>".to_string();
+            }
+            let d = va - base;
+            let off = if d < 0 { format!("+0x-{:03x}", -d) } else { format!("+0x{:04x}", d) };
+            rows.push((off, format!("{} {}", mn, ops).trim().to_string()));
+        }
+    }
+    Ok(json!(rows))
 }
