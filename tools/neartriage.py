@@ -6,6 +6,9 @@ Doc: docs/c2/neartriage.md. Design after LSC4's nearcause / ppc_diagnostics (Pow
 usage: neartriage.py ORIG DRAFT [--func F] [--src SRC] [--json OUT] [-v] [-- FLAGS]
        neartriage.py --image EXE --va VA --size N [--cold VA:SIZE,..] DRAFT [--func F] [...]
        neartriage.py ORIG DRAFT --by-case [--image EXE] [...]          one row per switch case (big switch functions)
+       neartriage.py ORIG DRAFT --regions [--min-lines N] [--top K]    region by region: counts, opcodes, differing blocks
+       neartriage.py listing OBJ [--func F] [-o OUT.s]                 an object's function as `VA mnemonic operands`,
+                                                                       relocation names in place
        neartriage.py batch DIR|MANIFEST.jsonl [--json OUT] [--rows] [-v]
        neartriage.py perturb ORIG.s KIND [--seed S] [-o OUT.s]       a synthetic near miss of a known class
        (any form: --c2 BUILD; x64 is --c2 17.00)
@@ -1510,6 +1513,65 @@ def read_obj(path, func=None, va=None):
     return out, name
 
 
+def obj_listing(path, func=None):
+    """(lines, symbol): one function of a COFF object in the orig.s form, `VA mnemonic operands` (VA from 0, capstone
+    syntax), with the symbol its relocation names in place of each relocated field: `call ?f@@YAHH@Z`,
+    `mov eax, dword ptr [?g@@3HA]`, `push ??_C@_02..`, `movss xmm0, dword ptr [__real@3f800000]`. The hot part only, without
+    the jump tables behind the code (a table jump names its table: `jmp dword ptr [eax*4 + $LN14]`)."""
+    import capstone, coff
+    lst, name = read_obj(path, func)
+    ob = coff.Object(path)
+    _n, si, start, size = next(f for f in ob.functions if f[0] == name)
+    data = ob.sections[si]["data"]
+    rel = {r[0] - start: ob.names[r[1]] for r in ob.sections[si]["relocs"] if start <= r[0] < start + size}
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if X64 else capstone.CS_MODE_32)
+    md.detail = True
+
+    def put(ops, v, sym, rip=False):
+        """ops with the number v (the field's addend) replaced by the symbol, plus the addend when it is not 0."""
+        text = sym if not v or rip else "%s%s0x%x" % (sym, "+" if v > 0 else "-", abs(v))
+        for t in (("0x%x" % v) if abs(v) > 9 else "%d" % v, "0x%x" % (v & 0xffffffff), "%d" % v):
+            q = re.search(r"(?<![\w$@?])-?%s(?![\w])" % re.escape(t.lstrip("-")), ops)
+            if q:
+                neg = q.group(0).startswith("-") or ops[:q.start()].rstrip().endswith("-")
+                pre = ops[:q.start()].rstrip()
+                if neg and pre.endswith("-"):
+                    pre = pre[:-1].rstrip() + " +"
+                return (pre + " " + text + ops[q.end():]).replace("[ ", "[").replace("  ", " ")
+        if ops.rstrip().endswith("]"):          # a zero displacement capstone does not print: `[eax*4]`
+            return ops.rstrip()[:-1] + " + " + text + "]"
+        return ops + " {%s}" % text
+    lines, at, end = [], 0, size
+    tables = sorted(set(lst.jt) | set(lst.bt))
+    stop = min([t for t in tables if t < size] or [size])
+    while at < stop:
+        x = next(md.disasm(data[start + at:start + at + 16], at, 1), None)
+        if x is None:
+            lines.append("%08x db 0x%02x" % (at, data[start + at]))
+            at += 1
+            continue
+        ops = x.op_str
+        if x.imm_size and at + x.imm_offset in rel:
+            sym = rel[at + x.imm_offset]
+            if x.mnemonic == "call" or x.mnemonic.startswith(("j", "loop")):
+                add = int.from_bytes(data[start + at + x.imm_offset:start + at + x.imm_offset + 4], "little", signed=True)
+                ops = sym if not add else "%s%+d" % (sym, add)
+            else:
+                v = int.from_bytes(data[start + at + x.imm_offset:start + at + x.imm_offset + x.imm_size], "little",
+                                   signed=True)
+                ops = put(ops, v, sym)
+        if x.disp_size and at + x.disp_offset in rel:
+            v = int.from_bytes(data[start + at + x.disp_offset:start + at + x.disp_offset + x.disp_size], "little",
+                               signed=True)
+            ops = put(ops, v, rel[at + x.disp_offset], rip="rip" in ops)
+        lines.append(("%08x %s %s" % (at, x.mnemonic, ops)).rstrip())
+        at += x.size
+    pad = re.compile(r"\S+ (?:int3|nop.*|lea (e\w\w), \[\1(?: \+ 0)?\]|mov (e\w\w), \2|lea esp, \[esp(?: \+ 0)?\])$")
+    while lines and pad.match(lines[-1]):       # the fill between the last instruction and a jump table or the end
+        lines.pop()
+    return lines, name
+
+
 def read_draft(path, func=None, va=None):
     import coff
     if coff.is_object(path):
@@ -1597,6 +1659,119 @@ def type_evidence(A, B):
         if bool(fa) != bool(fb):
             out.append("%s %d/%d%s" % (f, fa, fb, where(f)))
     return out
+
+
+# ---- regions: where a big function's real gaps are (--regions) ----
+
+def masked(x):
+    """An instruction with registers, frame displacements and jump / call targets masked, as the aligner reads it."""
+    return ("%s %s" % (x.mid[0] if is_jcc(x.mn) or cond(x.mn) else x.mn, ", ".join(x.omid))).strip()
+
+
+def regions(A, B, min_lines=3):
+    """The two sides cut where the original has a call, a compare or a branch, the pieces paired in order through the
+    instruction alignment. {rows: one per region of the original with something on one side only, hunks: the runs of
+    min_lines or more differing lines, n: regions, same: regions with nothing on one side only}."""
+    pairs, miss, extra = align(A, B)
+    where = lambda S, k: ("0x%x" % S[k].va) if 0 <= k < len(S) and S[k].va is not None else "#%d" % k
+    # regions of the original: a new one after each call, compare + conditional jump, jump and ret
+    reg_of, r = [], 0
+    for i, x in enumerate(A):
+        reg_of.append(r)
+        if x.mn == "call" or is_jump(x.mn) or x.mn in ("ret", "retn") or \
+                x.mn in CMPS and not (i + 1 < len(A) and (is_jcc(A[i + 1].mn) or cond(A[i + 1].mn))):
+            r += 1
+    nreg = (reg_of[-1] + 1) if reg_of else 0
+    # each draft instruction belongs to the region of the original instruction it is paired with; one without a
+    # partner to the region of the nearest pair before it
+    bto = {j: reg_of[i] for i, j in pairs}
+    breg, cur = [], 0
+    for j in range(len(B)):
+        cur = bto.get(j, cur)
+        breg.append(cur)
+    rows = []
+    ms, es = collections.defaultdict(list), collections.defaultdict(list)
+    for i in miss:
+        ms[reg_of[i]].append(i)
+    for j in extra:
+        es[breg[j]].append(j)
+    first, last, nb = {}, {}, collections.Counter(breg)
+    for i, q in enumerate(reg_of):
+        first.setdefault(q, i)
+        last[q] = i
+    bfirst = {}
+    for j, q in enumerate(breg):
+        bfirst.setdefault(q, j)
+    for q in sorted(set(ms) | set(es)):
+        ca = collections.Counter(A[i].mn for i in ms[q])
+        cb = collections.Counter(B[j].mn for j in es[q])
+        only_a, only_b = ca - cb, cb - ca
+        fmt = lambda c: " ".join("%s%s" % (m, "x%d" % n if n > 1 else "") for m, n in sorted(c.items())) or "-"
+        end = A[last[q]]
+        rows.append(dict(region=q, orig_at=where(A, first[q]), draft_at=where(B, bfirst[q]) if q in bfirst else "-",
+                         orig=last[q] - first[q] + 1, draft=nb[q], missing=len(ms[q]), extra=len(es[q]),
+                         ends="%s %s" % (end.mn, ", ".join(o.text for o in end.ops)) if end.mn == "call" or
+                         is_jump(end.mn) or end.mn in ("ret", "retn") or end.mn in CMPS else "(end)",
+                         orig_only=fmt(only_a), draft_only=fmt(only_b),
+                         same_opcodes=not only_a and not only_b))
+    # hunks: maximal runs of lines on one side only, joined across one paired instruction
+    import bisect
+    pj = sorted((j, i) for i, j in pairs)
+    js = [j for j, _ in pj]
+
+    def after(j):                           # the original instruction paired with the next paired draft instruction
+        q = bisect.bisect_right(js, j)
+        return pj[q][1] if q < len(pj) else len(A)
+    marks = sorted([(i, 0, 0) for i in miss] + [(after(j), 1, j) for j in extra])
+    hunks, cur = [], []
+    for m in marks:
+        if cur and m[0] - cur[-1][0] > 2:
+            hunks.append(cur)
+            cur = []
+        cur.append(m)
+    if cur:
+        hunks.append(cur)
+    out = []
+    for h in hunks:
+        if len(h) < min_lines:
+            continue
+        lines = []
+        for m in h:
+            if m[1] == 0:
+                lines.append("- %-10s %s" % (where(A, m[0]), masked(A[m[0]])))
+            else:
+                lines.append("+ %-10s %s" % (where(B, m[2]), masked(B[m[2]])))
+        i0 = min(h[0][0], len(A) - 1)
+        out.append(dict(region=reg_of[i0] if reg_of else 0, orig_at=where(A, i0), lines=lines,
+                        missing=sum(1 for m in h if m[1] == 0), extra=sum(1 for m in h if m[1] == 1)))
+    return dict(rows=rows, hunks=out, n=nreg, same=nreg - len(rows), paired=len(pairs), missing=len(miss),
+                extra=len(extra), sizes=[len(A), len(B)])
+
+
+def show_regions(r, top=30, min_lines=3):
+    print("regions: the original cut at its calls, compares and branches into %d; %d with nothing on one side only "
+          "(registers, frame slots and jump targets masked). %d instruction(s) paired, %d only in the original, %d only "
+          "in the draft (original %d, draft %d)" % (r["n"], r["same"], r["paired"], r["missing"], r["extra"],
+                                                    r["sizes"][0], r["sizes"][1]))
+    rows = sorted(r["rows"], key=lambda x: -(x["missing"] + x["extra"]))
+    if rows:
+        print("\n  %6s %-10s %-10s %5s %5s %5s %5s  %s" % ("region", "original", "draft", "orig", "draft", "-", "+",
+                                                         "opcodes only in the original / only in the draft; ends with"))
+    for x in rows[:top]:
+        print("  %6d %-10s %-10s %5d %5d %5d %5d  %s / %s; %s" % (
+            x["region"], x["orig_at"], x["draft_at"], x["orig"], x["draft"], x["missing"], x["extra"],
+            "(same opcodes, other operands)" if x["same_opcodes"] else x["orig_only"],
+            "" if x["same_opcodes"] else x["draft_only"], x["ends"]))
+    if len(rows) > top:
+        print("  ... %d more region(s) with smaller differences (--top N)" % (len(rows) - top))
+    hs = r["hunks"]
+    print("\n%d block(s) of %d or more differing lines (- original, + draft)%s" % (
+        len(hs), min_lines, ":" if hs else ""))
+    for h in hs:
+        print("\n  region %d, near %s: %d line(s) only in the original, %d only in the draft" % (
+            h["region"], h["orig_at"], h["missing"], h["extra"]))
+        for ln in h["lines"]:
+            print("    " + ln)
 
 
 # ---- the frame as a whole: a /GS cookie, an EH frame, an aligned stack on one side only ----
@@ -1741,8 +1916,8 @@ def sharing_line(fa, fb):
     return None
 
 
-def triage(orig_lst, draft_lst, ctx=None):
-    ctx = dict(ctx or {})
+def sides(orig_lst, draft_lst):
+    """The two listings as Sides with their shapes set the same way (one frame register, far addresses masked)."""
     va0 = getattr(orig_lst, "va0", None)
     rng = [tsweep.address_range(x, va0) for x in (draft_lst, orig_lst)]
     rng = rng[0][:2] + (rng[0][2] | rng[1][2],)         # (two objects: both know their constants)
@@ -1752,6 +1927,12 @@ def triage(orig_lst, draft_lst, ctx=None):
         set_shapes(A, fr), set_shapes(B, fr)
     if not X64:
         far_addresses(A, B)
+    return A, B
+
+
+def triage(orig_lst, draft_lst, ctx=None):
+    ctx = dict(ctx or {})
+    A, B = sides(orig_lst, draft_lst)
     res = classify(A, B)
     res["frame"] = frame_lines(frame_facts(orig_lst), frame_facts(draft_lst)) if res["class"] != "match" else []
     res["notes"] = [n for x in (orig_lst, draft_lst) for n in [getattr(x, "dropped", None)] + getattr(x, "notes", []) if n]
@@ -2291,6 +2472,22 @@ def main(argv=None):
         else:
             sys.stdout.write(text)
         return 0
+    if argv[:1] == ["listing"]:
+        ap = argparse.ArgumentParser(prog="neartriage.py listing", description="one function of a COFF object in the "
+                                     "orig.s form (`VA mnemonic operands`) with relocation names: a draft's listing "
+                                     "without a /FAsc compile or a script of your own (neartriage.md 1.3)")
+        ap.add_argument("obj")
+        ap.add_argument("--func", help="decorated name or a part of one (default: the largest function)")
+        ap.add_argument("-o", help="write to this file instead of stdout")
+        a = ap.parse_args(argv[1:])
+        lines, name = obj_listing(a.obj, a.func)
+        text = "".join(x + "\n" for x in lines)
+        if a.o:
+            open(a.o, "w").write(text)
+            sys.stderr.write("neartriage: %s, %d instruction(s) -> %s\n" % (name, len(lines), a.o))
+        else:
+            sys.stdout.write(text)
+        return 0
     ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1][len("usage: "):],
                                  description="docs/c2/neartriage.md; batch / perturb: `neartriage.py batch --help`")
     ap.add_argument("files", nargs="+", help="ORIG DRAFT, or DRAFT with --image")
@@ -2298,6 +2495,12 @@ def main(argv=None):
                     "--by-case, to read the jump tables from")
     ap.add_argument("--cold", help="VA:SIZE[,VA:SIZE ..] of the function's cold parts, with --va and --size")
     ap.add_argument("--by-case", action="store_true", help="one row per switch case, paired by the case values")
+    ap.add_argument("--regions", action="store_true",
+                    help="a big function region by region (cut at the original's calls, compares and branches): the "
+                         "instruction counts and opcode differences per region, then the differing blocks with "
+                         "registers, frame slots and targets masked")
+    ap.add_argument("--min-lines", type=int, default=3, help="--regions: print differing blocks of N or more lines (3)")
+    ap.add_argument("--top", type=int, default=30, help="--regions: the N regions with the largest differences (30)")
     ap.add_argument("--va")
     ap.add_argument("--size")
     ap.add_argument("--func")
@@ -2330,6 +2533,16 @@ def main(argv=None):
         if a.json:
             with open(a.json, "w") as fo:
                 json.dump(dict(rows=rows, notes=notes), fo, indent=1, sort_keys=True)
+        return 0
+    if a.regions:
+        A, B = sides(orig, lst)
+        for d in frame_lines(frame_facts(orig), frame_facts(lst)):
+            print("%-24s frame: %s" % (os.path.basename(draft), d))
+        rr = regions(A, B, a.min_lines)
+        show_regions(rr, a.top, a.min_lines)
+        if a.json:
+            with open(a.json, "w") as fo:
+                json.dump(rr, fo, indent=1, sort_keys=True)
         return 0
     r = triage(orig, lst, ctx)
     r["name"] = os.path.basename(draft)

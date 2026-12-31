@@ -109,6 +109,49 @@ Limits: a jump the walk writes where it meets code it had written is `block-orde
 leaves to another place than the original's is `block-order`; the place is compared by the next six mnemonics only. `bdiff`
 of a row is that of the rewritten blocks, so the rows do not add up to the function's.
 
+### 1.3 The draft's listing from an object (`neartriage.py listing`)
+
+    uv run tools/neartriage.py listing build/f.obj --func F -o my.s
+
+One function of a COFF object in the orig.s form, `VA mnemonic operands` (capstone syntax, VA from 0), with the
+symbol each relocation names in place of the relocated field: `call ?use@@YAXABUV@@@Z`, `movss xmm5, dword ptr
+[__real@3f000000]`, `push OFFSET`-style immediates as the symbol, a table jump as `jmp dword ptr [eax*4 + $LN14]`
+(a nonzero addend as `sym+0x8`). It is what `read_obj` decodes, so `neartriage.py my.s f.obj --func F` is a match; the
+jump tables behind the code and the fill before them are left out, and only the hot part of a split function is
+printed. Every tool that takes a draft listing takes the object directly; this is for reading the draft beside the
+original, for diffing, and for scripts that want names. Without `--func`: the object's largest function.
+
+### 1.4 Region by region (`--regions`)
+
+    uv run tools/neartriage.py orig.s build/f.obj --func F --regions [--min-lines N] [--top K] [--json OUT]
+
+For a big function whose two sides have the same logic and thousands of instructions (straight-line SSE code, a
+chain of string tests), where one class says little and a raw diff is all register and slot noise. The original is
+cut into regions after each call, each jump and `ret`, and each compare that no conditional instruction follows;
+the draft's instructions go to the region of the original instruction they are aligned with (one without a partner:
+the region of the nearest pair before it). Registers (by width), frame displacements and jump / call targets are
+masked, as everywhere in neartriage; member displacements and immediates are not.
+
+    regions: the original cut at its calls, compares and branches into 212; 187 with nothing on one side only ...
+
+      region original   draft       orig draft     -     +  opcodes only in the original / only in the draft; ends with
+          41 0x7708a2   0x8f1         96   131     3    38  movaps / movaps movssx9 mulssx12 addssx8 shufpsx8; call T
+          17 0x770511   0x4d0         12    14     0     2  - / lea sub; call T
+
+One row per region that has an instruction on one side only, largest difference first (`--top K` rows, default 30):
+where it starts on each side, its instruction counts, the lines only the original has (`-`) and only the draft has
+(`+`), and the opcodes those lines do not have in common; `(same opcodes, other operands)` when the opcode counts
+agree and a member displacement or an immediate differs. Then every block of `--min-lines` (default 3) or more
+differing lines, joined across up to two aligned instructions, each line masked and with its own address:
+
+      region 41, near 0x770915: 3 line(s) only in the original, 38 only in the draft
+        - 0x770915   movaps xmmword ptr [esp+S], R128
+        + 0x93a      movss R128, dword ptr [R32+0x10]
+
+`frame:` lines (2.1) come first. Limits: the pairing is the aligner's (seqmatch over the masked shapes), so code in
+another order shows as a `-` block in one region and a `+` block in another; the rows say where the two sides
+differ, not why. Test: `tests/probes/neartriage_regions.py`.
+
 ## 2. The classes
 
 One class per row: the first of this list that the row has, in the order AGENTS.md "Workflow for one function"
