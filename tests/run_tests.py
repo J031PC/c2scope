@@ -731,11 +731,14 @@ def symkeys_hash_tests():
           (len(ranks) >= 8, all(key % 32 == i % 32 for r in ranks for i, (_, key) in enumerate(r))), (True, True))
     check("symkeys hash: freed hash keys are handed out again as temporaries (temp free list)",
           all(len(tm[k] & {key for _, key in hs[k]}) > 0 for k in hs if hs[k]), True)
-    if BUILD == "13.00.9044":
+    dialp = os.path.join(HERE, "work", "port1300", "dial9044.cpp")
+    if BUILD == "13.00.9044" and not os.path.exists(dialp):
+        skip("symkeys 9044 --imm: address immediates freed in bucket order", "work/port1300/dial9044.cpp is not here")
+    elif BUILD == "13.00.9044":
         # the immediate table (symkeys.md "cl 13.00.9044"): unused address immediates are freed bucket by bucket
         # (c1 symbol number & 63) and their web numbers handed out again last-freed first, so 19 typedefs in front
         # (gv3's number 301 + 19 = 320 wraps to bucket 0) swap the numbers of the tied pieces of 0 and 32
-        dial = open(os.path.join(HERE, "work", "port1300", "dial9044.cpp")).read()
+        dial = open(dialp).read()
         got = {}
         for n in (0, 19):
             p = os.path.join(tempfile.mkdtemp(), "dial.cpp")
@@ -4415,7 +4418,7 @@ framefields_tests()
 def effectmine_tests():
     EM = os.path.join(HERE, "tests", "data", "effectmine.cpp")
     tool_ = os.path.join(HERE, "tools", "effectmine.py")
-    env = dict(os.environ, EFFECTMINE_DIR=tempfile.mkdtemp(prefix="emtest_"))
+    env = dict(os.environ, EFFECTMINE_DIR=tempfile.mkdtemp(prefix="emtest_"), EFFECTMINE_ALLOW_LOCAL="1")
     r = subprocess.run([sys.executable, tool_, "mine", EM, "--func", "em__base", "--list"] + FLAGS,
                        capture_output=True, text=True, cwd=HERE, env=env)
     classes = set(re.findall(r"^\s+\d+ (\S+)", r.stdout, re.M))
@@ -6492,13 +6495,14 @@ def addrwhy86_tests():
     o = r.stdout
     if VERBOSE:
         print(o[-4000:], r.stderr[-2000:])
+    can = lambda kind: _c2b.table() is None or bool((_c2b.get("force") or {}).get(kind))     # (13.00.9044 has no c2force)
     check("addrwhy x86 scaled: codegen fixes the roles, RegAssign's picks the registers (two scratch lines)",
           (bool(re.search(r"\*4\]\n\s+orig .*\[swap\]", o)), "decision: codegen puts the scaled value in the index" in o,
-           len(re.findall(r"`scratch \S+ t\d+ e\wx`", o)) >= 2), (True, True, True))
+           len(re.findall(r"`scratch \S+ t\d+ e\wx`", o)) >= 2), (True, True, can("scratch")))
     check("addrwhy x86 unscaled: the folded add's sort K13 (line 0, paired by `_k`) WRONG, and the lea's K12 right",
           (bool(re.search(r"^  K 13 line \d+ OPADD WRONG: \$o\d+ \(key \d+\), _k", o, re.M)),
            bool(re.search(r"^    c2force \(oracle, not a match\): `swap \S+ 13`", o, re.M)),
-           bool(re.search(r"^  K 12 line 4 OPADD right: _p", o, re.M))), (True, True, True))
+           bool(re.search(r"^  K 12 line 4 OPADD right: _p", o, re.M))), (True, can("swap"), True))
     if _c2b.table() is not None and not (_c2b.get("force") or {}).get("swap"):
         skip("addrwhy x86: the oracle `swap F 13`", "no swap decision point in this build's table (force.swap)")
         return
