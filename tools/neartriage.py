@@ -1454,16 +1454,19 @@ def read_obj(path, func=None, va=None):
     def ours(ts, to):
         return next((b + to - lo for s, lo, hi, b in parts if s == ts and lo <= to < hi), None)
     rel, word = {}, set()                       # our address of each relocated field -> its target's, None outside
+    relname = {}                                # ... -> its symbol (tsweep's addend check: Instrs.symat)
     for s, lo, hi, b in parts:
         for r in ob.sections[s]["relocs"]:
             if lo <= r[0] < hi:
                 rel[b + r[0] - lo] = ours(*ob.target(s, r))
+                relname[b + r[0] - lo] = ob.names.get(r[1]) if isinstance(ob.names, dict) else ob.names[r[1]]
                 if r[2] in ((3,) if X64 else (6,)):         # ADDR32NB / DIR32: what a table entry has
                     word.add(b + r[0] - lo)
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64 if X64 else capstone.CS_MODE_32)
     md.detail = True
     out = tsweep.Instrs()
     out.decoded, out.addrs, out.relocs = [], [], True
+    out.symat = None if X64 else {}
     out.notes = ["%s: warning: %s" % (os.path.basename(path), w) for w in warn]
     heads, bytetabs = set(), set()              # code addresses jumped to; other tables' addresses
     for s, lo, hi, b in parts:
@@ -1512,6 +1515,12 @@ def read_obj(path, func=None, va=None):
                     ops = "0xffffff0" if t is None else "0x%x" % t
             if jump and ops.startswith("0x"):
                 heads.add(int(ops, 16))
+            if out.symat is not None and (imm or mem):          # data fields under a named symbol (no section's)
+                n = [relname.get(at + o) if on else None for on, o in (
+                    (imm and not jump and x.mnemonic != "call", x.imm_offset), (mem, x.disp_offset))]
+                n = tuple(None if not w or w.startswith(".") else w for w in n)
+                if n != (None, None):
+                    out.symat[at] = n
             out.decoded.append((x.mnemonic, ops, imm, mem))
             out.addrs.append(at)
             at += x.size
@@ -1782,6 +1791,19 @@ def regions(A, B, min_lines=3, cut="all", every=1):
         cur = b2a.get(rb[j], cur)               # (a draft region without a counterpart: with the one before it)
         breg.append(cur)
     unpaired = [len(ia) - len(rp), len(ib) - len(rp)]
+    # [a+b] against [b+a] (no scale): equal under the mask. Count them: each side's registers are followed through
+    # the paired instructions' destinations, and a pair whose two address registers correspond crosswise is one
+    m, swaps = {}, []
+    for i, j in sorted(pairs):
+        x, y = A[i], B[j]
+        for ox, oy in zip(x.ops, y.ops):
+            if ox.kind == "m" and oy.kind == "m" and len(ox.regs) == 2 and len(oy.regs) == 2 and \
+                    not any("*" in r for r in ox.regs + oy.regs):
+                (a1, a2), (b1, b2) = ox.regs, oy.regs
+                if m.get(a1) == b2 and m.get(a2) == b1 and a1 != a2 and b1 != b2:
+                    swaps.append((where(A, i), where(B, j), ox.text, oy.text))
+        if x.ops and y.ops and x.ops[0].kind == "r" and y.ops[0].kind == "r" and x.mn not in ("cmp", "test", "push"):
+            m[x.ops[0].reg] = y.ops[0].reg
     rows = []
     ms, es = collections.defaultdict(list), collections.defaultdict(list)
     for i in miss:
@@ -1838,7 +1860,7 @@ def regions(A, B, min_lines=3, cut="all", every=1):
         out.append(dict(region=reg_of[i0] if reg_of else 0, orig_at=where(A, i0), lines=lines,
                         missing=sum(1 for m in h if m[1] == 0), extra=sum(1 for m in h if m[1] == 1)))
     return dict(rows=rows, hunks=out, n=nreg, same=nreg - len(rows), paired=len(pairs), missing=len(miss),
-                extra=len(extra), sizes=[len(A), len(B)], reg_of=reg_of, breg=breg, pairs=pairs, unpaired=unpaired,
+                extra=len(extra), sizes=[len(A), len(B)], reg_of=reg_of, breg=breg, pairs=pairs, unpaired=unpaired, swaps=swaps,
                 cut=cut if every <= 1 else "%s, every %d" % (cut, every))
 
 
@@ -1894,6 +1916,11 @@ def show_regions(r, top=30, min_lines=3):
     print("  cut: %s (--cut calls|branches|all, --every K for fewer regions); the two sides' regions are paired by "
           "content: %d of the original's and %d of the draft's have no counterpart" % (
               r.get("cut", "all"), r["unpaired"][0], r["unpaired"][1]))
+    if r.get("swaps"):
+        sw = r["swaps"]
+        print("  %d paired address(es) have base and index exchanged (`%s` against `%s` at %s / %s%s): counted as equal "
+              "here. They are the operand-order class, not structure: `addrwhy.py SRC --func F --asm-vs ORIG.s`, "
+              "c2force `swap`" % (len(sw), sw[0][2], sw[0][3], sw[0][0], sw[0][1], ", .." if len(sw) > 1 else ""))
     rows = sorted(r["rows"], key=lambda x: -(x["missing"] + x["extra"]))
     if rows:
         print("\n  %6s %-10s %-10s %5s %5s %5s %5s  %s" % ("region", "original", "draft", "orig", "draft", "-", "+",
@@ -2122,10 +2149,32 @@ def sides(orig_lst, draft_lst):
     return A, B
 
 
+def addend_values(res, orig_lst, draft_lst):
+    """A relocated field of the draft that reads another offset of its symbol than the original's (tsweep's addend
+    check, counted by bdiff; the keys mask the field whole): `values`, with the symbol and the offsets."""
+    try:
+        rows = tsweep.addend_diffs(draft_lst, orig_lst)
+    except Exception:
+        rows = []
+    res["addends"] = rows
+    if not rows or res["class"] == "structure":
+        return
+    n = len({r[1] for r in rows})
+    res["addend_text"] = ("%d relocated field(s) read another offset of the same symbol than the original's "
+                          "(draft against original): %s" % (n, "; ".join(
+                              t.replace("against the original's", "against") for t in tsweep.addend_text(rows))))
+    comp = dict(res["components"])
+    comp["values"] = comp.get("values", 0) + n
+    res["components"] = {c: comp[c] for c in ORDER if comp.get(c)}
+    if res["class"] == "match" or ORDER.index(res["class"]) > ORDER.index("values"):
+        res["class"], res["sub"] = "values", None
+
+
 def triage(orig_lst, draft_lst, ctx=None):
     ctx = dict(ctx or {})
     A, B = sides(orig_lst, draft_lst)
     res = classify(A, B)
+    addend_values(res, orig_lst, draft_lst)
     res["frame"] = frame_lines(frame_facts(orig_lst), frame_facts(draft_lst)) if res["class"] != "match" else []
     res["notes"] = [n for x in (orig_lst, draft_lst) for n in [getattr(x, "dropped", None)] + getattr(x, "notes", []) if n]
     try:
@@ -2148,6 +2197,8 @@ def show(name, r, verbose=False):
         print("    note: " + d)
     for d in r.get("types") or []:
         print("    value types (original/draft): " + d)
+    if r.get("addend_text"):
+        print("    values: " + r["addend_text"])
     if verbose:
         for d in r["detail"]:
             print("    " + d)

@@ -154,3 +154,23 @@ def neartriage_region_pairing_tests():
 
 
 neartriage_region_pairing_tests()
+
+
+def neartriage_region_swap_tests():
+    # [a+b] against [b+a]: equal under the mask, counted in one line (tests/data/neartriage_counts/swap_*.s, by hand)
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    d = tempfile.mkdtemp(prefix="ntswap_")
+    js = os.path.join(d, "r.json")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "swap_orig.s"),
+                        os.path.join(D, "swap_draft.s"), "--regions", "--json", js], capture_output=True, text=True, cwd=HERE)
+    j = json.load(open(js)) if os.path.exists(js) else {}
+    check("neartriage --regions: addresses with base and index exchanged are paired as equal and counted in one line "
+          "(two of three here: the third has them the same way round), with the operand-order tools named",
+          (len(j.get("swaps", [])), j.get("missing"), j.get("extra"),
+           "2 paired address(es) have base and index exchanged" in r.stdout, "addrwhy.py" in r.stdout),
+          (2, 1, 0, True, True))
+
+
+neartriage_region_swap_tests()

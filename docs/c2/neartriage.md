@@ -60,6 +60,11 @@ other than 14.00 it carries `--c2 BUILD`.
   0x4000000 for addresses; a higher one, up to 0xfffffff, is masked here when only the other side has a relocation for
   it: M&B's globals reach 0x8f00000. `bdiff` still counts those), call targets `T`, jump targets `L` (compared by
   place, section 3), alignment pads one `npad`. The row's `bdiff` is tsweep's.
+- A relocated field is masked whole in the keys, so a draft that reads another offset of a global than the original
+  has equal keys. tsweep's addend check (tracer.md, `bdiff`) finds it where the draft is a listing with its `.obj` or
+  an object (x86): the row is `values` (not `match`), with a line `values: 2 relocated field(s) read another offset
+  of the same symbol than the original's (draft against original): ?g@@3UG@@A +136/+132 against +132/+136 (exchanged)
+  at 0xd/0x15`. Two orig.s listings carry no symbols: no check, as before.
 
 ### 1.1 Jump tables and split functions
 
@@ -190,6 +195,11 @@ pair the instructions are aligned by their masked text.
     --cut calls      after a call or `ret` only        --cut branches   after a jump, `ret` or such a compare only
     --every K        each K-th end only: a function with 695 calls has over a thousand regions with `all`;
                      `--cut calls --every 8` gives about ninety
+
+An address with base and index the other way round (`[eax+ecx]` against `[ecx+eax]`, no scale) is equal under the
+mask, as any two registers are. How many paired addresses are exchanged is one line under the header (`N paired
+address(es) have base and index exchanged ..`; each side's registers are followed through the paired instructions'
+destinations): they are the operand-order class (`addrwhy.py`, c2force `swap`), not structure.
 
 `frame:` lines (2.1) come first. Limits: with `--every K` a block one side lacks moves the later region ends by one
 block on that side, so use it for an overview and `--every 1` to pair; code in another order shows as a region
