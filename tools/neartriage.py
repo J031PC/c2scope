@@ -6,7 +6,8 @@ Doc: docs/c2/neartriage.md. Design after LSC4's nearcause / ppc_diagnostics (Pow
 usage: neartriage.py ORIG DRAFT [--func F] [--src SRC] [--json OUT] [-v] [-- FLAGS]
        neartriage.py --image EXE --va VA --size N [--cold VA:SIZE,..] DRAFT [--func F] [...]
        neartriage.py ORIG DRAFT --by-case [--image EXE] [...]          one row per switch case (big switch functions)
-       neartriage.py ORIG DRAFT --regions [--min-lines N] [--top K]    region by region: counts, opcodes, differing blocks
+       neartriage.py ORIG DRAFT --regions [--min-lines N] [--top K] [--cut calls|branches|all] [--every K]
+                                                                       region by region: counts, opcodes, differing blocks
        neartriage.py ORIG DRAFT --regions --region K                   one region in full, side by side, masked compare
        neartriage.py listing OBJ [--func F] [-o OUT.s]                 an object's function as `VA mnemonic operands`,
                                                                        relocation names in place
@@ -1684,27 +1685,103 @@ def masked(x):
     return ("%s %s" % (x.mid[0] if is_jcc(x.mn) or cond(x.mn) else x.mn, ", ".join(x.omid))).strip()
 
 
-def regions(A, B, min_lines=3):
-    """The two sides cut where the original has a call, a compare or a branch, the pieces paired in order through the
-    instruction alignment. {rows: one per region of the original with something on one side only, hunks: the runs of
-    min_lines or more differing lines, n: regions, same: regions with nothing on one side only}."""
-    pairs, miss, extra = align(A, B)
+def region_cuts(S, cut="all", every=1):
+    """The region index of each instruction of one side. A region ends after a call, a jump, a ret, a square root and
+    a compare no conditional instruction follows (all); after a call or ret only (calls); after a jump, ret or such a
+    compare only (branches). every=K keeps each K-th end."""
+    out, r, n = [], 0, 0
+    for i, x in enumerate(S):
+        out.append(r)
+        call = x.mn == "call"
+        br = is_jump(x.mn) or x.mn in CMPS and not (i + 1 < len(S) and (is_jcc(S[i + 1].mn) or cond(S[i + 1].mn)))
+        end = x.mn in ("ret", "retn") or (call if cut == "calls" else br if cut == "branches" else
+                                          call or br or x.mn in ("fsqrt", "sqrtss", "sqrtsd", "sqrtps"))
+        if end:
+            n += 1
+            if n % max(every, 1) == 0 or x.mn in ("ret", "retn"):
+                r += 1
+    return out
+
+
+def pair_regions(ka, kb):
+    """Pair two sequences of regions by content, in order: [(ia, ib)]. ka / kb: per region the tuple of its masked
+    instructions. One global alignment (not a pairing in order, and not difflib, which is no LCS when bodies repeat):
+    a pair scores the share of masked instructions the two regions have in common (1 when equal; under a half they
+    are no counterparts), a region one side lacks is a gap, so the regions after it pair with their counterparts
+    again. Long sequences are aligned in a band around the diagonal (the length difference + 120 regions)."""
+    n, m = len(ka), len(kb)
+    if not n or not m:
+        return []
+    ca = [collections.Counter(k) for k in ka]
+    cb = [collections.Counter(k) for k in kb]
+    ha, hb = [hash(k) for k in ka], [hash(k) for k in kb]
+    band = None if n * m <= 250000 else abs(n - m) + 120
+    NEG = -1e9
+    prev = [0.0] * (m + 1)
+    bt = [bytearray(m + 1) for _ in range(n + 1)]
+    for i in range(1, n + 1):
+        lo, hi = (1, m) if band is None else (max(1, i * m // n - band), min(m, i * m // n + band))
+        row = [NEG] * (m + 1)
+        row[lo - 1] = prev[lo - 1] if prev[lo - 1] > NEG / 2 else 0.0
+        a, h, c, la = ka[i - 1], ha[i - 1], ca[i - 1], len(ka[i - 1])
+        for j in range(lo, hi + 1):
+            if h == hb[j - 1] and a == kb[j - 1]:
+                v = 1.0
+            else:
+                q = max(la, len(kb[j - 1]))
+                v = sum((c & cb[j - 1]).values()) / q if q else 1.0
+            best, how = prev[j - 1] + v if v >= 0.5 else NEG, 0      # the diagonal first: ties pair
+            if prev[j] > best:
+                best, how = prev[j], 1
+            if row[j - 1] > best:
+                best, how = row[j - 1], 2
+            row[j], bt[i][j] = best, how
+        prev = row
+    i, j, out = n, m, []
+    while i > 0 and j > 0:
+        how = bt[i][j]
+        if how == 0:
+            out.append((i - 1, j - 1))
+            i, j = i - 1, j - 1
+        elif how == 1:
+            i -= 1
+        else:
+            j -= 1
+    return out[::-1]
+
+
+def regions(A, B, min_lines=3, cut="all", every=1):
+    """Both sides cut into regions (region_cuts), the two region sequences paired by content (pair_regions), the
+    instructions of each pair aligned inside the pair. {rows: one per region with something on one side only, hunks:
+    the runs of min_lines or more differing lines, n: the original's regions, same: those with nothing on one side
+    only}. A region of the draft without a counterpart is counted with the original's region before it."""
+    import difflib
     where = lambda S, k: ("0x%x" % S[k].va) if 0 <= k < len(S) and S[k].va is not None else "#%d" % k
-    # regions of the original: a new one after each call, compare + conditional jump, jump and ret
-    reg_of, r = [], 0
-    for i, x in enumerate(A):
-        reg_of.append(r)
-        if x.mn == "call" or is_jump(x.mn) or x.mn in ("ret", "retn", "fsqrt", "sqrtss", "sqrtsd", "sqrtps") or \
-                x.mn in CMPS and not (i + 1 < len(A) and (is_jcc(A[i + 1].mn) or cond(A[i + 1].mn))):
-            r += 1
+    reg_of, rb = region_cuts(A, cut, every), region_cuts(B, cut, every)
     nreg = (reg_of[-1] + 1) if reg_of else 0
-    # each draft instruction belongs to the region of the original instruction it is paired with; one without a
-    # partner to the region of the nearest pair before it
-    bto = {j: reg_of[i] for i, j in pairs}
+    ia, ib = collections.defaultdict(list), collections.defaultdict(list)
+    for i, q in enumerate(reg_of):
+        ia[q].append(i)
+    for j, q in enumerate(rb):
+        ib[q].append(j)
+    ma, mb = [masked(x) for x in A], [masked(x) for x in B]
+    rp = pair_regions([tuple(ma[i] for i in ia[q]) for q in range(len(ia))],
+                      [tuple(mb[j] for j in ib[q]) for q in range(len(ib))])
+    b2a = {qb: qa for qa, qb in rp}
+    pairs = []
+    for qa, qb in rp:
+        xa, xb = ia[qa], ib[qb]
+        sm = difflib.SequenceMatcher(None, [ma[i] for i in xa], [mb[j] for j in xb], autojunk=False)
+        for blk in sm.get_matching_blocks():
+            pairs += [(xa[blk.a + k], xb[blk.b + k]) for k in range(blk.size)]
+    pa, pb = {i for i, _ in pairs}, {j for _, j in pairs}
+    miss = [i for i in range(len(A)) if i not in pa]
+    extra = [j for j in range(len(B)) if j not in pb]
     breg, cur = [], 0
     for j in range(len(B)):
-        cur = bto.get(j, cur)
+        cur = b2a.get(rb[j], cur)               # (a draft region without a counterpart: with the one before it)
         breg.append(cur)
+    unpaired = [len(ia) - len(rp), len(ib) - len(rp)]
     rows = []
     ms, es = collections.defaultdict(list), collections.defaultdict(list)
     for i in miss:
@@ -1761,7 +1838,8 @@ def regions(A, B, min_lines=3):
         out.append(dict(region=reg_of[i0] if reg_of else 0, orig_at=where(A, i0), lines=lines,
                         missing=sum(1 for m in h if m[1] == 0), extra=sum(1 for m in h if m[1] == 1)))
     return dict(rows=rows, hunks=out, n=nreg, same=nreg - len(rows), paired=len(pairs), missing=len(miss),
-                extra=len(extra), sizes=[len(A), len(B)], reg_of=reg_of, breg=breg, pairs=pairs)
+                extra=len(extra), sizes=[len(A), len(B)], reg_of=reg_of, breg=breg, pairs=pairs, unpaired=unpaired,
+                cut=cut if every <= 1 else "%s, every %d" % (cut, every))
 
 
 def region_full(A, B, r, k):
@@ -1813,6 +1891,9 @@ def show_regions(r, top=30, min_lines=3):
           "(registers, frame slots and jump targets masked). %d instruction(s) paired, %d only in the original, %d only "
           "in the draft (original %d, draft %d)" % (r["n"], r["same"], r["paired"], r["missing"], r["extra"],
                                                     r["sizes"][0], r["sizes"][1]))
+    print("  cut: %s (--cut calls|branches|all, --every K for fewer regions); the two sides' regions are paired by "
+          "content: %d of the original's and %d of the draft's have no counterpart" % (
+              r.get("cut", "all"), r["unpaired"][0], r["unpaired"][1]))
     rows = sorted(r["rows"], key=lambda x: -(x["missing"] + x["extra"]))
     if rows:
         print("\n  %6s %-10s %-10s %5s %5s %5s %5s  %s" % ("region", "original", "draft", "orig", "draft", "-", "+",
@@ -2629,6 +2710,9 @@ def main(argv=None):
                     help="a big function region by region (cut at the original's calls, compares and branches): the "
                          "instruction counts and opcode differences per region, then the differing blocks with "
                          "registers, frame slots and targets masked")
+    ap.add_argument("--cut", choices=("all", "calls", "branches"), default="all",
+                    help="--regions: where a region ends: all (calls, jumps, compares, square roots), calls, branches")
+    ap.add_argument("--every", type=int, default=1, metavar="K", help="--regions: keep each K-th region end only")
     ap.add_argument("--region", type=int, metavar="K",
                     help="--regions: region K alone, every line side by side (= same, ~ same up to registers / slots)")
     ap.add_argument("--min-lines", type=int, default=3, help="--regions: print differing blocks of N or more lines (3)")
@@ -2670,7 +2754,7 @@ def main(argv=None):
         A, B = sides(orig, lst)
         for d in frame_lines(frame_facts(orig), frame_facts(lst)):
             print("%-24s %s" % (os.path.basename(draft), first_tag(d)))
-        rr = regions(A, B, a.min_lines)
+        rr = regions(A, B, a.min_lines, a.cut, a.every)
         if a.region is not None:
             print("\n".join(region_full(A, B, rr, a.region)))
             return 0

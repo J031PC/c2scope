@@ -143,8 +143,7 @@ cl make of this expression with these flags?) in one command:
 For a big function whose two sides have the same logic and thousands of instructions (straight-line SSE code, a
 chain of string tests), where one class says little and a raw diff is all register and slot noise. The original is
 cut into regions after each call, each jump and `ret`, each square root, and each compare that no conditional instruction follows;
-the draft's instructions go to the region of the original instruction they are aligned with (one without a partner:
-the region of the nearest pair before it). Registers (by width), frame displacements and jump / call targets are
+the draft is cut the same way and its regions are paired with the original's by content (below). Registers (by width), frame displacements and jump / call targets are
 masked, as everywhere in neartriage; member displacements and immediates are not.
 
     regions: the original cut at its calls, compares and branches into 212; 187 with nothing on one side only ...
@@ -177,10 +176,24 @@ One region in full, when a row says where to look:
 Every instruction of the region with both addresses: `=` the same text, `~` the same once registers, frame slots and
 targets are masked (both texts, so the slot or register that differs can be read), `-` / `+` on one side only.
 
-Regions also end at a square root (`fsqrt`, `sqrtss`, `sqrtsd`, `sqrtps`), so straight-line vector code without calls
-is still cut into pieces (one per normalisation). `frame:` lines (2.1) come first. Limits: the pairing is the aligner's (seqmatch over the masked shapes), so code in
-another order shows as a `-` block in one region and a `+` block in another; the rows say where the two sides
-differ, not why. Test: `tests/probes/neartriage_regions.py`.
+Both sides are cut the same way, and the two region sequences are paired by content, not in order: one global
+alignment in which a pair of regions scores the share of masked instructions they have in common (equal regions 1;
+under a half they are not counterparts) and a region one side lacks is a gap. So three call blocks the draft lacks
+are three rows `orig 23, draft 0`, and the blocks after them pair with their counterparts again (paired in order they
+gave a run of rows that were drift). The second line says how many regions of each side have no counterpart; a
+draft region without one is counted with the original's region before it (its lines are that row's `+`). Inside a
+pair the instructions are aligned by their masked text.
+
+    --cut all        a region ends after a call, a jump, `ret`, a square root (`fsqrt`, `sqrtss`, `sqrtsd`,
+                     `sqrtps`: straight-line vector code without calls is cut per normalisation) and a compare
+                     that no conditional instruction follows (the default)
+    --cut calls      after a call or `ret` only        --cut branches   after a jump, `ret` or such a compare only
+    --every K        each K-th end only: a function with 695 calls has over a thousand regions with `all`;
+                     `--cut calls --every 8` gives about ninety
+
+`frame:` lines (2.1) come first. Limits: with `--every K` a block one side lacks moves the later region ends by one
+block on that side, so use it for an overview and `--every 1` to pair; code in another order shows as a region
+without a counterpart on each side; the rows say where the two sides differ, not why. Test: `tests/probes/neartriage_regions.py`.
 
 ## 2. The classes
 

@@ -19,11 +19,11 @@ def neartriage_regions_tests():
     check("neartriage --regions: the original cut at calls, compares and branches; per region the two counts, the lines on "
           "one side only and the opcodes that differ",
           (j.get("n"), j.get("same"), (row0.get("orig"), row0.get("draft"), row0.get("missing"), row0.get("extra")),
-           row0.get("draft_only"), row0.get("ends")), (9, 3, (3, 5, 0, 2), "lea sub", "call T"))
+           row0.get("draft_only"), row0.get("ends")), (9, 2, (3, 5, 0, 2), "lea sub", "call T"))
     check("neartriage --regions: the differing blocks of --min-lines or more lines, masked (registers, frame slots, "
           "targets), each line with its address; a frame line comes first",
           ("+ 0x3        sub esp, 0x10" in out and "+ 0x6        lea R32, [esp+S]" in out,
-           "- 0x401029   call T" in out, out.splitlines()[0].count("frame: the draft has a /GS cookie"),
+           "- 0x40101f   push 0x1" in out, out.splitlines()[0].count("frame: the draft has a /GS cookie"),
            len(j.get("hunks", []))), (True, True, 1, 3))
     r = subprocess.run([sys.executable, nt, os.path.join(D, "alias_orig.s"), os.path.join(D, "alias_orig.s"), "--regions"],
                        capture_output=True, text=True, cwd=HERE)
@@ -116,3 +116,41 @@ def neartriage_fold_tests():
 
 
 neartriage_fold_tests()
+
+
+def neartriage_region_pairing_tests():
+    # 40 call blocks of four repeating bodies; the draft lacks blocks 10..12 and has four new ones after block 29
+    # (tests/data/neartriage_counts/drift_*.s, generated, no compile). Paired in order the rows were drift.
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    nt = os.path.join(HERE, "tools", "neartriage.py")
+    d = tempfile.mkdtemp(prefix="ntpair_")
+    js = os.path.join(d, "r.json")
+    r = subprocess.run([sys.executable, nt, os.path.join(D, "drift_orig.s"), os.path.join(D, "drift_draft.s"), "--regions",
+                        "--json", js], capture_output=True, text=True, cwd=HERE)
+    j = json.load(open(js)) if os.path.exists(js) else {}
+    rows = sorted((x["region"], x["orig"], x["draft"], x["missing"], x["extra"]) for x in j.get("rows", []))
+    check("neartriage --regions: the two sides' regions are paired by content: three blocks the draft lacks are three "
+          "rows, the blocks after them pair with their counterparts again, four blocks only the draft has are one row",
+          (j.get("n"), j.get("same"), j.get("unpaired"), rows),
+          (41, 37, [3, 4], [(10, 23, 0, 23, 0), (11, 25, 0, 25, 0), (12, 19, 0, 19, 0), (29, 21, 109, 0, 88)]))
+    r = subprocess.run([sys.executable, nt, os.path.join(D, "drift_orig.s"), os.path.join(D, "drift_draft.s"), "--regions",
+                        "--cut", "calls", "--every", "4", "--json", js], capture_output=True, text=True, cwd=HERE)
+    j = json.load(open(js)) if os.path.exists(js) else {}
+    r2 = subprocess.run([sys.executable, nt, os.path.join(D, "drift_orig.s"), os.path.join(D, "drift_draft.s"), "--regions",
+                         "--cut", "branches", "--json", js], capture_output=True, text=True, cwd=HERE)
+    j2 = json.load(open(js)) if os.path.exists(js) else {}
+    check("neartriage --regions --cut calls --every 4: a region ends at each fourth call (41 regions become 11); "
+          "--cut branches: a function without a branch is one region",
+          (j.get("n"), "cut: calls, every 4" in r.stdout, j2.get("n")), (11, True, 1))
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import neartriage as NTP
+    a, b, c, x = ("mov R32, [R32+0x4]", "call T"), ("add R32, 0x1", "call T"), ("push R32", "push R32", "call T"), ("xor R32, R32",)
+    check("neartriage.pair_regions: equal regions pair across a gap on either side; a region with half its instructions "
+          "in common pairs, one with less does not",
+          (NTP.pair_regions([a, b, c, a, b], [a, c, a, x, b]), NTP.pair_regions([c], [("push R32", "pop R32", "call T")]),
+           NTP.pair_regions([a], [x])), ([(0, 0), (2, 1), (3, 2), (4, 4)], [(0, 0)], []))
+
+
+neartriage_region_pairing_tests()
