@@ -809,6 +809,60 @@ fn rscore(cx: &Cx, ka: &Keys, kb: &Keys, win: i64) -> Value {
 /// c2force.py's pad_diffs: the alignment pads one listing has and the other not (or of another length).
 /// -> {pads: [[our offset, our pad bytes, the original's]], other: the number of other differing stretches}
 fn pad_diffs(cx: &Cx, ours: &Side, orig: &Side) -> Value {
+    let p = pad_alignment(cx, ours, orig);
+    json!({"pads": p.pads.iter().map(|x| (x.offset, x.ours, x.orig)).collect::<Vec<_>>(), "other": p.other})
+}
+
+/// An alignment pad one side has and the other not, or of another length (bytes; 0: none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PadDiff {
+    /// Where it is in our code.
+    pub offset: i64,
+    pub ours: i64,
+    pub orig: i64,
+}
+
+/// Two listings aligned on their instructions with the pads taken out.
+#[derive(Clone, Debug)]
+pub struct PadAlignment {
+    pub pads: Vec<PadDiff>,
+    /// Our instruction (its index in the listing) -> the original's.
+    pub aligned: HashMap<usize, usize>,
+    /// The stretches that differ otherwise.
+    pub other: usize,
+}
+
+/// An instruction of the original's listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeLine {
+    pub addr: i64,
+    pub mnemonic: String,
+}
+
+/// Our listing against the original's, for `c2trace.py loopheads`.
+#[derive(Clone, Debug)]
+pub struct Compared {
+    pub pads: PadAlignment,
+    /// Empty when the original's listing has no addresses.
+    pub orig: Vec<CodeLine>,
+    pub bdiff: usize,
+}
+
+/// `text`: {x64, va0, ours, orig}, the listings as tsweep._rs_side writes them.
+pub fn compare(text: &str) -> Result<Compared, String> {
+    let inp: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let cx = Cx::new(inp["x64"].as_bool().unwrap_or(false));
+    let (ours, orig) = (side(&inp["ours"]), side(&inp["orig"]));
+    let bdiff = if ours.has_dec {
+        bparts(&cx, &ours, &orig, inp["va0"].as_i64())["n"].as_u64().unwrap_or(0) as usize
+    } else {
+        regdiff(&cx, &ours, &orig)
+    };
+    let lines = orig.raw_addrs.iter().zip(&orig.cs).map(|(a, c)| CodeLine { addr: *a, mnemonic: c.0.clone() }).collect();
+    Ok(Compared { pads: pad_alignment(&cx, &ours, &orig), orig: lines, bdiff })
+}
+
+fn pad_alignment(cx: &Cx, ours: &Side, orig: &Side) -> PadAlignment {
     type Real = Vec<(usize, String)>;
     let keys = |s: &Side| -> Vec<(String, bool)> {
         s.cs.iter().map(|(mn, ops)| {
@@ -878,7 +932,11 @@ fn pad_diffs(cx: &Cx, ours: &Side, orig: &Side) -> Value {
         }
     }
     out.sort();
-    json!({"pads": out, "other": other})
+    PadAlignment {
+        pads: out.into_iter().map(|(offset, ours, orig)| PadDiff { offset, ours, orig }).collect(),
+        aligned: amap.iter().map(|(i, j)| (ra[*i].0, rb[*j].0)).collect(),
+        other,
+    }
 }
 
 /// c2force.py's diff_keys: our bdiff key index per listing instruction (null: data), and the key indices of ours

@@ -342,7 +342,7 @@ tuple +0x16 instead of +0x1c). **[C code on every build; probe tests/data/rules/
 
 Every write of bit 2 at the label symbol's flag word (+0x43 on 14.00/15.00, +0x3f on 13.10, where the symbol is
 4 bytes shorter: the label number is +0x3f on 14.00/15.00 and the key +0x28 on 13.10, which is the listing's
-`$L<n>`), found by scanning each c2.dll and traced (tools/c2loops.py `BUILDS` has the addresses) **[C code + trace,
+`$L<n>`), found by scanning each c2.dll and traced (`sites` in tools/c2rs/crates/trace/src/loops.rs has the addresses) **[C code + trace,
 all four builds]**:
 
 | site | what | 13.10.3052 / 3077 | 14.00 | 15.00 |

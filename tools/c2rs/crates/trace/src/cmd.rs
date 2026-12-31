@@ -5,6 +5,8 @@
 //!       `c2trace.py regs --log LOG --export PATH --export-only` writes them: PATH with %s = one file per function
 //!       (%s = its decorated name, made file-safe), else the first function matched. --pieces: the log was traced
 //!       with --pieces (three more hooks). The x87 key (a second compile) is not added.
+//!   c2scope trace il | merges | loopheads .. LOG
+//!       the reports of `c2trace.py il`, `merges` and `loopheads` on a kept log (flowcmd.rs has the options)
 
 use crate::regs;
 use regex::Regex;
@@ -51,6 +53,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     }
     match argv[0].as_str() {
         "regs" => regs_cmd(&argv[1..]),
+        "il" | "merges" | "loopheads" | "loopheads-hooks" | "loopheads-respell" | "loopheads-search" => crate::flowcmd::run(&argv),
         c => usage(&format!("unknown command {:?}", c)),
     }
 }

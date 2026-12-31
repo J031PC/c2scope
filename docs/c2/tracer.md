@@ -345,8 +345,8 @@ around register allocation), it prints the tuple stream of the function being co
 print as SSR names, `t<key>` temps, `k<key>` immediate candidates, `phys=pseudo` once registers are assigned,
 and `[sym+base+index*s+disp]` for memory, with `:type`. `--count RE` gives one line per pass with the number of
 matching instructions; it is the quickest way to find the pass that changes something. Implementation: the
-`%` spec suffix in c2trace.dll (dump the stream from tuple v, at most 2,000,000 tuples by default (`ilmax` directive, `C2TRACE_ILMAX`), guarded reads), and
-`tools/c2il.py`. A pass that runs while the flow graph is being rebuilt can print a partial stream.
+`%` spec suffix in c2trace.dll (dump the stream from tuple v, at most 2,000,000 tuples by default (`ilmax` directive, `C2TRACE_ILMAX`), guarded reads),
+`tools/c2il.py` (the compile) and `tools/c2rs/crates/trace` (`il.rs`: the IL's lines as types; `ilcmd.rs`: the report). A pass that runs while the flow graph is being rebuilt can print a partial stream.
 
 **The dump is complete for the 14.00 build** (`il` uses the spec suffix `%+`, the extended dumper `dumpilx` in
 c2trace.dll; re-run `uv run tools/c2trace.py install` once after updating, an older installed DLL silently
@@ -381,7 +381,7 @@ Example (`work/scratch/ilx/ilx_eh.cpp`, `g2`, at `@MscRVO@4`; cut):
 | `sN=L<tuple>` | a CODEADDR leaf (kind 4) whose symbol's +0x33 is a LABEL tuple: branch target, jump-table `_data` entry. The value is the tuple address an `L` line prints | CONFIRMED: `TupMakeBranch` builds the leaf from `label+0x24`, `TupMakeLabel` 10bf4bc2 stores the back pointer |
 | `sN=<name>` | any other CODEADDR leaf: the symbol's name pointer at sym+4 (these leaves hold the front-end symbol, so the name is at `[sym+4]`, not `[[sym+0]+4]`). Call and tail-jump targets, `&f`, `__ehhandler$f` | CONFIRMED (trace) |
 | `sN=&` / `dN=&` | the operand is a DATAADDR (kind 3) or EA (kind 5) leaf: the address of what is printed. Without the note the same text is the value (kind 2 SYM, kind 6 INDIR) | CONFIRMED (trace: `int *p = &x` is `_p <- _x ; s0=&`, `h(y)` for an array `y` is `OPARG <- _y ; s0=&`, every `lea`) |
-| `sN=1.5` | FCONST leaf (kind 9): the 80-bit x87 value at leaf +0x18 (13.10: +0x16, `set fcoff`), converted to a double by the DLL (`%.17g`). c2il.py shortens it to the shortest text that reads back the same, and adds `(0.1f)` when the value is exactly that float (a float literal used in double arithmetic) | CONFIRMED: `TupMakeFloatConst` 10bf1dc9 copies 3 dwords; 1.5, 0.1, 2.0 and 0.1f print right (`ilx_ops.cpp` f1, f2) |
+| `sN=1.5` | FCONST leaf (kind 9): the 80-bit x87 value at leaf +0x18 (13.10: +0x16, `set fcoff`), converted to a double by the DLL (`%.17g`). `il` shortens it to the shortest text that reads back the same, and adds `(0.1f)` when the value is exactly that float (a float literal used in double arithmetic) | CONFIRMED: `TupMakeFloatConst` 10bf1dc9 copies 3 dwords; 1.5, 0.1, 2.0 and 0.1f print right (`ilx_ops.cpp` f1, f2) |
 | `intrin=159` | u16 at tuple +0x30 of `OPINTRINSIC` (159 `_rotl`, 167 `strlen` seen) | CONFIRMED (storage: il_tuple.md §6.3; the two numbers: trace) |
 | `default=L<tuple> cases=N` and `C <switch> <low> <high> L<tuple>` | SWITCH +0x30 default LABEL tuple, +0x34 list of CASE nodes {+0xc low, +0x10 high, +0x14 LABEL tuple}; values are in the selector's units after the reader's normalisation (`case 1:` with a preceding `OPSUB t,1` prints 0) | CONFIRMED: `TupMakeCaseListNext` 10bf2350; `case 2: case 3:` prints one line `1 2`, which settles that +0xc/+0x10 is a range and not a 64-bit value (`ilx_cc.c` c3) |
 | `L <tuple> $out` | LABEL tuple (+0x24 symbol) with the symbol's name when it has one: user labels, `__catch$f$0`, `__unwindfunclet$f$2` | CONFIRMED (trace) |
@@ -562,7 +562,7 @@ uv run tools/c2trace.py loopheads tu.cpp --func F --orig orig.s -- ...          
 uv run tools/c2trace.py loopheads tu.cpp --func F --orig orig.s --search [--line N] -- ... # loop spellings
 ```
 
-tools/c2loops.py. Probes every write of the loop-head flag (label symbol +0x43 & 4; 13.10 +0x3f): LgFindLoops,
+tools/c2loops.py (the compiles), `tools/c2rs/crates/trace/src/loops.rs` (the sites, the report). Probes every write of the loop-head flag (label symbol +0x43 & 4; 13.10 +0x3f): LgFindLoops,
 LurUnrollModuloDoLoop, the label coalescers, FgInsertAirlockBlock, LoptRemoveEmptyLoop, TupRemoveLabel of a
 flagged label, plus AlignmentWins (o, label, answer) and the dop2 phases as markers. Per label of the listing:
 offset, back-edge target, flag, its history (with the labels the flag went to: an airlock's label deleted with
@@ -2141,7 +2141,15 @@ file cl read (`/showIncludes`) is unchanged, `<..>` headers included. IL dumps s
 compile: c2 starts with an unused heap. Not used with precompiled headers, /Zi /ZI /Z7, /GL, or a compile server.
 `C2_FECACHE=0` turns it off. c2force's `--cheap auto` therefore uses the full unit wherever this applies.
 
-## Rust: the trace reader (`c2scope_py.split`, `c2scope trace regs`)
+## Rust: the trace reader (`c2scope_py.split`, `c2scope trace ..`)
+
+`il`, `merges` and `loopheads` are Rust as a whole, but for the compile: `c2scope trace il|merges|loopheads LOG ..` reads a kept
+log (options: `tools/c2rs/crates/trace/src/flowcmd.rs`). `il.rs` there is the model of c2's IL to build on: every line of a
+dump is a `Line` (block, label, marker, instruction, case ..), an instruction has typed operands (`Leaf`: register, allocated
+value, symbol, constant, memory ..) and notes, and prints back as the DLL wrote it. `--grep` and `--count` take Rust's regex
+syntax. Differences from the Python they replaced (2026-12-31): `merges` finds a branch's target on 19.38 x64 too, where the dump
+prints it as the operand (before: `nothing but a label before the jmp's target LNone`); two destinations at other displacements
+of one base are different ones; `loopheads --search` does not respell the function itself as a helper of its own line.
 
 With tools/c2rs built (tools/c2rs/README.md), two pieces of the log reading run in Rust (crate `trace`);
 `C2SCOPE_PY=1`, or a checkout without the build, keeps the Python code. The output is the same.

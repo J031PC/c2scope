@@ -767,7 +767,7 @@ after the removal or the epilogue copied, not decidable from addresses). Verdict
 instruction, 250 register, 194 other jump / start, 2 call target. Offline: `merges --from DIR/c2trace.log` reports
 a kept log (`tests/data/merges17/tailmerge.log`, run_tests x64_merges_tests).
 
-**`c2trace.py merges SRC --func F -- FLAGS`** (also `il --merges`; tools/c2merges.py) hooks the functions above
+**`c2trace.py merges SRC --func F -- FLAGS`** (also `il --merges`; tools/c2merges.py, crates/trace merges.rs) hooks the functions above
 plus the two probes and prints, per `FgDoLateFlowOptsOnce` iteration of the mode-2 run, every tail pair with
 its two jumps (tuple, source line offset, listing offset or `gone`), the number of matched instructions, the
 verdict (`merged`, or `stop:` call target / register / operand / instruction / same text / other jump /

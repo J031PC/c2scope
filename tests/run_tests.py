@@ -7083,7 +7083,7 @@ def symkeys17_rs_tests():
     readers, c2force; and `c2scope rasim`."""
     rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
     if not os.path.exists(rs):
-        skip("symkeys, opsites, trace, c2force: saved answers; rasim (5 checks)", "tools/c2rs not built")
+        skip("symkeys, opsites, trace, c2force: saved answers; rasim (6 checks)", "tools/c2rs not built")
         return
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "symkeys_saved.py")], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"^symkeys_saved: (\d+) of (\d+) the same", r.stdout, re.M)
@@ -7099,6 +7099,12 @@ def symkeys17_rs_tests():
         print(r.stdout[-3000:], r.stderr[-2000:])
     check("trace logs: the saved values, regs snapshots and symkeys exports (tests/trace_saved.py; every build's logs)",
           (m.group(1) == m.group(2) and int(m.group(2)) >= 10) if m else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "il_saved.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^il_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    if VERBOSE or not m or m.group(1) != m.group(2):
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("il, merges, loopheads: the saved reports on every build's logs (tests/il_saved.py)",
+          (m.group(1) == m.group(2) and int(m.group(2)) > 200) if m else None, True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "c2force_saved.py")], capture_output=True, text=True,
                        cwd=HERE)
     m = re.search(r"^c2force_saved: (\d+) of (\d+) the same", r.stdout, re.M)
