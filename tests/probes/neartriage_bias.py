@@ -89,3 +89,27 @@ def neartriage_next_build_tests():
 
 
 neartriage_next_build_tests()
+
+
+def neartriage_member_site_tests():
+    # another member at paired sites (tests/data/neartriage_counts/member_*.s, written by hand)
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    nt = os.path.join(HERE, "tools", "neartriage.py")
+    r = subprocess.run([sys.executable, nt, os.path.join(D, "member_orig.s"), os.path.join(D, "member_draft.s"), "-v"],
+                       capture_output=True, text=True, cwd=HERE).stdout
+    check("neartriage: paired instructions through one pointer with another displacement are a `values` line with both "
+          "addresses and both operands, also when the opcode differs (movsx / movzx)",
+          ("values (member): another member at 2 paired site(s), original / draft: 0x401003 `movsx word ptr [esi+0x2bc]` / 0x3 "
+           "`movzx word ptr [esi+0x2b4]`; 0x401016 `dword ptr [esi+0x2c0]` / 0x16 `dword ptr [esi+0x2b8]`" in r,
+           "usually a wrong field in the source" in r), (True, True))
+    r2 = subprocess.run([sys.executable, nt, os.path.join(D, "swap_orig.s"), os.path.join(D, "swap_draft.s"), "-v"],
+                        capture_output=True, text=True, cwd=HERE).stdout
+    r3 = subprocess.run([sys.executable, nt, os.path.join(D, "fold_orig.s"), os.path.join(D, "fold_draft.s"), "-v"],
+                        capture_output=True, text=True, cwd=HERE).stdout
+    check("neartriage: no `another member` line for exchanged base / index, nor for frame slots against registers",
+          ("another member" in r2, "another member" in r3), (False, False))
+
+
+neartriage_member_site_tests()

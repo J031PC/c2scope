@@ -276,6 +276,12 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   at least twice more often. That side's source reads the member at each use (`p->n` written out, an accessor, a
   store or call between two reads), the other's keeps a local: docs/c2/loadcse.md says which reads c2 reuses and
   which it reloads.
+- `values (member): another member at 2 paired site(s), original / draft: 0x401003 \`movsx word ptr [esi+0x2bc]\` /
+  0x3 \`movzx word ptr [esi+0x2b4]\`; ..` (a detail line of the row, the first one): paired instructions through one
+  non-frame pointer whose displacement differs and nothing else about the address, with both addresses; also one
+  unmatched instruction on each side of the same gap with opcodes of one family (`movsx` / `movzx`). It is usually a
+  wrong field in the source, so read it before any motion or register class. A biased pointer (reported on its own)
+  and an exchanged base / index are not counted.
 - `the draft has N more store(s) to frame slots and M more load(s) from them`: moves (`mov`, `movss`, `movaps`,
   `fstp`, `fld` ..) to and from `[esp+..]` / `[ebp-..]`. A value stored and read back is an object on that side (a
   class temporary, a by-value argument or result, a local whose address is taken) where the other side has a scalar

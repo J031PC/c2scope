@@ -342,6 +342,20 @@ def align(A, B, coarse=False):
 
 # ---- one aligned pair ----
 
+def member_tag(a, b, fr_a, fr_b):
+    """[("member", (original operand, draft operand))] when the two paired instructions read or write through one
+    non-frame register with another displacement and nothing else about the address differs: another member."""
+    if len(a.ops) != len(b.ops):
+        return []
+    for x, y in zip(a.ops, b.ops):
+        if x.kind == "m" and y.kind == "m" and x.disp != y.disp and len(x.regs) == len(y.regs) and x.regs and \
+                [r.split("*")[1:] for r in x.regs] == [r.split("*")[1:] for r in y.regs] and \
+                not is_frame(x, fr_a) and not is_frame(y, fr_b) and \
+                all(fam(r.split("*")[0]) != "sp" for r in x.regs + y.regs):
+            return [("member", (x.text, y.text))]
+    return []
+
+
 def pair_diff(a, b, A, B, fr_a, fr_b):
     """[(tag, detail)] for one aligned pair: what differs between the two instructions."""
     if a.key == b.key:
@@ -358,7 +372,7 @@ def pair_diff(a, b, A, B, fr_a, fr_b):
         elif X87_REV.get(a.mn) == b.mn:
             return [("x87-reverse", "%s/%s" % (a.mn, b.mn))]
         else:
-            return [("choice", "%s/%s" % (a.mn, b.mn))]
+            return [("choice", "%s/%s" % (a.mn, b.mn))] + member_tag(a, b, fr_a, fr_b)
     oa, ob = a.ops, b.ops
     if len(oa) != len(ob):
         return [("choice", "%s operands" % a.mn)]
@@ -396,6 +410,7 @@ def pair_diff(a, b, A, B, fr_a, fr_b):
                     out.append(("slot", (x.disp, y.disp)))
                 else:
                     out.append(("value", "%s/%s" % (x.disp or "0", y.disp or "0")))
+                    out += member_tag(a, b, fr_a, fr_b)
             if x.size != y.size:
                 out.append(("value", "operand size"))
         elif x.kind == "i" and y.kind == "i":
@@ -981,7 +996,7 @@ def classify(A, B):
     # eax; mov [esp+12], ecx` issued the other way round) pair up position by position; their exact keys are the
     # same multiset on both sides
     cross = collections.defaultdict(list)
-    vpairs = []
+    vpairs, members, crossed = [], [], set()
     allsubs = collections.Counter(d for tg in tags for t, d in tg if t == "reg")
     k = 0
     while k < len(pairs):
@@ -1101,6 +1116,8 @@ def classify(A, B):
                 comp["values"] += 1
                 if len(det["values"]) < 4:
                     det["values"].append("%s %s" % (a.mn, d))
+            elif t == "member":
+                members.append((k, a.va, b.va, a.mn, b.mn) + tuple(d))
             elif t == "choice":
                 comp["count"] += 1
                 det["count"].append("instruction choice %s" % d)
@@ -1139,6 +1156,7 @@ def classify(A, B):
             if mate is None:
                 continue
             done.update((k, mate))
+            crossed.update((k, mate))
             arith = {A[pairs[q][0]].mn for q in (k, mate)} & COMMUTATIVE
             c = "operand-order" if arith or {A[pairs[q][0]].mn for q in (k, mate)} & {"fld", "fild"} else "issue-order"
             comp["values"] -= 2
@@ -1147,6 +1165,41 @@ def classify(A, B):
         if comp.get("values", 0) <= 0:
             comp.pop("values", None)
             det.pop("values", None)
+    # another member at a paired site: usually a wrong field in the source. A line of its own, first in `values`
+    members = [m for m in members if m[0] not in crossed]
+    try:                                # one unmatched instruction on each side of the same gap (movsx / movzx)
+        nxt_a, nxt_b = {}, {}
+        pa_, pb_ = sorted(i for i, _ in pairs), sorted(j for _, j in pairs)
+        b_of = dict(pairs)
+        gap = collections.defaultdict(lambda: ([], []))
+        for i in miss:
+            q = bisect.bisect_left(pa_, i)
+            gap[b_of[pa_[q]] if q < len(pa_) else -1][0].append(i)
+        for j in extra:
+            q = bisect.bisect_left(pb_, j)
+            gap[pb_[q] if q < len(pb_) else -1][1].append(j)
+        for ia_, jb_ in gap.values():
+            if len(ia_) == 1 and len(jb_) == 1 and A[ia_[0]].mn[:3] == B[jb_[0]].mn[:3]:
+                x_, y_ = A[ia_[0]], B[jb_[0]]
+                for _t, d in member_tag(x_, y_, A.frame_reg, B.frame_reg):
+                    members.append((-1, x_.va, y_.va, x_.mn, y_.mn) + tuple(d))
+    except Exception:
+        pass
+    members.sort(key=lambda m: (m[1] is None, m[1] or 0))
+    if members:
+        h = lambda v: "0x%x" % v if v is not None else "?"
+        hx = lambda t: re.sub(r"(?<![\w.])(\d{2,})(?![\w.])", lambda m_: hex(int(m_.group(1))), t)
+        members = [m[:5] + (hx(m[5]), hx(m[6])) for m in members]
+        other = sum(1 for m in members if m[3] != m[4] and m[0] >= 0)
+        comp["values"] = comp.get("values", 0) + other        # (a pair with another opcode was counted `count` only)
+        member_line = ("another member at %d paired site(s), original / draft: %s%s. The same instruction "
+                             "through the same pointer with another displacement is usually a wrong field in the "
+                             "source (the neighbouring member, a struct laid out 4 or 8 bytes off from there on); "
+                             "check these before any motion or register difference" % (
+                                 len(members), "; ".join("%s `%s%s` / %s `%s%s`" % (
+                                     h(m[1]), m[3] + " " if m[3] != m[4] else "", m[5], h(m[2]),
+                                     m[4] + " " if m[3] != m[4] else "", m[6]) for m in members[:6]),
+                                 "; .. (%d more)" % (len(members) - 6) if len(members) > 6 else ""))
     # a frame size difference moves every slot above it: one cause
     if comp.get("frame-size") and comp.get("slots"):
         det["frame-size"].append("%d slot displacement(s) differ with it" % comp.pop("slots"))
@@ -1210,6 +1263,8 @@ def classify(A, B):
     elif cls == "values" and bias_n and comp["values"] == bias_n:
         res["sub"] = "biased-pointer"
     res["detail"] = ["%s: %s" % (c, "; ".join(det[c][:4])) for c in ORDER if comp.get(c) and det.get(c)]
+    if members:                         # a line of its own, before the classes' lines
+        res["detail"].insert(0, "values (member): " + member_line)
     return res
 
 
