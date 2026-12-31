@@ -941,6 +941,53 @@ def flow_search_cases():
     return n, bad
 
 
+def cascade_cases():
+    """scratch_cascade (its rounds in search.rs) against scratch_cascade_py, with made-up picks per compile."""
+    import hashlib, random
+    R = random.Random(9)
+    n = bad = 0
+    saved = {k: getattr(C, k) for k in ("scratch_picks", "pick_names", "out_of_time", "skip_for_budget")}
+    h = lambda *x: int(hashlib.md5(repr(x).encode()).hexdigest()[:8], 16)  # noqa: E731
+    try:
+        C.pick_names = lambda pk: {p["n"]: p["nm"] for p, _r, _w in pk if p.get("nm")}
+        for case in range(800):
+            seed = R.randint(0, 10 ** 9)
+            regs = ["eax", "ecx", "edx", None]
+            picks0 = [({"n": k, "nm": "t%d" % (k % 6) if R.random() < 0.9 else None, "reg": R.choice(regs)}, R.choice(regs + ["esp"]), "w")
+                      for k in R.sample(range(40), R.randint(0, 10))]
+            cdirs = [("_f", "t%d" % k, "eax") for k in R.sample(range(6), R.randint(0, 3))]
+            calls, clock = [], [0, R.choice([10 ** 9] * 3 + [R.randint(0, 3)])]
+
+            def scratch_picks(src, cl, keep, fname, asm_vs, lines):
+                calls.append((os.path.basename(keep), tuple(lines)))
+                return [({"n": p["n"], "nm": p.get("nm"), "reg": R2.choice(regs)}, r, w) for p, r, w in picks0
+                        for R2 in [random.Random(h(seed, tuple(lines), p["n"]))]]
+
+            def out_of_time():
+                clock[0] += 1
+                return clock[0] > clock[1]
+            C.scratch_picks, C.out_of_time = scratch_picks, out_of_time
+            rounds = R.choice([None, 1, 2, 5])
+            res = []
+            for py in (True, False):
+                del calls[:]
+                clock[0] = 0
+                said, skipped = [], []
+                C.skip_for_budget = skipped.append
+                out = (C.scratch_cascade_py if py else C.scratch_cascade)("s.c", [], "keep", "_f", "o.s", ["reg _f a esi"], list(cdirs), list(picks0),
+                                                                          say=said.append, rounds=rounds)
+                res.append(repr((out, said, skipped, list(calls))))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 2:
+                    print("DIFF scratch_cascade case %d\n  py %s\n  rs %s" % (case, res[0][:2000], res[1][:2000]))
+    finally:
+        for k, v in saved.items():
+            setattr(C, k, v)
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -1075,6 +1122,8 @@ def main():
         mn, mbad = pair_stage_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = flow_search_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = cascade_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

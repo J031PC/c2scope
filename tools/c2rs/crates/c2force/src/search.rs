@@ -681,3 +681,45 @@ pub fn flow_search<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<V
     }
     Ok(json!({"cur": cur}))
 }
+
+/// scratch_cascade's loop (c2force.py): each round compiles with the scratch lines so far and re-pins the earliest
+/// pick that stock c2 had right and the forced lines moved, until none moved, `rounds` compiles (the last re-pins
+/// every moved pick) or the budget. `call` asks Python: picks ({round, added} -> [[n, name, reg | null]]: the named
+/// picks of that compile), out_of_time, skip (the round left out for the budget), say.
+/// IN {fname, good: [[name, reg]], have: [name], rounds} -> {added: [[fname, name, reg]]}
+pub fn scratch_cascade<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    let fname = inp["fname"].as_str().unwrap_or("");
+    let good: Vec<(&str, &str)> = inp["good"].as_array().map(|a| a.iter().map(|x| (x[0].as_str().unwrap_or(""), x[1].as_str().unwrap_or(""))).collect()).unwrap_or_default();
+    let have0: Vec<&str> = inp["have"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect()).unwrap_or_default();
+    let rounds = inp["rounds"].as_u64().unwrap_or(0) as usize;
+    let mut added: Vec<(String, String)> = vec![];
+    for k in 0..rounds {
+        if call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) {
+            call("skip", json!(format!("the scratch cascade check (round {})", k + 1)))?;
+            break;
+        }
+        let pk = call("picks", json!({"round": k + 1, "added": added.iter().map(|(n, r)| json!([fname, n, r])).collect::<Vec<_>>()}))?;
+        let mut moved: Vec<(i64, String, Option<String>, String)> = vec![];
+        for p in pk.as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+            let (n, nm, reg) = (p[0].as_i64().unwrap_or(0), p[1].as_str().unwrap_or(""), p[2].as_str());
+            let Some((_, g)) = good.iter().find(|(x, _)| *x == nm) else { continue };
+            if have0.contains(&nm) || added.iter().any(|(x, _)| x == nm) || reg == Some(*g) {
+                continue;
+            }
+            moved.push((n, nm.to_string(), reg.map(|x| x.to_string()), g.to_string()));
+        }
+        moved.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        if moved.is_empty() {
+            if !added.is_empty() {
+                call("say", json!(format!("# scratch cascade: a fixed point after {} forced compile(s): no pick stock had right moved", k + 1)))?;
+            }
+            break;
+        }
+        let take = if k == rounds - 1 { moved.len() } else { 1 };
+        for (n, nm, now, g) in moved.into_iter().take(take) {
+            call("say", json!(format!("#   scratch {} {} {}   (re-pinned: pick {}, stock {} = the original's, {} once the lines before it are forced: they move the rotation cursor)", fname, nm, g, n, g, now.unwrap_or_else(|| "None".to_string()))))?;
+            added.push((nm, g));
+        }
+    }
+    Ok(json!({"added": added.iter().map(|(n, r)| json!([fname, n, r])).collect::<Vec<_>>()}))
+}

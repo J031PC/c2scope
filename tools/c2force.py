@@ -7097,6 +7097,38 @@ CASCADE_ROUNDS = 6      # scratch_cascade: forced compiles at most (each re-pins
 
 
 def scratch_cascade(src, cl, keep, fname, asm_vs, other, cdirs, picks0, say=print, rounds=None):
+    """scratch_cascade_py's rounds, run by search.rs (scratch_cascade); each round's compile and its picks are asked
+    back here."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force_scratch_cascade") or os.environ.get("C2SCOPE_PY"):
+        return scratch_cascade_py(src, cl, keep, fname, asm_vs, other, cdirs, picks0, say, rounds)
+    rounds = CASCADE_ROUNDS if rounds is None else rounds
+    names0 = pick_names(picks0)
+    good = {}
+    for p, r, _w in picks0:
+        nm = names0.get(p["n"])
+        if nm and r and p.get("reg") == r and r in REGS[:8] and r != "esp":
+            good.setdefault(nm, r)
+    if not good or not cdirs:
+        return []
+
+    def call(q, arg):
+        arg = json.loads(arg)
+        if q == "picks":
+            pk = scratch_picks(src, cl, os.path.join(keep, "cascade%d" % arg["round"]), fname, asm_vs,
+                               list(other) + ["scratch %s %s %s" % tuple(d) for d in list(cdirs) + arg["added"]])
+            names = pick_names(pk)
+            return json.dumps([[p["n"], names[p["n"]], p.get("reg")] for p, _r, _w in pk if p["n"] in names])
+        if q == "out_of_time":
+            return json.dumps(bool(out_of_time()))
+        (skip_for_budget if q == "skip" else say)(arg)
+        return "null"
+    r = json.loads(m.c2force_scratch_cascade(json.dumps({"fname": fname, "good": list(good.items()),
+                                                         "have": sorted({d[1] for d in cdirs}), "rounds": rounds}), call))
+    return [tuple(x) for x in r["added"]]
+
+
+def scratch_cascade_py(src, cl, keep, fname, asm_vs, other, cdirs, picks0, say=print, rounds=None):
     """The rotation cascade (spore-decomp 0x0083f790, 0x007d4730): a forced scratch pick moves RegAssign's cursor
     (_NextIntPos) as a rotation pick of its register would, so a later pick that stock c2 already had equal to the
     original's can take another register once the earlier lines are forced. picks0: scratch_picks on the compile the
