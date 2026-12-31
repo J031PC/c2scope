@@ -36,5 +36,12 @@ def ssecls_tests():
           (has("w3", "movss", "mov", "mov"), c("w3", "sub") == 1, c("w3", "mov") - c("w3b", "mov"), c("w3b", "sub")),
           (True, True, 6, 0))
 
+    body = lambda f: rule_proc(asm, "?%s@@" % f)
+    check("ssecls 4: a multiply by zero is not folded under /fp:fast: by a global it reads the global, by the literal "
+          "0.0f the zero is made with xorps (a static const: the constant in memory); x + 0.0f and x * 1.0f fold",
+          ((c("zg", "mulss"), "g_zero" in body("zg"), c("zg", "xorps")), (c("zl", "mulss"), c("zl", "xorps")),
+           (c("zs", "mulss"), "__real@00000000" in body("zs")), (c("zf", "mulss|addss|fmul\\w*|fadd\\w*"),)),
+          ((2, True, 0), (2, 1), (1, True), (0,)))
+
 
 ssecls_tests()

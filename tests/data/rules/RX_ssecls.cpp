@@ -23,3 +23,10 @@ inline F1c operator/(F1c a, F1c b) { return F1c(a.v / b.v); }
 float w1d(const float* a, float* o) { F1c s(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]); F1c inv = F1c(1.0f) / SqrtC(s); o[0] = a[0] * inv.v; o[1] = a[1] * inv.v; return inv.v; }
 float w2c(const V3* p, float k) { V3 t(p->x * k, p->y * k, p->z * k); return takeV(t); }
 float w2d(const V3* p, const V3* q) { V3 t(p->x + q->x, p->y, p->z); return takeV(t) + takeV(*q); }
+// rule 4: a multiply by zero under /fp:fast
+float g_zero = 0.0f;
+static const float s_zero = 0.0f;
+void zg(float* o, const float* a) { o[0] = a[0] + a[1] * g_zero; o[1] = a[1] + a[2] * g_zero; }
+void zl(float* o, const float* a) { o[0] = a[0] + a[1] * 0.0f; o[1] = a[1] + a[2] * 0.0f; }
+void zs(float* o, const float* a) { o[0] = a[0] + a[1] * s_zero; }
+void zf(float* o, const float* a) { o[0] = a[0] + 0.0f; o[1] = a[1] * 1.0f; }
