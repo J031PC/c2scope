@@ -140,6 +140,16 @@ Mount & Blade (cl 13.10.3077, `src/game/agent/agent_logic.cpp`, the full unit: 4
   against what the code stores there.
 - Derived pair wants are as good as the alignment; on big functions many are noise. Name the few that matter.
 
+- **Sharing as a whole (a frame much larger or smaller than the original's, `levers ... none`).** The levers move one
+  element's scope, uses or size. Whether the class temporaries of a function share at all is decided by where they
+  stand, which no lever here tries: written in the function's own body each has a slot of its own; inside an inline
+  function, as a named block local or bound to a named reference in a block they share; and on cl 14.00 / 15.00 one
+  access to a volatile object anywhere gives every address-taken local its own slot (docs/c2/slots.md 1a, measured
+  by `tests/probes/slotshare.py`). A draft whose frame is too large by its inline temporaries (`frame=644` wanted, 744
+  modelled) has them at function scope or has such a volatile access where the original had neither; one too small
+  has them in helpers the original did not have. `neartriage.py` prints `slot sharing is off in ...` for the large
+  case; slotwant does not derive it.
+
 ## From wants to c2force (`--emit-c2force FILE`)
 
 When the wants are right and no source lever is found (the elements are compiler temporaries, or the model's edit is a
