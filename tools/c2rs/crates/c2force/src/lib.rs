@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "hookmore" => hookmore::answer(&inp).map(|v| v.to_string()),
         "branchscan" => branch_scan(&inp).map(|v| v.to_string()),
         "frameshape" => frame_shape(&inp).map(|v| v.to_string()),
         "shrinkshape" => shrink_shape(&inp).map(|v| v.to_string()),
@@ -327,7 +328,7 @@ fn orig_rows64(text: &str) -> Result<serde_json::Value, String> {
 }
 
 /// A PE file as pefile's get_memory_mapped_image gives it: (image base, the mapped bytes, .text's rva range).
-fn pe_image(path: &str) -> Result<(u64, Vec<u8>, usize, usize), String> {
+pub(crate) fn pe_image(path: &str) -> Result<(u64, Vec<u8>, usize, usize), String> {
     let d = std::fs::read(path).map_err(|e| format!("{}: {}", path, e))?;
     let u16at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or("short PE file".to_string());
     let u32at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or("short PE file".to_string());
@@ -409,7 +410,7 @@ fn hookchk(path: &str, at: u64) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!(probs))
 }
 
-fn decode32(img: &[u8], base: u64, lo: u64, hi: u64) -> Vec<iced_x86::Instruction> {
+pub(crate) fn decode32(img: &[u8], base: u64, lo: u64, hi: u64) -> Vec<iced_x86::Instruction> {
     use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
     let (a, b) = (lo.saturating_sub(base) as usize, (hi.saturating_sub(base) as usize).min(img.len()));
     let mut out = vec![];
@@ -969,3 +970,5 @@ fn branch_scan(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     }
     Ok(serde_json::json!(out))
 }
+
+mod hookmore;

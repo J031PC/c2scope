@@ -7754,6 +7754,9 @@ def fpreg_color_shape(fp, sp, at, md, img, base, lo, hi):
     return probs
 
 
+_HOOKMORE_ALTER = None                           # tests: a function that alters the points
+
+
 def hookchk_more(build):
     """The same offline check for the slot and schedule decision points (T32 M2, M4) a build's table has: >= 5 bytes
     of whole instructions at each `at`, no rel8 / rel32 branch or call anywhere in .text into the displaced bytes,
@@ -7827,6 +7830,8 @@ def hookchk_more(build):
             os.environ.pop("C2_BUILD", None)
         else:
             os.environ["C2_BUILD"] = old
+    if _HOOKMORE_ALTER:
+        pts = _HOOKMORE_ALTER(pts)
     pe = pefile.PE(path, fast_load=True)
     base = pe.OPTIONAL_HEADER.ImageBase
     img = pe.get_memory_mapped_image()
@@ -7834,7 +7839,17 @@ def hookchk_more(build):
     text = next(x for x in pe.sections if x.Name.rstrip(b"\0") == b".text")
     lo, hi = text.VirtualAddress, text.VirtualAddress + text.Misc_VirtualSize
     probs, spans = [], []
-    for kind, fp in pts.items():
+    m = sys.modules.get("c2scope_py")
+    rs = None
+    if m is not None and hasattr(m, "c2force") and not os.environ.get("C2SCOPE_PY"):
+        try:                                # the loop below in Rust (hookmore.rs); an error there: the Python loop
+            rs = json.loads(m.c2force("hookmore", json.dumps({
+                "path": path, "pts": list(pts.items()), "flow_entry": FLOW_ENTRY,
+                "q": locals().get("q")})))
+            probs, spans = rs["probs"], [tuple(x) for x in rs["spans"]]
+        except (TypeError, ValueError, KeyError):
+            rs = None
+    for kind, fp in (pts.items() if rs is None else ()):
         if not fp:
             continue
         at = int(fp["at"], 16)

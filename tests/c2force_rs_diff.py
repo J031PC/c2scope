@@ -1700,6 +1700,66 @@ def branch_scan_cases():
     return n, bad
 
 
+def hookmore_cases():
+    """hookmore.rs against the Python loop of hookchk_more: each build's points as they are, and with one point
+    moved or one of its fields changed."""
+    import copy, random
+    if sys.modules.get("c2scope_py") is None:
+        return 0, 0
+    R = random.Random(83)
+    n = bad = 0
+
+    def run(build, py):
+        old = os.environ.get("C2SCOPE_PY")
+        if py:
+            os.environ["C2SCOPE_PY"] = "1"
+        try:
+            return sorted(C.hookchk_more(build))
+        except Exception as e:
+            return "raised %s" % type(e).__name__
+        finally:
+            if py and old is None:
+                os.environ.pop("C2SCOPE_PY", None)
+
+    for build in ("14.00", "15.00", "13.10.3077", "13.10.3052", "17.00", "17.00-x86", "13.00.9466", "12.00.8966"):
+        try:
+            C.hookchk_more(build)
+        except Exception:
+            continue
+        for case in range(13):
+            def alter(pts, case=case, seed=R.random()):
+                r = random.Random(seed)
+                pts = copy.deepcopy(pts)
+                ks = [k for k, v in pts.items() if v]
+                if not case or not ks:
+                    return pts
+                k = r.choice(ks)
+                fp = pts[k]
+                f = r.choice([x for x, v in fp.items() if isinstance(v, str)] or ["at"])
+                try:
+                    v = int(fp[f], 16)
+                except ValueError:
+                    fp[f] = r.choice(["eax", "esi", "ebx", "s2"])
+                    return pts
+                if f == "at" and r.random() < 0.4:
+                    v = int(pts[r.choice(ks)]["at"], 16)
+                else:
+                    v += r.choice([-8, -5, -3, -2, -1, 1, 2, 3, 4, 7, 16])
+                fp[f] = "%x" % v
+                return pts
+            C._HOOKMORE_ALTER = alter
+            try:
+                a, b = run(build, True), run(build, False)
+            finally:
+                C._HOOKMORE_ALTER = None
+            n += 1
+            if a != b:
+                bad += 1
+                if bad <= 4:
+                    print("DIFF hookmore %s case %d\n  py %r\n  rs %r" % (build, case, a, b))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1916,6 +1976,8 @@ def main():
         mn, mbad = frame_shape_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = branch_scan_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = hookmore_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0
