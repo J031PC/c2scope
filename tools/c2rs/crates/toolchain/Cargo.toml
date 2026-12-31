@@ -1,0 +1,17 @@
+[package]
+name = "toolchain"
+version.workspace = true
+edition.workspace = true
+description = "Compiles, traced and plain: the build tables, c2.dll's image, cl under Wine or on Windows, the caches, composed units, c2trace.dll's configuration"
+
+[dependencies]
+c2core.workspace = true
+trace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
+iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info", "intel"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

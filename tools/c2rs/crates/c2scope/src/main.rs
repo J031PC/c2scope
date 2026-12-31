@@ -16,6 +16,8 @@
 //!   c2scope opsites IN.json|-  operand orders read off the original's code: tools/opsites.py's analysis, report and
 //!                             --site specs, as JSON (crates/opsites; docs/c2/symkeys.md section 13)
 //!   c2scope neartriage ..     the class of a near miss between two listings: tools/neartriage.py (crates/neartriage)
+//!   c2scope c2trace [-H HOOK].. SRC [-- CL_ARG..]   a traced compile and its log (tools/c2trace.py without a
+//!                             subcommand); also msvc, ccache, unitcompose: tools/NAME.py (crates/toolchain)
 //!   c2scope metrics lev A B   Levenshtein distance of two files' lines (x64metrics.lev; mostly used from Python)
 
 fn usage() -> ! {
@@ -44,6 +46,7 @@ fn main() {
         "opsites" => std::process::exit(opsites::run(args)),
         "c2force" => std::process::exit(c2force::run(args)),
         "neartriage" => std::process::exit(neartriage::run(args)),
+        "c2trace" | "msvc" | "ccache" | "unitcompose" => std::process::exit(toolchain::cli::main(&cmd, args)),
         "-h" | "--help" | "help" => usage(),
         _ => {
             eprintln!("c2scope: unknown command {:?}", cmd);

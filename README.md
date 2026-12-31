@@ -176,7 +176,8 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml
 
 You rarely call it directly: `symkeys.py`, `c2slots.py`, `slotwant.py`, `c2sched.py`, `c2sched_x64.py`, `schedwant.py`,
 `ncolsim.py`, `c2trace.py` and `x64metrics.py` run it. `c2force.py`, `opsites.py` and the scores of `tsweep.py` need it
-(they stop and say how to build it); the others still have slower Python code that gives the same output without it. What it changes is speed, mostly in searches: `symkeys whatif --batch` 25-34x faster,
+(they stop and say how to build it), and so does everything that compiles, traced or not (`msvc.py`, `c2trace.py`, the
+compile caches); the others still have slower Python code that gives the same output without it. What it changes is speed, mostly in searches: `symkeys whatif --batch` 25-34x faster,
 `levers` 15-65x (a 58-minute search takes 53 s), `schedwant --depth 2` up to 37x, reading a large trace about 4x.
 tools/c2rs/README.md lists what each crate covers.
 

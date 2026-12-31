@@ -121,15 +121,15 @@ only in the embedded obj path and the COFF timestamp. Traced compiles take about
    - Log lines are buffered (64 KiB) and written with WriteFile to `%C2TRACE_LOG%` when the buffer fills and at
      DLL_PROCESS_DETACH. CONFIRMED: when c2 dies with C1001 the log is still flushed, because cl exits normally.
    - Memory reads made by specs are wrapped in `__try/__except`, so a bad pointer logs `?` instead of crashing.
-3. **c2trace.py** resolves each hook's name to a VA (`work/index/c2.dll.csv` via tools/image.py) and uses capstone
-   to choose the displaced instructions. It refuses a hook if:
+3. **c2trace.py** (the Rust engine: tools/c2rs/crates/toolchain, hook.rs) resolves each hook's name to a VA (the build's
+   table and `work/index/c2.dll.csv`) and chooses the displaced instructions. It refuses a hook if:
    - fewer than 5 bytes are available before ret/int/indirect branch/loop/jecxz;
    - an instruction in the containing function branches into the displaced bytes;
    - the detour would run past the end of the function;
    - a probe is not on an instruction boundary.
 
-   It then writes the config, runs `msvc.py` with `VS8_ROOT=work/toolchain/vs2005-trace` and the C2TRACE_* env
-   vars (as Z:\ paths), and decodes the log.
+   It then writes the config (config.rs), runs cl of `work/toolchain/vs2005-trace` with the C2TRACE_* variables (as Z:\
+   paths; run.rs), and decodes the log. `c2scope c2trace ARGS` is the same program without Python.
 
 Raw log format (`--raw`): `E seq depth hook eax ecx edx ebx ebp esi edi esp | specs...` and
 `X seq depth hook eax edx | specs...`. `esp` is esp at the hooked instruction (at function entry, `[esp]` is the
@@ -2116,7 +2116,7 @@ without its `#include <windows.h>` and without any other preprocessor line. On F
 (clm_7bf5256f4270481bbc0b) the unit equals the hand-built `mk.sh` one byte for byte for all 12 candidates there, and a
 traced compile of c1.cpp gives the same listing as mk.sh's unit (pack flags, and with `-- /O2`) and the same
 `slots` report, its lines mapped back by 3. Other
-checkers are other adapters: a function in unitcompose.py that returns a spec.
+checkers are other adapters: a tools/NAME_adapter.py with PREFIX, OPTION and spec(DIR) (`unitcompose.py --help`).
 
 ## Compile cache (`tools/ccache.py`)
 
@@ -2140,6 +2140,20 @@ and x86, and both Xbox 360 compilers (tests/test_fecache.py); not tried on the V
 file cl read (`/showIncludes`) is unchanged, `<..>` headers included. IL dumps show other addresses than after a whole
 compile: c2 starts with an unused heap. Not used with precompiled headers, /Zi /ZI /Z7, /GL, or a compile server.
 `C2_FECACHE=0` turns it off. c2force's `--cheap auto` therefore uses the full unit wherever this applies.
+
+## Rust: the traced-compile runner (`tools/c2rs/crates/toolchain`)
+
+Everything between a tool's request and c2trace.dll's log runs in the engine: the build tables, c2.dll's image and index,
+hook texts, the c2force points a directive file needs, the trace config, both caches, compile clients, Wine, composed
+units. c2trace.py, msvc.py, ccache.py, fecache.py, image.py and unitcompose.py are its Python face (tools/engine.py loads
+it), so a compile needs the engine built. Python keeps the setup (`c2trace.py install`: the patch of c2.dll and the build
+of c2trace.dll; tools/c2build.py). A Rust tool makes a `TraceRequest`, gives it to `Tracer::run` and gets a
+`TraceOutput`.
+
+- Cache keys are the ones the Python had: entries from before 2026-12-31 still hit, on 13 builds.
+- tests/toolchain_saved.py holds the Python's answers from before: every tool's hooks, trace configs, relocation masks,
+  cache keys, units, toolchain directories, on 13 builds (it skips those not set up).
+- One difference: a trace never goes to the plain compile server of `msvc.py`, which makes no log.
 
 ## Rust: the trace reader (`c2scope_py.split`, `c2scope trace ..`)
 

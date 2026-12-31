@@ -9,6 +9,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | crate | builds | what |
 |---|---|---|
 | `crates/core` (package `c2core`: `core` is Rust's own crate name) | lib | shared: repository root, the build tables `tools/c2builds/*.json` (`--c2` / `C2_BUILD`, c2build.py's aliases), `--func` matching (c2trace.func_match), JSON input |
+| `crates/toolchain` | lib | the traced-compile runner behind tools/c2trace.py, msvc.py, ccache.py, fecache.py, image.py and unitcompose.py: build tables and toolchain paths, c2.dll's image and index, hooks, trace configs, compile and front-end caches, compile clients, Wine, composed units. `TraceRequest` -> `Tracer::run` -> `TraceOutput` (run.rs) |
 | `crates/rasim` | lib | the register-allocation simulator (docs/c2/tracer.md, regalloc.md), moved here unchanged |
 | `crates/symkeys` | lib | the symbol-key model of tools/symkeys.py: allocator replay, edits, OptHashNode weights, pass-2 sort prediction, `keys`, `whatif` (`--batch`), `levers` (`--var`, `--match`, `--site`), `compare` |
 | `crates/metrics` | lib | tools/x64metrics.py's hot loops: Levenshtein distance, difflib `SequenceMatcher(autojunk=False)` opcodes |
@@ -19,7 +20,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/inlinefind` | lib | tools/inlinefind.py: machine code as values, the image index, the search for inlined functions, the project library, the lists: `c2scope inlinefind index`, `lib`, `scan`, `find`, `leads`, `expanded` |
 | `crates/neartriage` | lib | tools/neartriage.py and neartriage_cases.py, the whole tool: listing / object / image readers, the verdict, --regions, --by-case, batch, perturb, listing: `c2scope neartriage`; the Python files start it and give other tools its functions through `c2scope neartriage api` |
 | `crates/c2scope` | bins `c2scope`, `rasim` | the command line |
-| `crates/pyext` (package `c2scope-py`) | cdylib `c2scope_py` | the in-process fast paths tools/x64metrics.py and tools/c2trace.py load (pyo3, abi3) |
+| `crates/pyext` (package `c2scope-py`) | cdylib `c2scope_py` | what the Python tools call in their own process (pyo3, abi3; loaded by tools/engine.py). `src/toolchain.rs`: its `Toolchain`, `Image` and unit map |
 
 ```sh
 tools/c2rs/target/release/c2scope rasim check SNAP              # = tools/c2rs/target/release/rasim check SNAP
@@ -29,10 +30,23 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
 
 ## How the Python tools use it
 
-`tools/neartriage.py` is only a start of the binary. Every tool that reads a trace log, `c2force.py`, `opsites.py`, `icount.py`'s alignment, `x64metrics.py` and `tsweep.py`'s
+`tools/neartriage.py` is only a start of the binary. Everything that compiles (tools/msvc.py, tools/c2trace.py), every tool that reads a trace log, `c2force.py`, `opsites.py`, `icount.py`'s alignment, `x64metrics.py` and `tsweep.py`'s
 scores (bdiff, rdiff, regdiff: every tool that ranks a variant) need the engine: without it they stop and say how to build it. The other tools below still have Python code of their own beside
 it, which runs when the engine is not built.
 
+- `tools/c2trace.py` (`run_trace`, `run_tool`, `parse_hook`, `force_hooks`, `write_cfg`, .. and the command without a
+  subcommand), `msvc.py`, `ccache.py`, `fecache.py`, `image.py` and `unitcompose.py` call `c2scope_py.Toolchain`
+  (crates/toolchain); `c2scope c2trace | msvc | ccache | unitcompose ARGS` are the same without Python. In Rust:
+
+  ```rust
+  let ws = Workspace::here()?;                      // the checkout, the environment, the build C2_BUILD names
+  let notes = Notes::default();                     // lines for the user; notes.print() writes them
+  let mut req = TraceRequest::new("t.cpp", &["@Lower@4=s1"], &["/TP"]);
+  req.func = FuncFilter::Named("C::f".into());
+  let got = Tracer::new(&ws, Runners::default(), &notes)?.run(&req)?;    // got.status, .output, .log, .hooks, .kept
+  ```
+  A tool replaced in Python by a callback (`c2trace.run_tool = f`) is passed on as `Runners`. tests/toolchain_saved.py
+  holds the answers of the Python this replaced; the cache keys are the same.
 - `tools/symkeys.py keys (--imm) | sites | events | tmps | whatif | levers | compare` run `c2scope symkeys` with the parsed arguments (a traced source is exported to a temporary file first; stdin and stdout are inherited, so
   `whatif --batch -` stays a persistent process that ends each answer with `## end`). The trace parser runs in the
   binary too: `symkeys.parse()` hands the log and the build's parameters (hook roles, the image's function table,

@@ -14,11 +14,11 @@ Windows runs the compilers directly; macOS and Linux run them under wine.
   4. gets c2.pdb: --pdb, or work/pdb/c2.pdb, or a download from the Microsoft public symbol server
      (https://msdl.microsoft.com/download/symbols/...; skipped with --no-download)
   5. builds work/index/c2.dll.csv (function names and addresses) from the PDB
-  6. creates this checkout's own wine prefix (work/toolchain/wineprefix) and runs cl in it (Windows: runs cl)
-  7. builds the traced toolchain work/toolchain/vs2005-trace: a copy of VC/Bin whose c2.dll gets a small entry-point
+  6. builds the Rust engine, c2scope and rasim (cargo build --release in tools/c2rs): the next steps run it
+  7. creates this checkout's own wine prefix (work/toolchain/wineprefix) and runs cl in it (Windows: runs cl)
+  8. builds the traced toolchain work/toolchain/vs2005-trace: a copy of VC/Bin whose c2.dll gets a small entry-point
      patch that loads c2trace.dll (built here with the toolchain's own cl); everything else is linked (a symlink;
      on Windows without the symlink right, a directory junction)
-  8. builds rasim and c2scope (cargo build --release in tools/c2rs)
   9. runs the regression tests (tests/run_tests.py)
 """
 import argparse, hashlib, os, shutil, subprocess, sys, urllib.request
@@ -170,8 +170,20 @@ def build_index():
     ok(r.stdout.strip().splitlines()[-1] if r.stdout.strip() else out)
 
 
+def build_rasim():
+    step(6, "the Rust engine (c2scope, rasim)")
+    if not shutil.which("cargo"):
+        ok("no cargo; keeping " + os.path.relpath(os.path.dirname(RASIM), HERE))
+        return
+    cmd = ["cargo", "build", "--release", "--quiet", "--manifest-path", os.path.join(HERE, "tools", "c2rs", "Cargo.toml")]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode or not os.path.isfile(ENGINE):
+        fail("cargo build failed:\n" + r.stderr[-1500:])
+    ok("%s, c2scope and rasim in %s" % (os.path.basename(ENGINE), os.path.relpath(os.path.dirname(RASIM), HERE)))
+
+
 def wine_prefix():
-    step(6, "cl.exe runs" if WINDOWS else "wine prefix work/toolchain/wineprefix (the first time takes a minute)")
+    step(7, "cl.exe runs" if WINDOWS else "wine prefix work/toolchain/wineprefix (the first time takes a minute)")
     import msvc
     msvc.ensure_wine(msvc.env())
     rc, out = msvc.run("cl", [], capture=True)
@@ -182,7 +194,7 @@ def wine_prefix():
 
 
 def traced_toolchain(vs):
-    step(7, "traced toolchain work/toolchain/vs2005-trace")
+    step(8, "traced toolchain work/toolchain/vs2005-trace")
     from c2build import tcpath   # the copy uses the canonical names; the source may be a lower-case unpack
     tr = os.path.join(TC, "vs2005-trace")
     binsrc, bindst = tcpath(vs, "VC", "Bin"), os.path.join(tr, "VC", "Bin")
@@ -203,18 +215,6 @@ def traced_toolchain(vs):
     if not patched:
         c2trace.install()
     ok("c2.dll patched, c2trace.dll built (the untraced toolchain is untouched)")
-
-
-def build_rasim():
-    step(8, "the Rust engine (c2scope, rasim)")
-    if not shutil.which("cargo"):
-        ok("no cargo; keeping " + os.path.relpath(os.path.dirname(RASIM), HERE))
-        return
-    cmd = ["cargo", "build", "--release", "--quiet", "--manifest-path", os.path.join(HERE, "tools", "c2rs", "Cargo.toml")]
-    r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode or not os.path.isfile(ENGINE):
-        fail("cargo build failed:\n" + r.stderr[-1500:])
-    ok("%s, c2scope and rasim in %s" % (os.path.basename(ENGINE), os.path.relpath(os.path.dirname(RASIM), HERE)))
 
 
 def tests():
@@ -238,9 +238,9 @@ def main():
     link_toolchain(vs)
     get_pdb(a.pdb, not a.no_download)
     build_index()
+    build_rasim()
     wine_prefix()
     traced_toolchain(vs)
-    build_rasim()
     if not a.skip_tests:
         tests()
     print("\nSetup complete. Try:\n"

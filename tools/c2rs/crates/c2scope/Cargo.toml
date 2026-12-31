@@ -25,3 +25,4 @@ inlinefind.workspace = true
 opsites.workspace = true
 c2force.workspace = true
 neartriage.workspace = true
+toolchain.workspace = true
