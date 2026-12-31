@@ -6,6 +6,9 @@ Sweep a source template's alternatives and rank the variants by a number read fr
 
 usage: tsweep.py <template.cpp> --func SUBSTR [--metric EXPR] [--show EXPR]... [--jobs 8] [--max 256] [--top 10]
                  [--asm-vs ORIG.s [--asm-func DECORATED]] [-- <cl args>]
+       tsweep.py ... --metric inplace           rank by the original's instructions paired in place (see below)
+       tsweep.py ... --search hill [--start 0,1,..] [--budget SEC] [--trials N] [--seed K]
+                                                a grid over --max: one alternative changed at a time from the best
 
 The template uses sweep.py's syntax: alternatives written `{{first<|>second<|>third}}`. Every combination is
 compiled with the traced c2 (tools/c2trace.py) and scored by EXPR, a Python expression; lower is better (default
@@ -40,6 +43,15 @@ and every intermediate step looks like no progress in bytes. Names available in 
   ninstr, frame      the variant's instruction count and frame size (`sub esp, N` in its prologue, 0 without);
                      ninstr_orig the original's count (all three need --asm-vs). With --asm-vs and no --show the
                      table shows `ninstr` and `frame` beside the metric
+  inplace            the original's instructions paired in place with ours after masking registers, frame slots
+                     and targets: the `in place: N of M` of `neartriage.py --regions` (higher is nearer);
+                     notinplace = ninstr_orig - inplace. `--metric inplace` is `(notinplace, bdiff)` with the
+                     columns inplace, rdiff, bdiff, ninstr, frame. Use it on a draft that is still far (hundreds
+                     of differing instructions, blocks missing or in another place): rdiff and bdiff align the
+                     two whole functions once, and an edit that makes one block right can shift that alignment
+                     and score worse; inplace pairs region by region and counts what is right where it stands.
+                     Near a match (tens of differences, the same blocks) keep `(rdiff, bdiff)`: inplace is blind
+                     to registers, slots and displacements, which is all that is left there
   hinge(x, t)        max(0, x - t): 0 once x <= t (e.g. hinge(prio('this',2), 79))
 
 A variant whose metric raises (e.g. a name not found) scores as +inf and its error is shown.
@@ -1147,8 +1159,16 @@ def posdiff(ours, orig):
     return sum(1 for x, y in zip(cs_text(ours), orig) if _key(x) != _key(y))
 
 
+def inplace(asm, func, orig_path):
+    """The number of the original's instructions paired in place with the draft's, after masking registers, frame
+    slots and targets: the `in place: N of M` figure of `neartriage.py --regions`, by neartriage's own code."""
+    import neartriage as NT             # (it reads both listings itself: its tsweep is the imported module)
+    A, B = NT.sides(NT.read_orig(orig_path), NT.tsweep.listing_instrs(asm, func))
+    return NT.regions(A, B)["in_place"]
+
+
 class Ctx:
-    def __init__(self, src, func, cl, need_regs, need_scratch, orig, asm_func, work):
+    def __init__(self, src, func, cl, need_regs, need_scratch, orig, asm_func, work, orig_path=None, want_inplace=False):
         self.func = func
         self.regs = self.picks = None
         self.ns = {}
@@ -1174,6 +1194,9 @@ class Ctx:
                 self.ns["bdiff"] = bdiff(ours, orig)
                 self.ns["rdiff"] = rdiff(ours, orig)
                 self.ns["posdiff"] = posdiff(ours, orig)
+                if want_inplace:                # the original's instructions paired in place (neartriage --regions)
+                    self.ns["inplace"] = inplace(asm, asm_func, orig_path)
+                    self.ns["notinplace"] = len(orig) - self.ns["inplace"]
                 self.ns["ninstr"] = len(ours)              # the variant's instruction count, the original's
                 self.ns["ninstr_orig"] = len(orig)
                 self.ns["frame"] = next((_num(d[1].split(",")[1].strip()) for d in list(ours)[:24]
@@ -1240,6 +1263,123 @@ class Ctx:
         return None
 
 
+def table(a, spots, ok, metric_name):
+    print("metric %s" % (a.metric if metric_name == a.metric else "%s = %s" % (metric_name, a.metric)) +
+          "".join("  | %s" % s for s in a.show))
+    for m, (p, combo, d), vals in ok[:a.top]:
+        print("%8s%s  %s  %s" % (m, "".join("  | %s" % (x,) for x in vals[1:]), os.path.basename(p),
+              " | ".join("%d:%s" % (i, spots[i][c].strip().replace("\n", " ")[:40]) for i, c in enumerate(combo))))
+
+
+def hill(a, spots, make, run, first, exprs, metric_name, t0):
+    """--search hill: from the start combination, every single-alternative change of the best so far is compiled
+    (a round); the best improvement is kept, and the improving changes of the round are also tried together. A round
+    without an improvement is followed by one round of random two- and three-alternative changes (--seed); when that
+    finds none either, the search ends. --budget SEC / --trials N end it earlier (no new round is started)."""
+    import random
+    rng = random.Random(a.seed)
+    done = {}                           # combo -> (value or None, job, vals, error)
+
+    def note(r):
+        job, vals, err = r
+        v = vals[0] if vals is not None else None
+        done[job[1]] = (v, job, vals, err)
+
+    def evaluate(combos):
+        todo = [c for c in dict.fromkeys(combos) if c not in done]
+        if a.trials is not None:
+            todo = todo[:max(0, a.trials - len(done))]
+        with ThreadPoolExecutor(a.jobs) as ex:
+            for r in ex.map(run, [make(c) for c in todo]):
+                note(r)
+        return todo
+
+    def val(c):
+        return done[c][0] if c in done else None
+
+    def better(x, y):
+        return x is not None and (y is None or x < y)
+
+    def over():
+        return (a.budget is not None and time.time() - t0 >= a.budget) or \
+            (a.trials is not None and len(done) >= a.trials)
+    note(first)
+    cur = first[0][1]
+    if val(cur) is None:
+        sys.exit("tsweep --search hill: the start combination has no score (%s): pick another with --start" % first[2])
+    start, rounds, why = cur, 0, "a full round found no improvement"
+    singles = lambda c: [c[:i] + (k,) + c[i + 1:] for i, sp in enumerate(spots) for k in range(len(sp)) if k != c[i]]
+    zero = lambda v: v == 0 or (isinstance(v, tuple) and not any(v))
+    while True:
+        if zero(val(cur)):
+            why = "the metric is 0"
+            break
+        if over():
+            why = "the budget (--budget / --trials) ended it"
+            break
+        rounds += 1
+        cand = singles(cur)
+        evaluate(cand)
+        good = sorted((c for c in cand if better(val(c), val(cur))), key=lambda c: (val(c), c))
+        if len(good) > 1 and not over():            # the improving changes of this round together, and the best two
+            joint = list(cur)
+            for c in good:
+                i = next(q for q in range(len(cur)) if c[q] != cur[q])
+                if joint[i] == cur[i]:
+                    joint[i] = c[i]
+            two = list(cur)
+            for c in good[:2]:
+                i = next(q for q in range(len(cur)) if c[q] != cur[q])
+                two[i] = c[i]
+            evaluate([tuple(joint), tuple(two)])
+            good = sorted((c for c in good + [tuple(joint), tuple(two)] if better(val(c), val(cur))),
+                          key=lambda c: (val(c), c))
+        if not good and len(spots) > 1 and not over():   # nothing alone: a few changed at once, at random
+            multi = set()
+            for _ in range(4 * len(spots)):
+                c = list(cur)
+                for i in rng.sample(range(len(spots)), min(len(spots), rng.choice((2, 2, 3)))):
+                    c[i] = rng.choice([k for k in range(len(spots[i])) if k != cur[i]] or [cur[i]])
+                multi.add(tuple(c))
+            multi = sorted(multi)
+            rng.shuffle(multi)
+            evaluate(multi[:2 * len(spots)])
+            good = sorted((c for c in multi if better(val(c), val(cur))), key=lambda c: (val(c), c))
+        print("  [round %d, %4.0fs, %d compiled] best %s%s" % (
+            rounds, time.time() - t0, len(done), val(good[0] if good else cur),
+            " (was %s)" % (val(cur),) if good else ": no improvement"), file=sys.stderr, flush=True)
+        if not good:
+            break
+        cur = good[0]
+    # which alternatives mattered: the best combination with one spot put back to the start's alternative
+    back = [cur[:i] + (start[i],) + cur[i + 1:] for i in range(len(spots)) if cur[i] != start[i]]
+    if a.trials is None or len(done) < a.trials:
+        evaluate(back)
+    ok = sorted(((v, job, vals) for v, job, vals, err in done.values() if v is not None), key=lambda t: (t[0], t[1][1]))
+    bad = [(job, err) for v, job, vals, err in done.values() if v is None]
+    print("hill search: %d round(s), %d of %d combinations compiled in %.0f s; stopped: %s" % (
+        rounds, len(done), math.prod(len(sp) for sp in spots), time.time() - t0, why))
+    table(a, spots, ok, metric_name)
+    if bad:
+        print("%d variants unscored, e.g. %s: %s" % (len(bad), os.path.basename(bad[0][0][0]), bad[0][1]))
+    print("best: %s  (start %s: %s)\n  source: %s\n  alternatives: %s" % (
+        val(cur), ",".join(map(str, start)), val(start), done[cur][1][0], ",".join(map(str, cur))))
+    if back:
+        print("which alternatives mattered (the best with that one spot back at the start's alternative):")
+        for c in back:
+            i = next(q for q in range(len(cur)) if c[q] != cur[q])
+            print("  spot %d: %s -> %s   %s with the start's, %s with the best's%s" % (
+                i, spots[i][start[i]].strip().replace("\n", " ")[:40], spots[i][cur[i]].strip().replace("\n", " ")[:40],
+                val(c) if c in done else "(not compiled: --trials)", val(cur),
+                "   (no change: this spot is not needed)" if c in done and val(c) == val(cur) else ""))
+    else:
+        print("the start combination is the best found")
+    v0 = val(cur)
+    if v0 == 0 or (isinstance(v0, tuple) and not any(v0)):
+        print("METRIC 0: %s" % done[cur][1][0])
+    return 0
+
+
 def main():
     argv = sys.argv[1:]
     cl = []
@@ -1256,14 +1396,28 @@ def main():
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--max", type=int, default=256)
     ap.add_argument("--top", type=int, default=10)
+    ap.add_argument("--search", choices=("grid", "hill"), default="grid",
+                    help="grid: every combination (refused over --max). hill: from --start, one alternative changed "
+                         "at a time, the best improvement kept, until a round finds none (or --budget / --trials)")
+    ap.add_argument("--start", help="--search hill: the alternative of each spot to start from, `0,2,1,..` (default: "
+                                    "the first of each)")
+    ap.add_argument("--budget", type=float, metavar="SEC", help="--search hill: no new round after SEC seconds")
+    ap.add_argument("--trials", type=int, metavar="N", help="--search hill: at most N variants compiled")
+    ap.add_argument("--seed", type=int, default=0, help="--search hill: the order of the random multi-change trials")
     a = ap.parse_args(argv)
     a.asm_func = a.asm_func or a.func
+    metric_name = a.metric
+    if a.metric.strip() == "inplace":   # the original's instructions NOT paired in place, then bdiff: 0 = all in place
+        a.metric = "(notinplace, bdiff)"
+        if not a.show:
+            a.show = ["inplace", "rdiff", "bdiff", "ninstr", "frame"]
     if a.asm_vs and not a.show:         # the table a search wants without asking: closeness, count, frame
         a.show = ["ninstr", "frame"]
     exprs = [a.metric] + a.show
     need_regs = any(re.search(r"\b(prio|reg|pops)\(", e) for e in exprs)
     need_scratch = any(re.search(r"\b(cur|sreg|rot|off|gone|sat|ins|dst)\(", e) for e in exprs)
-    if re.search(r"\b(bdiff|rdiff|regdiff|posdiff|ninstr|ninstr_orig|frame)\b", " ".join(exprs)) and not a.asm_vs:
+    want_inplace = bool(re.search(r"\b(inplace|notinplace)\b", " ".join(exprs)))
+    if re.search(r"\b(bdiff|rdiff|regdiff|posdiff|ninstr|ninstr_orig|frame|inplace|notinplace)\b", " ".join(exprs)) and not a.asm_vs:
         sys.exit("bdiff/rdiff/regdiff need --asm-vs (the original's disassembly); give --metric for a trace-only score")
     orig = orig_instrs(a.asm_vs) if a.asm_vs else None
 
@@ -1278,35 +1432,54 @@ def main():
         if "<|>" not in m.group(1) and re.search(r"(?<![|<])\|(?![|>])", m.group(1)) and "{" not in m.group(1):
             print("warning: line %d: {{%s}} has a `|` but no `<|>`: alternatives are separated by `<|>`; it stays code"
                   % (text.count("\n", 0, m.start()) + 1, m.group(1)[:60]), file=sys.stderr, flush=True)
-    combos = list(itertools.product(*[range(len(s)) for s in spots]))
-    if len(combos) > a.max:
-        sys.exit("%d combinations (> --max %d): split the grid" % (len(combos), a.max))
+    ncomb = 1
+    for sp in spots:
+        ncomb *= len(sp)
     # the template's directory enters the name: two templates called tmpl.cpp elsewhere (two agents) must not share,
     # and rmtree, one variant directory
     out = os.path.join(ROOT, "work", "tsweep", out_name(a.template))
     if c2trace.c2build.table():       # another c2 build (--c2 / C2_BUILD): its own variant directory
         out += "@" + c2trace.c2build.name()
-    shutil.rmtree(out, ignore_errors=True)
+    shutil.rmtree(out, ignore_errors=True)      # also when this run refuses: an earlier run's variants are not this
+    #                                             run's result (a script that read the directory took them for it)
+    if a.search == "grid" and ncomb > a.max:
+        sys.exit("%d combinations (> --max %d): split the grid, or `--search hill` (one alternative changed at a "
+                 "time from the best so far; --budget SEC / --trials N). The variant directory of an earlier run, %s, "
+                 "was removed: nothing was compiled" % (ncomb, a.max, out))
     os.makedirs(out)
     hdr_dir = os.path.dirname(os.path.abspath(a.template))
-    jobs = []
-    for k, combo in enumerate(combos):
-        it = iter(combo)
-        body = altspots.sub(lambda m: m.group(1).split("<|>")[next(it)] if "<|>" in m.group(1) else m.group(0), text)
-        body = re.sub(r'#include "([^"]+)"', lambda m: '#include "%s"' % os.path.join(hdr_dir, m.group(1))
-                  if os.path.exists(os.path.join(hdr_dir, m.group(1))) else m.group(0), body)
-        d = os.path.join(out, "v%03d" % k)
-        os.makedirs(d)
-        p = os.path.join(d, "v%03d.cpp" % k)
-        open(p, "w").write(body)
-        jobs.append((p, combo, d))
-    print("%d spots, %d combinations, %d jobs (traces: %s)" % (len(spots), len(combos), a.jobs,
-          "+".join(n for n, f in (("regs", need_regs), ("scratch", need_scratch or orig)) if f)), flush=True)
+    made = {}
+
+    def make(combo):
+        """The job (source path, combo, directory) of one combination, written once."""
+        if combo not in made:
+            k = len(made)
+            it = iter(combo)
+            body = altspots.sub(lambda m: m.group(1).split("<|>")[next(it)] if "<|>" in m.group(1) else m.group(0), text)
+            body = re.sub(r'#include "([^"]+)"', lambda m: '#include "%s"' % os.path.join(hdr_dir, m.group(1))
+                          if os.path.exists(os.path.join(hdr_dir, m.group(1))) else m.group(0), body)
+            d = os.path.join(out, "v%03d" % k)
+            os.makedirs(d)
+            p = os.path.join(d, "v%03d.cpp" % k)
+            open(p, "w").write(body)
+            made[combo] = (p, combo, d)
+        return made[combo]
+    if a.search == "hill":
+        start = tuple(int(x) for x in a.start.split(",")) if a.start else tuple(0 for _ in spots)
+        if len(start) != len(spots) or any(not 0 <= x < len(sp) for x, sp in zip(start, spots)):
+            sys.exit("--start: %d numbers, one per spot, each the index of an alternative (from 0)" % len(spots))
+        combos = [start]
+    else:
+        combos = list(itertools.product(*[range(len(s)) for s in spots]))
+    jobs = [make(c) for c in combos]
+    print("%d spots, %d combinations%s, %d jobs (traces: %s)" % (
+        len(spots), ncomb, " (hill search from %s)" % ",".join(map(str, combos[0])) if a.search == "hill" else "",
+        a.jobs, "+".join(n for n, f in (("regs", need_regs), ("scratch", need_scratch or orig)) if f)), flush=True)
 
     def run(job):
         p, combo, d = job
         try:
-            ctx = Ctx(p, a.func, cl, need_regs, need_scratch, orig, a.asm_func, d)
+            ctx = Ctx(p, a.func, cl, need_regs, need_scratch, orig, a.asm_func, d, a.asm_vs, want_inplace)
             vals = [eval(e, {"__builtins__": {}}, ctx.ns) for e in exprs]
             return job, vals, None
         except SystemExit as e:
@@ -1314,10 +1487,22 @@ def main():
         except Exception as e:
             return job, None, "%s: %s" % (type(e).__name__, e)
 
+    # the first variant alone, before the rest: a source that does not compile with this compiler (the default is
+    # cl 14.00) stops here with the compiler's words, not after every variant has failed the same way
+    t0 = time.time()
+    first = run(jobs[0])
+    if first[1] is None and re.search(r"trace failed|compile error|No such file|error C\d+|fatal error", first[2] or ""):
+        import c2build as _cb
+        sys.exit("tsweep: the first variant (%s) does not compile, so no variant was run: %s\n  compiler: cl %s%s\n"
+                 "  flags: %s" % (first[0][0], first[2], _cb.name() if _cb.table() else "14.00.50727.762",
+                                  "" if _cb.table() else " (the default: pass --c2 BUILD or set C2_BUILD for "
+                                  "another, e.g. --c2 15.00)", " ".join(cl) or "(none)"))
+    if a.search == "hill":
+        return hill(a, spots, make, run, first, exprs, metric_name, t0)
     # one line per finished combination: n/N, elapsed, its metric, the best so far (a long sweep is not silent)
-    t0, res, best = time.time(), [], None
+    res, best = [], None
     with ThreadPoolExecutor(a.jobs) as ex:
-        for n, r in enumerate(ex.map(run, jobs), 1):
+        for n, r in enumerate(itertools.chain([first], ex.map(run, jobs[1:])), 1):
             res.append(r)
             v = r[1][0] if r[1] is not None else None
             if v is not None and (best is None or v < best[0]):
@@ -1328,11 +1513,7 @@ def main():
     ok = sorted(((v[0], j) + (v,) for j, v, err in res if v is not None and v[0] is not None),
                 key=lambda t: t[0])
     bad = [(j, err) for j, v, err in res if v is None or v[0] is None]
-    hdr = "metric %s" % a.metric + "".join("  | %s" % s for s in a.show)
-    print(hdr)
-    for m, (p, combo, d), vals in ok[:a.top]:
-        print("%8s%s  %s  %s" % (m, "".join("  | %s" % (x,) for x in vals[1:]), os.path.basename(p),
-              " | ".join("%d:%s" % (i, spots[i][c].strip().replace("\n", " ")[:40]) for i, c in enumerate(combo))))
+    table(a, spots, ok, metric_name)
     if bad:
         print("%d variants unscored, e.g. %s: %s" % (len(bad), os.path.basename(bad[0][0][0]), bad[0][1]))
     if ok and (ok[0][0] == 0 or (isinstance(ok[0][0], tuple) and not any(ok[0][0]))):

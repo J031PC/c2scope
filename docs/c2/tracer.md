@@ -966,6 +966,32 @@ bytes. The names available are listed in the script's docstring:
 Traces are cached (tools/ccache.py, below), so re-scoring a finished sweep with a different metric takes seconds
 (64 variants in 19 s).
 
+**`--metric inplace`** ranks by `(notinplace, bdiff)`: the original's instructions that are not paired in place with
+ours, region by region, after masking registers, frame slots and targets (`inplace` is the `in place: N of M` figure
+of `neartriage.py --regions`, computed by neartriage's own code), then bdiff. The table shows inplace, rdiff, bdiff,
+ninstr and frame. Which metric when: on a draft that is still far (hundreds of differing instructions, blocks
+missing or at another place), rdiff and bdiff come from one alignment of the two whole functions, and an edit that
+makes one block right can shift that alignment and score worse (reported: rdiff 816 with 929 in place against
+rdiff 966 with 977 in place); inplace counts what is right where it stands. Near a match (tens of differences, the
+same blocks) `(rdiff, bdiff)`, the default, is the better one: inplace does not see registers, slots or
+displacements, which is what is left there. A byte-exact variant has notinplace 0 and bdiff 0, so it is first
+under both.
+
+**`--search hill`** is for a grid over `--max` (35 two-way spots are 3.4e10 combinations). From `--start 0,1,..`
+(default: the first alternative of each spot) every single-alternative change of the best so far is compiled (one
+round, `--jobs` at a time); the best improvement under the metric is kept, and the round's improving changes are
+also tried together. A round that finds nothing is followed by one round of random two- and three-spot changes
+(`--seed`, default 0: the same run prints the same report); when that finds nothing either the search ends, as it
+does at metric 0, after `--budget SEC` (no new round) or `--trials N` variants. The report: the table of the best
+variants, `best:` with its source file and its alternatives as a `--start` line, and `which alternatives mattered`:
+the best combination with each changed spot put back to the start's alternative, so a spot whose line says `no
+change` is not needed. It is a local search: another `--start` can end elsewhere.
+
+Two guards. A grid over `--max` is refused and the variant directory of an earlier run of that template is removed
+(a script that read the directory after the refusal took the old variants for the new run). The first variant is
+compiled alone before the others: when it does not compile, the run stops there with the compiler's error and the
+compiler used (the default is cl 14.00; `--c2 BUILD` or `C2_BUILD` for another).
+
 Variants go to `work/tsweep/<template>-<hash of its directory>/vNNN/`, which keeps the traces' listings. Checked on 0x008e7d40 with a
 4-variant grid: it reproduces the measured trade-off (named local: dst(0xa8) = eax but `this` 83, regdiff 174; the
 draft: ecx, 79, regdiff 7).
