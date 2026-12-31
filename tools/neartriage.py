@@ -1288,7 +1288,9 @@ def _next_step(res, ctx):
         "saved-set": "%sicount.py %s --func %s --asm-vs %s -- %s   (one saved register more or fewer: "
                      "c2trace.py regs)" % (u, S, F, O, FL),
         "x87-fxch": "%ssymkeys.py sites %s --func %s -- %s   (x87 operand order; icount's flags: line for "
-                    "/fp:fast)" % (u, S, F, FL),
+                    "/fp:fast; a sum whose terms come in an order no spelling of ONE expression gives: accumulate in "
+                    "separate statements, `d = y*y; d += z*z; d += x*x;`, first the term the original computes first)"
+                    % (u, S, F, FL),
         "count": "%sicount.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL),
         "values": "%slift.py %s --func %s --asm-vs %s -- %s   (a constant, member offset or type: the "
                   "declaration)" % (u, S, F, O, FL),
