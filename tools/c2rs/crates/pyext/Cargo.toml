@@ -9,6 +9,7 @@ name = "c2scope_py"
 crate-type = ["cdylib"]
 
 [dependencies]
+serde_json.workspace = true
 metrics.workspace = true
 trace.workspace = true
 c2force.workspace = true

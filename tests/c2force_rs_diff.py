@@ -731,6 +731,152 @@ def helper_cases():
     return n, bad
 
 
+def drop_worse_cases():
+    """drop_worse (search.rs) against drop_worse_py: the forced compile, the log's readings and the clock are fakes
+    (answers made from a hash of the question), so both must ask the same compiles and make the same choices."""
+    import hashlib, random
+    R = random.Random(77)
+    n = bad = 0
+    saved = {k: getattr(C, k) for k in ("forced_score", "noops", "not_ready_pairs", "hold_pairs", "reg_swaps", "did_apply",
+                                        "out_of_time", "progress", "skip_for_budget", "pmap")}
+    old_orig, old_jobs, old_pairs = C.tsweep.orig_instrs, C.JOBS[0], C.PAIRS[0]
+    h = lambda *x: int(hashlib.md5(repr(x).encode()).hexdigest()[:8], 16)  # noqa: E731
+    try:
+        C.tsweep.orig_instrs = lambda _p: []
+        C.progress = lambda *_a: None
+        C.pmap = lambda fn, items: [fn(x) for x in items]
+        for case in range(700):
+            seed = R.randint(0, 10 ** 9)
+            spread = R.choice([2, 3, 6])
+            asked, skipped, clock = [], [], [0, R.choice([10 ** 9] * 3 + [R.randint(0, 25)])]
+
+            def forced_score(src, cl, keep, func, fname, orig, reg, slot, scratch, order, colour=(), swap=(), with_log=False):
+                k = (tuple(reg), tuple(slot), tuple(scratch), tuple(C.order_lines(order)), tuple(colour), tuple(swap))
+                asked.append(k)
+                return (h(seed, k) % spread, h(seed, k, 1) % spread), repr(k)
+            C.forced_score = forced_score
+            C.noops = lambda cur, log: {(kind, base + k) for kind, base in zip(C.KINDS, [sum(len(cur[q]) for q in C.KINDS[:j]) for j in range(6)])
+                                        for k in range(len(cur[kind])) if h(seed, "nop", log, kind, k) % 4 == 0}
+            C.not_ready_pairs = lambda cur, log: {k: [(ch[0], ch[1], {ch[0] + 20, 3})] for k, (_f, _r, ch) in enumerate(cur["order"])
+                                                  if len(ch) >= 2 and h(seed, "nr", log, k) % 3 == 0}
+            C.hold_pairs = lambda chains, refused, dags: [(chains[k][0], chains[k][1], C.Hold([a_, b_])) for k, v in refused.items()
+                                                          for a_, b_, _ps in v if h(seed, "hp", k, a_, b_) % 3 != 0]
+            C.reg_swaps = lambda cur, log, mine, func, fname: [(d, (fname, "q%d" % k, "edi")) for k, d in enumerate(cur["reg"])
+                                                               if d in mine and h(seed, "sw", log, k) % 5 == 0]
+            C.did_apply = lambda log, i, same=True: h(seed, "ap", log, i) % 4 != 0
+
+            def out_of_time():
+                clock[0] += 1
+                return clock[0] > clock[1]
+            C.out_of_time = out_of_time
+            C.skip_for_budget = skipped.append
+            C.JOBS[0], C.PAIRS[0] = R.choice([1, 2]), R.choice([0, 0, 3])
+            reg = [("_f", R.choice(["a", "p#1", "p#2", "p#3", "q#1", "q#2", "t7"]), R.choice(["esi", "edi"])) for _ in range(R.randint(0, 4))]
+            reg = list(dict.fromkeys(reg))
+            slot = list(dict.fromkeys(("_f", R.choice(["_x$", "_y$", "tv9"]), R.choice([-8, -12, -16])) for _ in range(R.randint(0, 3))))
+            scr = list(dict.fromkeys(("_f", "t%d" % R.randint(1, 6), R.choice(["eax", "ecx"])) for _ in range(R.randint(0, 5))))
+            order = []
+            for _ in range(R.randint(0, 4)):
+                ch = R.sample(range(1, 12), R.randint(2, 4))
+                order.append(("_f", R.randint(0, 3), C.Hold(ch) if R.random() < 0.2 else ch))
+            col = list(dict.fromkeys(("_f", R.choice(["cjoin", "csplit"]), R.choice(["_a$ _b$", "_c$"])) for _ in range(R.randint(0, 3))))
+            swp = list(dict.fromkeys(R.choice([("_f", R.randint(1, 9)), ("_f", "v%d" % R.randint(1, 3), "spill"), ("_f", "w", "st")])
+                                     for _ in range(R.randint(0, 3))))
+            cur = {"reg": reg, "slot": slot, "scratch": scr, "order": order, "colour": col, "swap": swp}
+            der = {k: [d for d in v if R.random() < 0.7] for k, v in cur.items()}
+            if R.random() < 0.4:
+                der["reg"] = der["reg"] + [("_f", "z%d" % k, "ebx") for k in range(R.randint(1, 3))]
+                der["scratch"] = der["scratch"] + [("_f", "t9%d" % k, "edx") for k in range(R.randint(0, 3))]
+            fixes = {(f, r, tuple(ch)): (f, r, [ch[-1] + 30] + list(ch)) for f, r, ch in der["order"] if R.random() < 0.4}
+            hold = R.random() < 0.8
+            res = []
+            for py in (True, False):
+                del asked[:], skipped[:]
+                clock[0] = 0
+                said, dropped = [], [("old line", ["why"])] if R.random() < 0.0 else []
+                fn = C.drop_worse_py if py else C.drop_worse
+                out = fn("s.c", [], "keep", "f", "_f", "o.s", list(reg), list(slot), list(scr), list(order), {k: list(v) for k, v in der.items()},
+                         list(col), say=said.append, xdirs=list(swp), fixes=dict(fixes), dags={}, hold=hold, dropped=dropped)
+                res.append(json.dumps([[[list(d[:2]) + [list(d[2]), isinstance(d[2], C.Hold)] if kk == 3 else list(d) for d in l]
+                                        for kk, l in enumerate(out)], said, dropped, list(skipped), [list(map(list, k)) for k in asked]]))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 2:
+                    a_, b_ = json.loads(res[0]), json.loads(res[1])
+                    for nm, x, y in zip(("out", "said", "dropped", "skipped", "asked"), a_, b_):
+                        if x != y:
+                            print("DIFF drop_worse case %d %s\n  py %s\n  rs %s" % (case, nm, json.dumps(x)[:1500], json.dumps(y)[:1500]))
+    finally:
+        for k, v in saved.items():
+            setattr(C, k, v)
+        C.tsweep.orig_instrs, C.JOBS[0], C.PAIRS[0] = old_orig, old_jobs, old_pairs
+    return n, bad
+
+
+def pair_stage_cases():
+    """pair_stage (search.rs) against pair_stage_py, with made-up trials: both must run the same trials in the same
+    order and keep the same moves."""
+    import hashlib, random
+    R = random.Random(5)
+    n = bad = 0
+    saved = {k: getattr(C, k) for k in ("out_of_time", "progress", "skip_for_budget", "pmap_trials", "pairs_json")}
+    old_jobs, old_stat = C.JOBS[0], dict(C.PAIRSTAT)
+    h = lambda *x: int(hashlib.md5(repr(x).encode()).hexdigest()[:8], 16)  # noqa: E731
+    try:
+        C.pmap_trials = lambda fn, items: [fn(x) for x in items]
+        C.pairs_json = lambda: None
+        for case in range(1500):
+            seed, spread = R.randint(0, 10 ** 9), R.choice([2, 4, 9])
+            cands = [("_f", "v%d" % k, R.choice(["esi", "edi"])) for k in R.sample(range(9), R.randint(0, 6))]
+            if R.random() < 0.3:
+                cands = [("_f", k, [k, k + 1]) for k in R.sample(range(9), R.randint(0, 5))]
+            partners = [(R.choice(cands), ("_f", "h%d" % k, "ebx")) for k in range(R.randint(0, 2))] if cands and R.random() < 0.4 else []
+            best = (R.randint(0, 6), R.randint(0, 6))
+            key = R.choice([None, lambda s_: (s_[0] + s_[1],), lambda s_: s_[0] * 10 + s_[1]])
+            compat = R.choice([None, None, lambda x, y: h(seed, "c", sorted([repr(x), repr(y)])) % 4 != 0])
+            nn, cap = R.choice([None, 0, 2, 4, 8]), R.choice([None, 3, 6, 40])
+            clock, log = [0, R.choice([10 ** 9] * 3 + [R.randint(0, 12)])], []
+
+            def trial(units):
+                log.append(repr(units))
+                if h(seed, "none", repr(units)) % 23 == 0:
+                    return None
+                sc = None if h(seed, "scn", repr(units)) % 17 == 0 else (h(seed, repr(units)) % spread, h(seed, repr(units), 1) % spread)
+                return sc, lambda u: h(seed, "ok", repr(units), repr(u)) % 5 != 0
+
+            def out_of_time():
+                clock[0] += 1
+                return clock[0] > clock[1]
+            C.out_of_time = out_of_time
+            res = []
+            for py in (True, False):
+                del log[:]
+                clock[0] = 0
+                said, skipped, prog = [], [], []
+                C.skip_for_budget, C.progress = skipped.append, prog.append
+                C.JOBS[0] = 1 + case % 3
+                C.PAIRS[0], old_p = 3, C.PAIRS[0]
+                C.PAIRSTAT.update(tried=0, kept=[], stages=0)
+                try:
+                    out = (C.pair_stage_py if py else C.pair_stage)("w", list(cands), best, trial, say=said.append, partners=list(partners),
+                                                                    compat=compat, key=key, n=nn, cap=cap)
+                finally:
+                    C.PAIRS[0] = old_p
+                res.append(repr((out, said, skipped, prog, list(log), sorted(C.PAIRSTAT.items()))))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 2:
+                    print("DIFF pair_stage case %d\n  py %s\n  rs %s" % (case, res[0][:1800], res[1][:1800]))
+    finally:
+        for k, v in saved.items():
+            setattr(C, k, v)
+        C.JOBS[0] = old_jobs
+        C.PAIRSTAT.clear(); C.PAIRSTAT.update(old_stat)
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -859,6 +1005,10 @@ def main():
         mn, mbad = regs64_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = helper_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = drop_worse_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = pair_stage_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

@@ -80,7 +80,7 @@ The analyses of tools/c2force.py that need no compile run in the Rust engine whe
 | `flow` | the flow derive's candidate flips from the sites c2 met | `flow_candidates_py` |
 | `text` | a directive file's lines as the DLLs read them, a `--target`'s limits, the call census of two listings (inline derive), a schedwant lever in words | `directive_text_py`, `target_problems_py`, `call_stretches_py`, `lever_meaning_py` |
 | `report` | the report's rows, one per directive from its events: reg (x86 and x64), slot, scratch, order / hold (the pairs that hold, each refused pair's reason), colour, pad, spill / unspill, fpreg, prio, riscify, dest, swap, the flow kinds and inline; which lines did nothing; the counts | `report_regs_py`, `report_regs64_py`, `report_slots_py`, `report_scratch_py`, `report_orders_py`, `report_colours_py`, `report_pads_py`, `report_spill_py`, `report_fpreg_py`, `report_prio_py`, `report_riscify_py`, `report_dest_py`, `report_flow_py`, `report_inline_py` |
-| `search` | the `--minimize` loop (which lines can go); each trial compile is a call back into Python | `_minimize_py` |
+| `search` | the `--minimize` loop (which lines can go), the check that leaves out derived lines that make the forced code worse, and the pair trials (moves that only help together); each trial compile is a call back into Python | `_minimize_py`, `drop_worse_py`, `pair_stage_py` |
 | `c2scope opsites` | the swap derive's reading of the original's operand orders | `opsites.analyse_py`, `swap_lines_py` |
 
 The results are the Python code's: that code stays in c2force.py under the `*_py` names, runs when the engine is

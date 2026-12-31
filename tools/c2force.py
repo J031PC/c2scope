@@ -224,6 +224,70 @@ PAIRSTAT = {"tried": 0, "kept": [], "stages": 0}
 
 
 def pair_stage(what, cands, best, trial, say=print, partners=(), text=None, compat=None, key=None, n=None, cap=None):
+    """pair_stage_py's search, run by search.rs (pair_stage): which pairs, in which order, what is kept; each trial
+    compile, whether a move applied in it and the scores' order are asked back here."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force_pair_stage") or os.environ.get("C2SCOPE_PY"):
+        return pair_stage_py(what, cands, best, trial, say, partners, text, compat, key, n, cap)
+    n = PAIRS[0] if n is None else n
+    cap = PAIR_CAP if cap is None else cap
+    key = key or (lambda s: s)
+    text = text or (lambda u: u if isinstance(u, str) else "; ".join(map(str, u)) if isinstance(u, tuple) else str(u))
+    if n <= 0 or (isinstance(key(best), tuple) and not any(key(best))):    # off, or nothing left to gain
+        return [], best
+    cands, partners = list(cands), [tuple(p) for p in partners]
+    pool = cands[:n]
+    units = pool + [u for p in partners for u in p]
+    try:
+        inp = json.dumps({"what": what, "pool": list(range(len(pool))),
+                          "partners": [[len(pool) + 2 * k, len(pool) + 2 * k + 1] for k in range(len(partners))],
+                          "eq": [next(j for j, v in enumerate(units) if v == u) for u in units],
+                          "text": [text(u) for u in units], "best": {"key": key(best), "fmt": fmt_score(best)},
+                          "cap": cap, "jobs": JOBS[0], "compat": compat is not None})
+    except (TypeError, ValueError):
+        return pair_stage_py(what, cands, best, trial, say, partners, text, compat, key, n, cap)
+    results = []
+
+    def res(r):
+        if r is None:
+            return None
+        results.append(r)
+        return {"id": len(results) - 1, "key": None if r[0] is None else key(r[0]), "fmt": "" if r[0] is None else fmt_score(r[0])}
+
+    def call(q, arg):
+        arg = json.loads(arg)
+        if q == "trial":
+            return json.dumps(res(trial([units[i] for i in arg])))
+        if q == "trial_many":
+            return json.dumps([res(r) for r in pmap_trials(lambda t: trial(list(t)), [[units[i] for i in t] for t in arg])])
+        if q == "ok":
+            return json.dumps(bool(results[arg["id"]][1](units[arg["unit"]])))
+        if q == "compat":
+            return json.dumps(bool(compat(units[arg[0]], units[arg[1]])))
+        if q == "out_of_time":
+            return json.dumps(bool(out_of_time()))
+        (say if q == "say" else progress)(arg)
+        return "null"
+    r = json.loads(m.c2force_pair_stage(inp, call))
+    if not r["pairs"]:
+        return [], best
+    PAIRSTAT["stages"] += 1
+    added = [units[i] for i in r["added"]]
+    PAIRSTAT["kept"].extend(text(u) for u in added)
+    if r["best"] is not None:
+        best = results[r["best"]][0]
+    PAIRSTAT["tried"] += r["tried"]
+    pairs_json()
+    if r["stop"] == "budget":
+        skip_for_budget("the rest of the pair trials (%s)" % what)
+    say("# pair trials (%s): %d move(s) not kept alone, %d pair(s) (%d of them a refused move with its register's "
+        "holder), %d trial compile(s)%s; %s" % (
+            what, len(cands), r["pairs"], len(partners), r["tried"], " (the cap, %d, reached)" % cap if r["stop"] == "cap"
+            else "", "kept: " + "; ".join(text(u) for u in added) if added else "none kept"))
+    return added, best
+
+
+def pair_stage_py(what, cands, best, trial, say=print, partners=(), text=None, compat=None, key=None, n=None, cap=None):
     """The moves of one search that only help together. `cands`: the moves (units: a move is one directive line, a
     tuple of lines, or a search's own key) the search did not keep, best first (closest alone, else vote order);
     `best`: the score of what it kept; trial(units) -> None (no compile left: the search's own cap) or (score, ok),
@@ -3260,8 +3324,119 @@ def hold_pairs_py(chains, refused, dags):
     return out
 
 
+def _flat(d):
+    return isinstance(d, tuple) and all(type(x) in (str, int) for x in d)
+
+
 def drop_worse(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, der, kdirs=(), say=print, per_line=4,
                xdirs=(), fixes=None, dags=None, hold=True, dropped=None):
+    """drop_worse_py's search, run by search.rs (drop_worse): the loop and its choices are Rust's; a forced compile
+    and its score, what a log says (noops, the refused pairs, the partners of a refused reg line) and the pair stage
+    are asked back here."""
+    m = sys.modules.get("c2scope_py")
+    cur0 = {"reg": list(dirs), "slot": list(sdirs), "scratch": list(cdirs), "order": list(odirs), "colour": list(kdirs),
+            "swap": list(xdirs)}
+    chains_ok = lambda l: all(len(d) == 3 and type(d[0]) is str and type(d[1]) is int and _all_int(list(d[2])) for d in l)  # noqa: E731
+    plain = all(chains_ok(c.get("order", [])) and all(_flat(d) for k in KINDS if k != "order" for d in c.get(k, []))
+                for c in (cur0, der)) and chains_ok(list((fixes or {}).values())) and \
+        all(len(k) == 3 and _all_int(list(k[2])) for k in (fixes or {}))
+    if m is None or not hasattr(m, "c2force_drop_worse") or os.environ.get("C2SCOPE_PY") or not plain:
+        return drop_worse_py(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, der, kdirs, say, per_line,
+                             xdirs, fixes, dags, hold, dropped)
+    orig = tsweep.orig_instrs(asm_vs)
+    text = {"reg": lambda d: "reg %s %s %s" % d, "slot": lambda d: "slot %s %s %d" % d,
+            "scratch": lambda d: "scratch %s %s %s" % d, "order": lambda d: order_lines([d])[0],
+            "colour": lambda d: colour_lines([d])[0], "swap": lambda d: swap_lines([d])[0]}
+    enc = lambda k, d: ({"v": [d[0], d[1], list(d[2]), isinstance(d[2], Hold)], "t": ""} if k == "order" else  # noqa: E731
+                        {"v": list(d), "t": text[k](d)})
+    dec = lambda k, v: (v[0], v[1], Hold(v[2]) if v[3] else v[2]) if k == "order" else tuple(v)  # noqa: E731
+    dec_all = lambda c: {k: [dec(k, v) for v in c[k]] for k in KINDS}  # noqa: E731
+    try:
+        inp = json.dumps({"cur": {k: [enc(k, d) for d in cur0[k]] for k in KINDS},
+                          "der": {k: [enc(k, d) for d in der.get(k, [])] for k in KINDS},
+                          "fixes": [[enc("order", (k[0], k[1], list(k[2]))), enc("order", v)] for k, v in (fixes or {}).items()],
+                          "hold": bool(hold), "per_line": per_line, "pairs": PAIRS[0] > 0,
+                          "dropped": [[x[0], list(x[1])] for x in (dropped or [])]})
+    except (TypeError, ValueError):
+        return drop_worse_py(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, der, kdirs, say, per_line,
+                             xdirs, fixes, dags, hold, dropped)
+    import itertools
+    num = itertools.count(1)
+    memo, logs, st = {}, [], {}
+
+    def key(c):
+        return tuple(["reg %s %s %s" % d for d in c["reg"]] + ["slot %s %s %d" % d for d in c["slot"]] +
+                     ["scratch %s %s %s" % d for d in c["scratch"]] + order_lines(c["order"]) +
+                     colour_lines(c["colour"]) + swap_lines(c["swap"]))
+
+    def run(cw):
+        c, what = cw
+        k = next(num)
+        progress("check %d: %s" % (k, what))
+        return forced_score(src, cl, os.path.join(keep, "trial%d" % k), func, fname, orig, c["reg"], c["slot"],
+                            c["scratch"], c["order"], c["colour"], c["swap"], with_log=True)
+
+    def score(c, what):
+        if key(c) not in memo:
+            memo[key(c)] = run((c, what))
+        sc, log = memo[key(c)]
+        logs.append(log)
+        return sc
+
+    def call(what, arg):
+        arg = json.loads(arg)
+        if what == "score":
+            sc = score(dec_all(arg["cur"]), arg["what"])
+            return json.dumps([sc[0], sc[1], len(logs) - 1])
+        if what == "score_many":
+            todo, seen = [], set()
+            for c, w in ((dec_all(x["cur"]), x["what"]) for x in arg):
+                if key(c) not in memo and key(c) not in seen:
+                    seen.add(key(c))
+                    todo.append((c, w))
+            if len(todo) > 1 and JOBS[0] > 1:
+                for (c, w), r in zip(todo, pmap(run, todo)):
+                    memo[key(c)] = r
+            return "null"
+        if what == "say":
+            say(arg)
+            return "null"
+        if what == "out_of_time":
+            return json.dumps(bool(out_of_time()))
+        if what == "noops":
+            return json.dumps(sorted(noops(dec_all(arg["cur"]), logs[arg["log"]])))
+        if what == "not_ready":
+            st["nr"] = not_ready_pairs(dec_all(arg["cur"]), logs[arg["log"]])
+            return json.dumps([[k, [[a_, b_, sorted(ps)] for a_, b_, ps in v]] for k, v in st["nr"].items()])
+        if what == "hold_pairs":
+            hp = hold_pairs([dec("order", v) for v in arg["order"]], {k: st["nr"][k] for k in arg["keep"]}, dags)
+            return json.dumps([[f, r, list(ch), True] for f, r, ch in hp])
+        if what == "partners":
+            st["partners"] = reg_swaps(dec_all(arg["cur"]), logs[arg["log"]], [tuple(d) for d in arg["der"]], func, fname)
+            return json.dumps(len(st["partners"]))
+        if what == "pair_stage":
+            kind, cur, out_ = arg["kind"], dec_all(arg["cur"]), [dec(arg["kind"], v) for v in arg["out"]]
+
+            def trial(units):
+                c = dict(cur, **{kind: cur[kind] + [u for u in units if u not in cur[kind]]})
+                sc = score(c, "pairs: %s" % " + ".join(text[kind](u) for u in units))
+                log, base = logs[-1], sum(len(c[k]) for k in KINDS[:KINDS.index(kind)])
+                return sc, lambda u: did_apply(log, base + c[kind].index(u))
+            kept, sc = pair_stage("the derived %s lines left out" % kind, out_, tuple(arg["best"]), trial, say=say,
+                                  partners=st.get("partners", []) if kind == "reg" else [], text=text[kind])
+            return json.dumps({"kept": [enc(kind, u) for u in kept], "sc": list(sc)})
+        raise ValueError("drop_worse: unknown question %r" % what)
+    r = json.loads(m.c2force_drop_worse(inp, call))
+    if dropped is not None:
+        dropped[:] = [(x[0], list(x[1])) for x in r["dropped"]]
+    if r["stopped"]:
+        skip_for_budget("checking the derived lines (%s)" % "; ".join(r["stopped"]))
+    cur = dec_all(r["cur"])
+    return cur["reg"], cur["slot"], cur["scratch"], cur["order"], cur["colour"], cur["swap"]
+
+
+def drop_worse_py(src, cl, keep, func, fname, asm_vs, dirs, sdirs, cdirs, odirs, der, kdirs=(), say=print, per_line=4,
+                  xdirs=(), fixes=None, dags=None, hold=True, dropped=None):
     """The derived directives of a kind (`der`: what this run derived, per kind) are left out when the forced code is
     closer to the original without them (bdiff, then rdiff: aligned scores). Kinds are tried downstream first (order,
     scratch, slot, reg: leaving out a later kind never invalidates the names an earlier one derived); a kept order or

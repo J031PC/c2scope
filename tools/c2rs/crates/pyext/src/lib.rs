@@ -28,6 +28,33 @@ fn c2force_minimize(lines: Vec<String>, passes: usize, ok: Bound<'_, PyAny>, log
     )
 }
 
+/// c2force_drop_worse(text, call) -> text: tools/c2force.py's drop_worse (crates/c2force search.rs). call(what,
+/// JSON text) -> JSON text asks Python (a forced compile and its score, the log's readings, a report line); an
+/// exception of it ends the search and is raised here.
+#[pyfunction]
+fn c2force_drop_worse(text: &str, call: Bound<'_, PyAny>) -> PyResult<String> {
+    let bad = |e: serde_json::Error| pyo3::exceptions::PyValueError::new_err(e.to_string());
+    let inp: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
+    let out = ::c2force::search::drop_worse(&inp, &mut |what: &str, arg: serde_json::Value| {
+        let r: String = call.call1((what, arg.to_string()))?.extract()?;
+        serde_json::from_str(&r).map_err(bad)
+    })?;
+    Ok(out.to_string())
+}
+
+/// c2force_pair_stage(text, call) -> text: tools/c2force.py's pair_stage (crates/c2force search.rs); call as for
+/// c2force_drop_worse.
+#[pyfunction]
+fn c2force_pair_stage(text: &str, call: Bound<'_, PyAny>) -> PyResult<String> {
+    let bad = |e: serde_json::Error| pyo3::exceptions::PyValueError::new_err(e.to_string());
+    let inp: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
+    let out = ::c2force::search::pair_stage(&inp, &mut |what: &str, arg: serde_json::Value| {
+        let r: String = call.call1((what, arg.to_string()))?.extract()?;
+        serde_json::from_str(&r).map_err(bad)
+    })?;
+    Ok(out.to_string())
+}
+
 /// lev(a, b) -> int: x64metrics.lev over two sequences of str.
 #[pyfunction]
 fn lev(a: Vec<String>, b: Vec<String>) -> usize {
@@ -124,6 +151,8 @@ fn split_sval(py: Python<'_>, s: &str) -> PyResult<Vec<PyObject>> {
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(c2force_call, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_minimize, m)?)?;
+    m.add_function(wrap_pyfunction!(c2force_drop_worse, m)?)?;
+    m.add_function(wrap_pyfunction!(c2force_pair_stage, m)?)?;
     m.add_function(wrap_pyfunction!(lev, m)?)?;
     m.add_function(wrap_pyfunction!(opcodes, m)?)?;
     m.add_function(wrap_pyfunction!(icount_align, m)?)?;

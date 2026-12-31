@@ -62,3 +62,540 @@ pub fn minimize<E>(
     log(&format!("#   minimize: stopped at the cap of {} passes; the last one still changed the set", passes))?;
     Ok(lines)
 }
+
+use serde_json::{json, Value};
+
+/// One directive of a search: `v` as Python holds it (a list; an order / hold chain is [func, region, [lex], hold]),
+/// its line, and the key two equal directives share (a chain's ignores order / hold, as Python's list equality).
+#[derive(Clone)]
+struct D {
+    v: Value,
+    text: String,
+    key: String,
+}
+
+const KINDS: [&str; 6] = ["reg", "slot", "scratch", "order", "colour", "swap"];
+
+fn order_text(v: &Value) -> String {
+    let ch: Vec<String> = v[2].as_array().map(|a| a.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
+    format!("{} {} {} {}", if v[3].as_bool().unwrap_or(false) { "hold" } else { "order" }, v[0].as_str().unwrap_or(""), v[1], ch.join(" < "))
+}
+
+fn dir(kind: &str, x: &Value) -> D {
+    let v = x["v"].clone();
+    if kind == "order" {
+        return chain(v);
+    }
+    D { key: v.to_string(), text: x["t"].as_str().unwrap_or("").to_string(), v }
+}
+
+fn chain(v: Value) -> D {
+    D { key: json!([v[0], v[1], v[2]]).to_string(), text: order_text(&v), v }
+}
+
+fn as_hold(d: &D) -> D {
+    chain(json!([d.v[0], d.v[1], d.v[2], true]))
+}
+
+fn has(l: &[D], d: &D) -> bool {
+    l.iter().any(|x| x.key == d.key)
+}
+
+#[derive(Clone)]
+struct Set(Vec<Vec<D>>);
+
+impl Set {
+    fn new(v: &Value) -> Set {
+        Set(KINDS.iter().map(|k| v[*k].as_array().map(|a| a.iter().map(|x| dir(k, x)).collect()).unwrap_or_default()).collect())
+    }
+    fn ix(kind: &str) -> usize {
+        KINDS.iter().position(|k| *k == kind).unwrap_or(0)
+    }
+    fn get(&self, kind: &str) -> &Vec<D> {
+        &self.0[Set::ix(kind)]
+    }
+    fn with(&self, kind: &str, l: Vec<D>) -> Set {
+        let mut c = self.clone();
+        c.0[Set::ix(kind)] = l;
+        c
+    }
+    fn base(&self, kind: &str) -> usize {
+        self.0[..Set::ix(kind)].iter().map(|l| l.len()).sum()
+    }
+    fn json(&self) -> Value {
+        let mut o = serde_json::Map::new();
+        for (k, l) in KINDS.iter().zip(&self.0) {
+            o.insert(k.to_string(), json!(l.iter().map(|d| d.v.clone()).collect::<Vec<_>>()));
+        }
+        Value::Object(o)
+    }
+}
+
+/// drop_worse (c2force.py): the derived directives of a kind are left out when the forced code is closer to the
+/// original without them; closed order chains, hold lines, each line of a small kind, each guessed reg line, then
+/// the pair trials. `call(what, argument)` asks Python: score ({cur, what} -> [bdiff, rdiff, log id]; one forced
+/// compile, memoized there), score_many ([{cur, what}]: compiled ahead together), noops ({cur, log} -> [[kind, index]]),
+/// not_ready ({cur, log} -> [[index, [[a, b, [lex]]]]]), hold_pairs ({order, keep} -> [chain]), out_of_time, say,
+/// partners ({cur, log, der} -> count) and pair_stage ({kind, cur, best, out} -> {kept: [{v, t}], sc}).
+/// IN {cur, der: {kind: [{v, t}]}, fixes: [[{v, t}, {v, t}]], hold, per_line, pairs, dropped: [[line, [why]]]}
+/// -> {cur: {kind: [v]}, dropped, stopped: [text]}
+pub fn drop_worse<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    type Sc = (i64, i64);
+    let mut cur = Set::new(&inp["cur"]);
+    let mut der = Set::new(&inp["der"]);
+    let hold = inp["hold"].as_bool().unwrap_or(true);
+    let per_line = inp["per_line"].as_u64().unwrap_or(4) as usize;
+    let mut dropped: Vec<(String, Vec<String>)> = inp["dropped"].as_array().map(|a| a.iter().map(|x| (
+        x[0].as_str().unwrap_or("").to_string(), x[1].as_array().map(|w| w.iter().map(|y| y.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default())).collect()).unwrap_or_default();
+    let fixes: Vec<(String, D)> = inp["fixes"].as_array().map(|a| a.iter().map(|x| (dir("order", &x[0]).key, dir("order", &x[1]))).collect()).unwrap_or_default();
+    let fx = |d: &D| fixes.iter().find(|(k, _)| *k == d.key).map_or_else(|| d.clone(), |(_, f)| f.clone());
+    let mut stopped: Vec<String> = vec![];
+    let mut blog;
+
+    macro_rules! score {
+        ($c:expr, $what:expr) => {{
+            let r = call("score", json!({"cur": $c.json(), "what": $what}))?;
+            ((r[0].as_i64().unwrap_or(0), r[1].as_i64().unwrap_or(0)), r[2].clone())
+        }};
+    }
+    macro_rules! score_many {
+        ($l:expr) => {{
+            let l: Vec<(Set, String)> = $l;
+            if !l.is_empty() {
+                call("score_many", json!(l.iter().map(|(c, w)| json!({"cur": c.json(), "what": w})).collect::<Vec<_>>()))?;
+            }
+        }};
+    }
+    macro_rules! say {
+        ($($a:tt)*) => { call("say", json!(format!($($a)*)))? };
+    }
+    macro_rules! timeout {
+        () => { call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) };
+    }
+    macro_rules! budget {
+        ($what:expr) => {{
+            let over = timeout!();
+            if over {
+                stopped.push($what.to_string());
+            }
+            over
+        }};
+    }
+    macro_rules! noops {
+        () => {{
+            let r = call("noops", json!({"cur": cur.json(), "log": blog}))?;
+            r.as_array().map(|a| a.iter().map(|x| (x[0].as_str().unwrap_or("").to_string(), x[1].as_u64().unwrap_or(0) as usize)).collect::<Vec<_>>()).unwrap_or_default()
+        }};
+    }
+
+    let (mut best, l): (Sc, Value) = score!(cur, "every derived directive");
+    blog = l;
+    say!("# derived directives checked against leaving each kind out: with all of them bdiff {} rdiff {}", best.0, best.1);
+    let nohold = "not tried: upstream's replay (--target upstream4) has no hold; the chain stays an order line, kept only if it brings the code closer, and cut to the part that applies";
+    let rep: Vec<D> = der.get("order").iter().filter(|d| fixes.iter().any(|(k, _)| *k == d.key) && has(cur.get("order"), d)).cloned().collect();
+    let closed = |c: &Set| c.with("order", c.get("order").iter().map(|d| fx(d)).collect());
+    let held = |c: &Set, rep: &[D]| c.with("order", c.get("order").iter().map(|d| if has(rep, d) { as_hold(d) } else { d.clone() }).collect());
+    if !rep.is_empty() && !timeout!() {
+        let mut l = vec![(closed(&cur), "the order chains closed over our DAG".to_string())];
+        if hold {
+            l.push((held(&cur, &rep), "the order chains as hold".to_string()));
+        }
+        score_many!(l);
+    }
+    if !rep.is_empty() && !budget!("the closed order chains") {
+        let trial = closed(&cur);
+        let (sc, l) = score!(trial, "the order chains closed over our DAG");
+        if sc <= best {
+            say!("# order chain(s) closed over the DAG predecessors they wait on (bdiff {} rdiff {} with the derived chains, {} {} closed):", best.0, best.1, sc.0, sc.1);
+            for d in &rep {
+                say!("#   {} -> {}", d.text, fx(d).text);
+            }
+            der = der.with("order", der.get("order").iter().map(|d| fx(d)).collect());
+            cur = trial;
+            best = sc;
+            blog = l;
+        } else if !hold {
+            say!("# order chain(s) closed over the DAG predecessors they wait on: worse (bdiff {} rdiff {} with the derived chains, {} {} closed), not used; as hold: not tried (--target upstream4)", best.0, best.1, sc.0, sc.1);
+            dropped.extend(rep.iter().map(|d| (as_hold(d).text, vec![nohold.to_string()])));
+        } else if !budget!("the closed chains as hold") {
+            say!("# order chain(s) closed over the DAG predecessors they wait on: worse (bdiff {} rdiff {} with the derived chains, {} {} closed), not used", best.0, best.1, sc.0, sc.1);
+            let trial = held(&cur, &rep);
+            let (sc, l) = score!(trial, "the order chains as hold");
+            if sc < best {
+                say!("# order chain(s) with a node before a predecessor it waits on, as hold (bdiff {} rdiff {} as order, {} {} as hold):", best.0, best.1, sc.0, sc.1);
+                for d in &rep {
+                    say!("#   {} -> {}", d.text, as_hold(d).text);
+                }
+                der = der.with("order", der.get("order").iter().map(|d| if has(&rep, d) { as_hold(d) } else { d.clone() }).collect());
+                cur = trial;
+                best = sc;
+                blog = l;
+            } else {
+                say!("# the same chain(s) as hold: not better (bdiff {} rdiff {}), not used", sc.0, sc.1);
+            }
+        }
+    }
+    // pairs of derived chains refused not-ready in the best compile: hold lines, else the whole chain as hold
+    let nr = call("not_ready", json!({"cur": cur.json(), "log": blog}))?;
+    let refused: Vec<(usize, Value)> = nr.as_array().map(|a| a.iter().map(|x| (x[0].as_u64().unwrap_or(0) as usize, x[1].clone()))
+        .filter(|(k, _)| cur.get("order").get(*k).map_or(false, |d| has(der.get("order"), d))).collect()).unwrap_or_default();
+    let hp: Vec<D> = call("hold_pairs", json!({"order": cur.get("order").iter().map(|d| d.v.clone()).collect::<Vec<_>>(), "keep": refused.iter().map(|(k, _)| *k).collect::<Vec<_>>()}))?
+        .as_array().map(|a| a.iter().map(|v| chain(v.clone())).collect()).unwrap_or_default();
+    let hl: Vec<D> = hp.iter().filter(|h| !has(cur.get("order"), h)).cloned().collect();
+    let same_region = |h: &D, d: &D| h.v[0] == d.v[0] && h.v[1] == d.v[1];
+    let whole: Vec<usize> = refused.iter().map(|(k, _)| *k).filter(|k| {
+        let d = &cur.get("order")[*k];
+        !d.v[3].as_bool().unwrap_or(false) && hp.iter().any(|h| same_region(h, d))
+    }).collect();
+    if !refused.is_empty() {
+        let mut srt: Vec<&(usize, Value)> = refused.iter().collect();
+        srt.sort_by_key(|(k, _)| *k);
+        say!("# order pairs refused not-ready in the derived chains: {}", srt.iter().map(|(k, v)| format!("r{} {}", cur.get("order")[*k].v[1],
+            v.as_array().map(|a| a.iter().map(|p| format!("{}<{} (lex {} waits on {})", p[0], p[1], p[0], p[2].as_array().map(|q| q.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(",")).unwrap_or_default())).collect::<Vec<_>>().join(" ")).unwrap_or_default())).collect::<Vec<_>>().join("; "));
+        if hp.is_empty() {
+            say!("#   no hold line: every blocking node waits on the later node through our DAG (a real edge: `schedwant.py ... --dagdiff` names it)");
+        }
+    }
+    let whole_order: Vec<D> = cur.get("order").iter().enumerate().map(|(k, d)| if whole.contains(&k) { as_hold(d) } else { d.clone() }).collect();
+    // (label, the trial's order lines, the lines added | None: the chains of `whole` as hold)
+    let mut hv: Vec<(&str, Vec<D>, Option<Vec<D>>)> = vec![
+        ("hold lines for the refused pairs", cur.get("order").iter().chain(hl.iter()).cloned().collect(), Some(hl.clone())),
+        ("the refused chains as hold", whole_order.clone(), None),
+    ];
+    if !hold {
+        let hn: Vec<D> = hl.iter().cloned().chain(whole.iter().map(|k| as_hold(&cur.get("order")[*k]))).collect();
+        if !hn.is_empty() {
+            say!("# hold lines for the refused pairs: not tried (--target upstream4 replays no hold): {}", hn.iter().map(|h| h.text.clone()).collect::<Vec<_>>().join("; "));
+            dropped.extend(hn.iter().map(|h| (h.text.clone(), vec![nohold.to_string()])));
+        }
+        hv.clear();
+    }
+    let live = |ad: &Option<Vec<D>>| ad.as_ref().map_or(!whole.is_empty(), |a| !a.is_empty());
+    if !timeout!() {
+        score_many!(hv.iter().filter(|(_, _, ad)| live(ad)).map(|(lb, o, _)| (cur.with("order", o.clone()), lb.to_string())).collect());
+    }
+    for (label, trial_order, add) in &hv {
+        if !live(add) || budget!(label) {
+            continue;
+        }
+        let trial = cur.with("order", trial_order.clone());
+        let (sc, l) = score!(trial, label);
+        if sc.0 + sc.1 < best.0 + best.1 {
+            say!("# {}: bdiff {} rdiff {} -> {} {}, kept:", label, best.0, best.1, sc.0, sc.1);
+            let shown: Vec<D> = match add { Some(a) => a.clone(), None => whole.iter().map(|k| trial_order[*k].clone()).collect() };
+            for d in &shown {
+                say!("#   {}", d.text);
+            }
+            der = match add {
+                Some(a) => der.with("order", der.get("order").iter().chain(a.iter()).cloned().collect()),
+                None => der.with("order", der.get("order").iter().map(|d| match cur.get("order").iter().position(|x| x.key == d.key) { Some(i) => trial_order[i].clone(), None => d.clone() }).collect()),
+            };
+            cur = trial;
+            best = sc;
+            blog = l;
+            break;
+        }
+        say!("# {}: not better (bdiff {} rdiff {} with them, {} {} without), not used", label, sc.0, sc.1, best.0, best.1);
+    }
+
+    let order6 = ["order", "scratch", "slot", "colour", "reg", "swap"];
+    let without = |c: &Set, kind: &str, mine: &[D]| c.with(kind, c.get(kind).iter().filter(|d| !has(mine, d)).cloned().collect());
+    let less = |c: &Set, kind: &str, d: &D| c.with(kind, c.get(kind).iter().filter(|x| x.key != d.key).cloned().collect());
+    if !timeout!() {
+        let nop = noops!();
+        let mut l = vec![];
+        for kind in order6 {
+            let mine: Vec<D> = der.get(kind).iter().filter(|d| has(cur.get(kind), d)).cloned().collect();
+            let base = cur.base(kind);
+            if mine.is_empty() || cur.get(kind).iter().enumerate().filter(|(_, d)| has(&mine, d)).all(|(k, _)| nop.iter().any(|(n, i)| n == kind && *i == base + k)) {
+                continue;
+            }
+            l.push((without(&cur, kind, &mine), format!("without the derived {} directives", kind)));
+        }
+        score_many!(l);
+    }
+    'kinds: for kind in order6 {
+        let mine: Vec<D> = der.get(kind).iter().filter(|d| has(cur.get(kind), d)).cloned().collect();
+        if mine.is_empty() {
+            continue;
+        }
+        let nop = noops!();
+        let base = cur.base(kind);
+        let idle: Vec<D> = cur.get(kind).iter().enumerate().filter(|(k, _)| nop.iter().any(|(n, i)| n == kind && *i == base + k)).map(|(_, d)| d.clone()).collect();
+        if mine.iter().all(|d| has(&idle, d)) {
+            say!("# the derived {} directive(s) did nothing in the forced compile (refused, not reached or c2's own choice): leaving them out gives the same code, not compiled again", kind);
+            continue;
+        }
+        if budget!(format!("leaving out the derived {} directives", kind)) {
+            break 'kinds;
+        }
+        let trial = without(&cur, kind, &mine);
+        let (sc, l) = score!(trial, format!("without the derived {} directives", kind));
+        if sc < best {
+            say!("# WARNING: the derived {} directive(s) made the forced code worse (bdiff {} rdiff {} with them, {} {} without): dropped:", kind, best.0, best.1, sc.0, sc.1);
+            for d in &mine {
+                say!("#   dropped  {}", d.text);
+                dropped.push((d.text.clone(), vec![format!("made the forced code worse with the other derived {} lines (bdiff {} rdiff {} with them, {} {} without)", kind, best.0, best.1, sc.0, sc.1)]));
+            }
+            cur = trial;
+            best = sc;
+            blog = l;
+            continue;
+        }
+        if (matches!(kind, "order" | "slot" | "colour" | "swap") && (2..=per_line).contains(&mine.len())) || (kind == "scratch" && (2..=2 * per_line).contains(&mine.len())) {
+            let skip = |d: &D| has(&idle, d) && kind != "slot";
+            if !timeout!() {
+                score_many!(mine.iter().filter(|d| !skip(d)).map(|d| (less(&cur, kind, d), format!("without {}", d.text))).collect());
+            }
+            for d in &mine {
+                if skip(d) {
+                    continue;
+                }
+                if budget!(format!("leaving out each derived {} line", kind)) {
+                    break;
+                }
+                let trial = less(&cur, kind, d);
+                let (sc, l) = score!(trial, format!("without {}", d.text));
+                if sc < best {
+                    say!("# WARNING: the derived line made the forced code worse (bdiff {} rdiff {} with it, {} {} without): dropped {}", best.0, best.1, sc.0, sc.1, d.text);
+                    dropped.push((d.text.clone(), vec![format!("made the forced code worse (bdiff {} rdiff {} with it, {} {} without)", best.0, best.1, sc.0, sc.1)]));
+                    cur = trial;
+                    best = sc;
+                    blog = l;
+                }
+            }
+        }
+        if kind == "reg" {
+            // a guess: every web of one name in the register it moves off (`VAR#1`, `VAR#2` ..), each tried alone
+            let name = |d: &D| d.v[1].as_str().unwrap_or("").split('#').next().unwrap_or("").to_string();
+            let mut groups: Vec<((Value, String), Vec<D>)> = vec![];
+            for d in mine.iter().filter(|d| d.v[1].as_str().map_or(false, |x| x.contains('#'))) {
+                let k = (d.v[0].clone(), name(d));
+                match groups.iter_mut().find(|(g, _)| *g == k) {
+                    Some((_, l)) => l.push(d.clone()),
+                    None => groups.push((k, vec![d.clone()])),
+                }
+            }
+            let guess: Vec<D> = groups.iter().filter(|(_, g)| (2..=per_line).contains(&g.len())).flat_map(|(_, g)| g.iter()).filter(|d| !has(&idle, d)).cloned().collect();
+            if !guess.is_empty() && !timeout!() {
+                score_many!(guess.iter().map(|d| (less(&cur, "reg", d), format!("without {}", d.text))).collect());
+            }
+            for d in &guess {
+                if !has(cur.get("reg"), d) {
+                    continue;
+                }
+                if budget!("leaving out each guessed reg line") {
+                    break;
+                }
+                let trial = less(&cur, "reg", d);
+                let (sc, l) = score!(trial, format!("without {}", d.text));
+                if sc < best {
+                    say!("# WARNING: the guessed line made the forced code worse (bdiff {} rdiff {} with it, {} {} without): dropped {}", best.0, best.1, sc.0, sc.1, d.text);
+                    dropped.push((d.text.clone(), vec![format!("a guess among the webs named {}, made the forced code worse (bdiff {} rdiff {} with it, {} {} without)", name(d), best.0, best.1, sc.0, sc.1)]));
+                    cur = trial;
+                    best = sc;
+                    blog = l;
+                }
+            }
+        }
+    }
+    // the pair trials (--pairs): the derived lines left out above, tried in pairs on top of what is kept
+    if inp["pairs"].as_bool().unwrap_or(false) {
+        for kind in ["reg", "slot", "colour", "scratch", "order", "swap"] {
+            let out: Vec<D> = der.get(kind).iter().filter(|d| !has(cur.get(kind), d)).cloned().collect();
+            let partners = if kind == "reg" {
+                call("partners", json!({"cur": cur.json(), "log": blog, "der": der.get("reg").iter().map(|d| d.v.clone()).collect::<Vec<_>>()}))?.as_u64().unwrap_or(0)
+            } else { 0 };
+            if out.len() < 2 && partners == 0 {
+                continue;
+            }
+            if budget!(format!("the {} pair trials", kind)) {
+                break;
+            }
+            let r = call("pair_stage", json!({"kind": kind, "cur": cur.json(), "best": [best.0, best.1], "out": out.iter().map(|d| d.v.clone()).collect::<Vec<_>>()}))?;
+            let kept: Vec<D> = r["kept"].as_array().map(|a| a.iter().map(|x| dir(kind, x)).collect()).unwrap_or_default();
+            if !kept.is_empty() {
+                let mut l = cur.get(kind).clone();
+                for u in &kept {
+                    if !has(&l, u) {
+                        l.push(u.clone());
+                    }
+                }
+                cur = cur.with(kind, l);
+                best = (r["sc"][0].as_i64().unwrap_or(0), r["sc"][1].as_i64().unwrap_or(0));
+                let (_, lg) = score!(cur, "the kept pairs");
+                blog = lg;
+                dropped.retain(|x| !kept.iter().any(|u| u.text == x.0));
+                let mut l = der.get(kind).clone();
+                for u in &kept {
+                    if !has(&l, u) {
+                        l.push(u.clone());
+                    }
+                }
+                der = der.with(kind, l);
+            }
+        }
+    }
+    Ok(json!({"cur": cur.json(), "dropped": dropped.iter().map(|(a, b)| json!([a, b])).collect::<Vec<_>>(), "stopped": stopped}))
+}
+
+/// Python's `a < b` for two scores as JSON: numbers, or lists of them compared element by element.
+fn key_less(a: &Value, b: &Value) -> bool {
+    use std::cmp::Ordering::*;
+    fn cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+        match (a.as_array(), b.as_array()) {
+            (Some(x), Some(y)) => {
+                for (p, q) in x.iter().zip(y) {
+                    let c = cmp(p, q);
+                    if c != Equal {
+                        return c;
+                    }
+                }
+                x.len().cmp(&y.len())
+            }
+            _ => a.as_f64().unwrap_or(0.0).partial_cmp(&b.as_f64().unwrap_or(0.0)).unwrap_or(Equal),
+        }
+    }
+    cmp(a, b) == Less
+}
+
+/// pair_stage (c2force.py): the moves of one search that only help together. Units are numbers into the caller's
+/// list; `eq` gives each its equality class, `text` its line. `call` asks Python: trial ([unit] -> null | {id, key
+/// | null, fmt}: one forced compile of the kept moves plus these), trial_many ([[unit]] -> [the same]), ok ({id, unit}
+/// -> bool: that unit applied in trial id), compat ([a, b] -> bool), out_of_time, say, progress.
+/// IN {what, pool: [unit], partners: [[a, b]], eq: [class], text: [line], best: {key, fmt}, cap, jobs, compat: bool}
+/// -> {added: [unit], best: trial id | null (the caller's), tried, stop: null | "cap" | "budget", pairs}
+pub fn pair_stage<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    use std::collections::HashMap;
+    let us = |v: &Value| -> Vec<usize> { v.as_array().map(|a| a.iter().map(|x| x.as_u64().unwrap_or(0) as usize).collect()).unwrap_or_default() };
+    let eq = us(&inp["eq"]);
+    let text: Vec<&str> = inp["text"].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("")).collect()).unwrap_or_default();
+    let (what, cap, jobs, has_compat) = (inp["what"].as_str().unwrap_or(""), inp["cap"].as_u64().unwrap_or(0) as usize, inp["jobs"].as_u64().unwrap_or(1) as usize, inp["compat"].as_bool().unwrap_or(false));
+    let pool = us(&inp["pool"]);
+    let same = |a: usize, b: usize| eq[a] == eq[b];
+    let mut pairs: Vec<(usize, usize)> = inp["partners"].as_array().map(|a| a.iter().map(|p| (p[0].as_u64().unwrap_or(0) as usize, p[1].as_u64().unwrap_or(0) as usize)).collect()).unwrap_or_default();
+    for i in 0..pool.len() {
+        for j in i + 1..pool.len() {
+            let (a, b) = (pool[i], pool[j]);
+            if pairs.iter().any(|&(x, y)| (same(x, a) && same(y, b)) || (same(x, b) && same(y, a))) {
+                continue;
+            }
+            if !has_compat || call("compat", json!([a, b]))?.as_bool().unwrap_or(false) {
+                pairs.push((a, b));
+            }
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(json!({"added": [], "best": null, "tried": 0, "stop": null, "pairs": 0}));
+    }
+    let (mut added, mut tried, mut stop): (Vec<usize>, usize, Option<&str>) = (vec![], 0usize, None);
+    let (mut memo, mut pre): (HashMap<Vec<usize>, Value>, HashMap<Vec<usize>, Value>) = (HashMap::new(), HashMap::new());
+    let (mut best_key, mut best_fmt, mut best_id) = (inp["best"]["key"].clone(), inp["best"]["fmt"].as_str().unwrap_or("").to_string(), Value::Null);
+    let kk = |l: &[usize]| -> Vec<usize> { l.iter().map(|u| eq[*u]).collect() };
+
+    // -> Err(stop word) | Ok(the trial's answer)
+    macro_rules! run {
+        ($units:expr) => {{
+            let units: Vec<usize> = $units;
+            let k = kk(&units);
+            if let Some(r) = memo.get(&k) {
+                Ok(r.clone())
+            } else if tried >= cap {
+                Err("cap")
+            } else if call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) {
+                Err("budget")
+            } else {
+                tried += 1;
+                call("progress", json!(format!("pair trial {} ({}): {}", tried, what, units[added.len().min(units.len())..].iter().map(|u| text[*u]).collect::<Vec<_>>().join(" + "))))?;
+                let r = match pre.remove(&k) { Some(r) => r, None => call("trial", json!(units))? };
+                memo.insert(k, r.clone());
+                Ok(r)
+            }
+        }};
+    }
+    macro_rules! skip {
+        ($a:expr, $b:expr) => {{
+            let (a, b): (usize, usize) = ($a, $b);
+            let mut s = added.iter().any(|x| same(*x, a) || same(*x, b));
+            if !s && has_compat {
+                'c: for x in &added {
+                    for y in [a, b] {
+                        if !call("compat", json!([x, y]))?.as_bool().unwrap_or(false) {
+                            s = true;
+                            break 'c;
+                        }
+                    }
+                }
+            }
+            s
+        }};
+    }
+    for at in 0..pairs.len() {
+        let (a, b) = pairs[at];
+        if skip!(a, b) {
+            continue;
+        }
+        let mut units = added.clone();
+        units.extend([a, b]);
+        if !pre.contains_key(&kk(&units)) && !memo.contains_key(&kk(&units)) && jobs > 1 {
+            // the pair trials the loop reaches next, compiled together
+            let (mut todo, mut seen): (Vec<Vec<usize>>, Vec<Vec<usize>>) = (vec![], vec![]);
+            for &(x, y) in &pairs[at..] {
+                if todo.len() >= jobs || tried + todo.len() >= cap {
+                    break;
+                }
+                let mut u = added.clone();
+                u.extend([x, y]);
+                let k = kk(&u);
+                if skip!(x, y) || memo.contains_key(&k) || pre.contains_key(&k) || seen.contains(&k) {
+                    continue;
+                }
+                seen.push(k);
+                todo.push(u);
+            }
+            if todo.len() > 1 && !call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) {
+                let rs = call("trial_many", json!(todo))?;
+                for (u, r) in todo.iter().zip(rs.as_array().cloned().unwrap_or_default()) {
+                    pre.insert(kk(u), r);
+                }
+            }
+        }
+        let r = match run!(units.clone()) {
+            Err(w) => {
+                stop = Some(w);
+                break;
+            }
+            Ok(r) if r.is_null() => {
+                stop = Some("cap");
+                break;
+            }
+            Ok(r) => r,
+        };
+        if r["key"].is_null() || !key_less(&r["key"], &best_key) {
+            continue;
+        }
+        if !(call("ok", json!({"id": r["id"], "unit": a}))?.as_bool().unwrap_or(false) && call("ok", json!({"id": r["id"], "unit": b}))?.as_bool().unwrap_or(false)) {
+            continue;
+        }
+        let (mut keep, mut sc, mut alone) = (vec![a, b], r.clone(), String::new());
+        for u in [a, b] {
+            let mut one = added.clone();
+            one.push(u);
+            if let Ok(r1) = run!(one) {
+                if !r1.is_null() && !r1["key"].is_null() && !key_less(&sc["key"], &r1["key"]) && call("ok", json!({"id": r1["id"], "unit": u}))?.as_bool().unwrap_or(false) {
+                    keep = vec![u];
+                    sc = r1;
+                    alone = format!(" (of the pair {} + {}, this one alone is as close)", text[a], text[b]);
+                    break;
+                }
+            }
+        }
+        call("say", json!(format!("# pair kept ({}): {} ({} -> {}){}", what, keep.iter().map(|u| text[*u]).collect::<Vec<_>>().join(" + "), best_fmt, sc["fmt"].as_str().unwrap_or(""), alone)))?;
+        added.extend(keep);
+        pre.clear();
+        best_key = sc["key"].clone();
+        best_fmt = sc["fmt"].as_str().unwrap_or("").to_string();
+        best_id = sc["id"].clone();
+    }
+    Ok(json!({"added": added, "best": best_id, "tried": tried, "stop": stop, "pairs": pairs.len()}))
+}
