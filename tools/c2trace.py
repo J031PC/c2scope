@@ -341,7 +341,15 @@ def _tc():
     return t
 
 
+# Compile servers (a Windows machine) for the traced compiles, used when one is reachable. REMOTE_CLIENTS comes from
+# ~/.config/c2trace-remote: one client per line, tried in order, each optionally followed by the build prefixes it serves
+# (`/path/client.py 13.10`). C2TRACE_REMOTE names one client instead, or 0 for none. A client is a Python script that takes
+# cl's arguments and the environment MB_RC_TC (the traced toolchain's directory name), MB_RC_TRACE_CFG and
+# MB_RC_TRACE_LOG; it ships the source and the headers it reaches, writes the listing, object and trace log back and exits
+# with cl's status, 75 (every slot is busy: asked again) or 76 (it cannot compile this: compiled here).
 def __getattr__(k):
+    if k == "REMOTE_CLIENTS":
+        return _tc().remote_clients(True)
     if k == "FORCE14":                    # 14.00's c2force points (the other builds' are in tools/c2builds)
         globals()[k] = json.loads(engine().force_1400())
         return globals()[k]
@@ -387,11 +395,6 @@ def run_pch(args, remote=True):
         if r is not None and r[0] == 0:
             return r
     return run_tool(args)
-
-
-def remote_configured():
-    """Is a compile server configured (and not turned off with C2TRACE_REMOTE=0)?"""
-    return bool(_tc().remote_clients(False))
 
 
 def local_refused():

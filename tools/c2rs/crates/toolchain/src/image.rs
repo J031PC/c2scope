@@ -153,7 +153,7 @@ impl Pe {
                 if v == 0 {
                     break;
                 }
-                let name = if v & 0x8000_0000 != 0 { ordinal_name(&dll, v & 0xffff) } else { text(v + 2) };
+                let name = if v & 0x8000_0000 != 0 { ordinal_name(dll, v & 0xffff) } else { text(v + 2) };
                 out.insert(self.base.wrapping_add(slots + 4 * k), format!("{}!{}", dll, name));
             }
         }

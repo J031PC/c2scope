@@ -54,3 +54,31 @@ pub fn free_bytes(dir: &str) -> Option<u64> {
     // SAFETY: w is NUL-terminated, `free` is a u64, and the other two may be null
     (unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } != 0).then_some(free)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN_QUERY: u32 = 0x8;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn GetTokenInformation(token: Handle, class: i32, info: *mut u32, len: u32, got: *mut u32) -> i32;
+    }
+
+    #[test]
+    fn a_tool_starts_without_file_virtualisation() {
+        let mut p = spawn(Command::new("cmd").args(["/c", "pause >nul & exit 3"]).stdin(std::process::Stdio::piped())).unwrap();
+        let mut on = 1u32;
+        // SAFETY: the child is alive (it waits for a key); the token is closed; `on` and `got` outlive the call
+        unsafe {
+            let (mut token, mut got): (Handle, u32) = (std::ptr::null_mut(), 0);
+            assert_ne!(OpenProcessToken(p.as_raw_handle() as Handle, TOKEN_QUERY, &mut token), 0);
+            assert_ne!(GetTokenInformation(token, TOKEN_VIRTUALIZATION_ENABLED, &mut on, 4, &mut got), 0);
+            CloseHandle(token);
+        }
+        assert_eq!(on, 0);
+        drop(p.stdin.take());
+        assert_eq!(p.wait().unwrap().code(), Some(3));
+    }
+}

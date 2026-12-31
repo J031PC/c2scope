@@ -42,6 +42,13 @@ pub struct TraceRequest<'a> {
     pub ltcg: Option<&'a dyn LtcgLink>,
 }
 
+impl<'a> TraceRequest<'a> {
+    pub fn new(src: &str, hooks: &[&str], cl: &[&str]) -> TraceRequest<'a> {
+        let own = |v: &[&str]| v.iter().map(|s| s.to_string()).collect();
+        TraceRequest { src: src.into(), hooks: own(hooks), cl: own(cl), ..Default::default() }
+    }
+}
+
 /// The code a /GL + /LTCG build generates: the traced compile is a link then.
 pub trait LtcgLink {
     /// what the link is made of besides cl's arguments: the plan's directory, the link's arguments

@@ -201,3 +201,4 @@ has no table: every tool was written for it first.
   profile counters with owner, copy and L key, scheduling regions with their issue order, flow sites) in a fixed form, beside
   `names:`; `names` and `numbers` add a `# note:` per given line that was refused or not reached and for a dropped profile
   (c2force.md "names", "numbers"). No DLL change.
+- 2026-12-31: traced compiles run in the Rust engine (`tools/c2rs/crates/toolchain`: hooks, trace configs, caches, Wine, composed units), on every build as before; `c2trace.py install` and `c2build.py setup` stay in Python (tracer.md "Rust: the traced-compile runner").

@@ -322,7 +322,7 @@ fn free_bytes(p: &str) -> Option<f64> {
     // SAFETY: c is NUL-terminated and `st` is a statvfs the call fills
     unsafe {
         let mut st: libc::statvfs = std::mem::zeroed();
-        (libc::statvfs(c.as_ptr(), &mut st) == 0).then(|| st.f_bavail as f64 * st.f_frsize as f64)
+        (libc::statvfs(c.as_ptr(), &mut st) == 0).then_some(st.f_bavail as f64 * st.f_frsize as f64)
     }
 }
 

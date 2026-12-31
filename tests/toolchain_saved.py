@@ -271,6 +271,7 @@ def ask(what, given=None):
     """One group's answers from an interpreter of its own (what: a build, or `any`)."""
     env = {k: v for k, v in os.environ.items() if k not in ENVS}
     env.update(C2SCOPE_NO_UPDATE_CHECK="1")
+    env.pop("C2_BUILD", None)
     if what != "any":
         env["C2_BUILD"] = what
     r = subprocess.run([sys.executable, os.path.abspath(__file__), "--child", what], input=json.dumps(given), env=env, cwd=HERE,

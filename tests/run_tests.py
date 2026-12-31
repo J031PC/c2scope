@@ -539,13 +539,23 @@ def symkeys_export_tests():
     out = symkeys("keys", SK, "--func", "no_such_fn", *FLAGS)
     check("symkeys: --func that matches nothing still lists the functions compiled",
           "no function matching no_such_fn" in out and all(n in out for n in names), True)
-    code = ("import sys; sys.path.insert(0, 'tools'); import c2trace as c\n"
-            "print(c.byfunc_said('begin 0\\n', '# c2trace base 1 hooks 2\\n# byfunc 1\\n'), c.byfunc_said('hook 0\\n', ''),"
-            " c.byfunc_said('hook 0\\nbegin 0\\n', '# c2trace base 1 hooks 2\\n'))")
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE)
-    check("c2trace: a c2trace.dll without `begin` is named once on stderr (its full log is read as before)",
-          (r.stdout.split(), "every function was logged" in r.stderr and "tools/c2trace.py install" in r.stderr),
-          (["True", "True", "False"], True))
+    begins = _c2b.table() is None or bool(_c2b.get("reader_name"))       # (a table without it never asks for `begin`)
+    # (a compile client of the test's own stands for a c2trace.dll that knows `begin`, and one that does not)
+    with tempfile.TemporaryDirectory() as d:
+        client = os.path.join(d, "client.py")
+        with open(client, "w") as f:
+            f.write("import os\nopen(os.environ['MB_RC_TRACE_LOG'], 'w').write('# c2trace base 1 hooks 2\\n' + os.environ['SAYS'] + '# end seq 0\\n')\n")
+        code = ("import sys; sys.path.insert(0, 'tools'); import c2trace as c\n"
+                "for by in (None, ('f', 0, 1), ('f', 0, 1)):\n"
+                "    r = c.run_trace('tests/data/eh_helpers.cpp', ['@Lower@4', '@Encode@4'], ['/TP'], quiet=True, func=False, byfunc=by)\n"
+                "    print(r[2], '# c2trace base' in r[4])\n    sys.stderr.write('|')\n")
+        got = []
+        for says in ("# byfunc 1\n", ""):
+            r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE,
+                               env=dict(os.environ, C2TRACE_REMOTE=client, SAYS=says, CCACHE="0"))
+            got.append((r.stdout.split(), ["reinstall it" in t for t in r.stderr.split("|")]))
+    check("c2trace: a c2trace.dll without `begin` is named once on stderr (its full log is read as before)", got,
+          [(["0", "True"] * 3, [False] * 4), (["0", "True"] * 3, [False, begins, False, False])])
 
 
 def symkeys_more_tests():

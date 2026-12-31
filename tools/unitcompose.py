@@ -176,7 +176,7 @@ def take_argv(argv=None, quiet=False):
         os.environ["C2TRACE_FUNC"] = func
     ACTIVE = _dict(native)
     if not quiet:
-        sys.stderr.write(said)
+        sys.stderr.write(said + "\n")
     return ACTIVE
 
 

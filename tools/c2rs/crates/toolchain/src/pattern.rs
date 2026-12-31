@@ -240,7 +240,7 @@ impl Parser<'_> {
                 let t: String = self.s[self.i + 1..end].iter().collect();
                 let (a, b) = t.split_once(',').unwrap_or((&t, &t));
                 let num = |x: &str, usual| if x.is_empty() { Some(usual) } else { x.parse().ok() };
-                let (Some(a), Some(b), true) = (num(a, 0), num(b, usize::MAX), t != "") else { return Ok(n) }; // a literal {
+                let (Some(a), Some(b), true) = (num(a, 0), num(b, usize::MAX), !t.is_empty()) else { return Ok(n) }; // a literal {
                 self.i = end;
                 (a, b)
             }
