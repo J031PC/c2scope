@@ -44,13 +44,16 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
   bundles of cl 13.10, 14.00, 15.00 and 17.00 x64; tests/run_tests.py runs it in `symkeys17_rs_tests`).
 - `tools/c2force.py`: the analyses that need no compile run in crates/c2force, in the Python process through the
   extension module (`c2scope_py.c2force(cmd, text)`; no process per question) or as `c2scope c2force CMD IN|-`; the
-  compiles, searches and reports stay in Python. `review`: the return-value and the register-argument review of a
+  compiles and the searches around them stay in Python. `review`: the return-value and the register-argument review of a
   forced compile (review.rs). `log`: every `# c2force` line of a trace log in one pass, all eleven tables
   (`force_log` .. `scratch_log`; log.rs), once per log. `frame`: the slot, colour and colour-membership derives from
   a slots snapshot and the original's offsets (frame.rs). `regs`: what the derive reads off a regs report (rows of a
   name, the DLL's ordinals, a prio line's number, the holder of a register, fpreg candidates; regs.rs). `sched`: the
   order derive's chain arithmetic (sched.rs). `flow`: the flow derive's candidates (flow.rs). `text`: directive lines,
-  a --target's limits, the inline derive's call census (text.rs). The swap
+  a --target's limits, the inline derive's call census (text.rs). `report`: the report's rows, one per directive
+  from its events (report.rs; the reg, spill, fpreg, prio, riscify, dest and swap rows in regs.rs).
+  `c2scope_py.c2force_minimize(lines, passes, ok, log, kept)`: the --minimize loop, each trial a call back into Python
+  (search.rs). The swap
   derive's lines come with the opsites answer (`swaps`, `swap_counts`). The Python code is kept under `*_py` names
   (the fallback and the reference): tests/c2force_rs_diff.py compares both on saved cases and their variants
   (`--asm` on any listings, `--logs` on any logs; `C2FORCE_RS_RECORD=FILE` records a run's questions).
