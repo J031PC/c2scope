@@ -1510,6 +1510,36 @@ def hookchk_cases():
     return n, bad
 
 
+def cs_text_cases():
+    """The Rust printer of x86 instructions in capstone's spelling (lib.rs CsFmt) against capstone, on windows of
+    the 14.00 c2.dll's code: sizes always, texts except where capstone names an instruction compilers do not emit."""
+    import capstone, pefile, random
+    R = random.Random(68)
+    path = os.path.join(C.c2trace.ROOT, "Bin", "c2.dll")
+    m = sys.modules.get("c2scope_py")
+    if not os.path.exists(path) or m is None:
+        return 0, 0
+    pe = pefile.PE(path, fast_load=True)
+    base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
+    t = next(x for x in pe.sections if x.Name.rstrip(b"\0") == b".text")
+    lo, hi = base + t.VirtualAddress, base + t.VirtualAddress + t.Misc_VirtualSize
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
+    rare = {"enter", "les", "lds", "retf", "lcall", "ljmp", "sal", "xlatb", "rcl", "rcr", "notrack", "sidt", "sgdt", "repz", "bound", "arpl"}
+    n = bad = 0
+    for _ in range(150):
+        va = R.randrange(lo, hi - 0x800)
+        cs = [(i.address, i.size, ("%s %s" % (i.mnemonic, i.op_str)).strip()) for i in md.disasm(img[va - base:va - base + 0x800], va)]
+        rs = [tuple(x) for x in json.loads(m.c2force("cstext", json.dumps({"path": path, "lo": va, "hi": va + 0x800})))]
+        for a_, b_ in zip(cs, rs):
+            n += 1
+            if a_[:2] != b_[:2] or (a_[2] != b_[2] and a_[2].split()[0] not in rare and " es," not in a_[2] and "s:[" not in a_[2]
+                                    and not a_[2].startswith(("mov es", "mov ds", "mov ss", "mov fs", "mov gs", "mov cs"))):
+                bad += 1
+                if bad <= 5:
+                    print("DIFF cs_text capstone %r rust %r" % (a_, b_))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1718,6 +1748,8 @@ def main():
         mn, mbad = orig_rows64_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = hookchk_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = cs_text_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

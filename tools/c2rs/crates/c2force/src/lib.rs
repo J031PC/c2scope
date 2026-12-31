@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "cstext" => cs_text_cmd(&inp).map(|v| v.to_string()),
         "hookchk64" => hookchk64(&inp).map(|v| v.to_string()),
         "hookchk" => hookchk(inp["path"].as_str().unwrap_or(""), inp["at"].as_u64().unwrap_or(0)).map(|v| v.to_string()),
         "origrows64" => orig_rows64(inp["text"].as_str().unwrap_or("")).map(|v| v.to_string()),
@@ -491,4 +492,121 @@ fn hookchk64(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
         }
     }
     Ok(serde_json::json!(probs))
+}
+
+/// One instruction as capstone's x86 Intel syntax prints it: "mnemonic operands".
+pub(crate) struct CsFmt(iced_x86::IntelFormatter);
+
+impl CsFmt {
+    pub(crate) fn new() -> CsFmt {
+        use iced_x86::Formatter;
+        let mut f = iced_x86::IntelFormatter::new();
+        let o = f.options_mut();
+        o.set_hex_prefix("0x");
+        o.set_hex_suffix("");
+        o.set_uppercase_hex(false);
+        o.set_space_after_operand_separator(true);
+        o.set_space_between_memory_add_operators(true);
+        o.set_memory_size_options(iced_x86::MemorySizeOptions::Always);
+        o.set_show_branch_size(false);
+        o.set_branch_leading_zeros(false);
+        o.set_rip_relative_addresses(true);
+        o.set_small_hex_numbers_in_decimal(true);
+        o.set_signed_immediate_operands(false);
+        o.set_signed_memory_displacements(true);
+        o.set_displacement_leading_zeros(false);
+        o.set_leading_zeros(false);
+        CsFmt(f)
+    }
+    pub(crate) fn text(&mut self, i: &iced_x86::Instruction) -> String {
+        use iced_x86::Formatter;
+        use iced_x86::{Mnemonic as M, OpKind};
+        let mut s = String::new();
+        self.0.format(i, &mut s);
+        let m = i.mnemonic();
+        // a sign-extended 8-bit immediate: capstone prints it signed, except for and / or / xor / test
+        let k = i.op_count().saturating_sub(1);
+        if i.op_count() > 0 && !matches!(m, M::And | M::Or | M::Xor | M::Test | M::Enter) {
+            let neg = match i.op_kind(k) {
+                OpKind::Immediate8to32 => { let v = i.immediate8to32(); (v < 0).then(|| (format!("0x{:x}", v as u32), -(v as i64))) }
+                OpKind::Immediate8to16 => { let v = i.immediate8to16(); (v < 0).then(|| (format!("0x{:x}", v as u16), -(v as i64))) }
+                _ => None,
+            };
+            if let Some((un, v)) = neg {
+                if s.ends_with(&un) {
+                    s.truncate(s.len() - un.len());
+                    s.push_str(&if v <= 9 { format!("-{}", v) } else { format!("-0x{:x}", v) });
+                }
+            }
+        }
+        if m == M::Imul && i.op_count() == 3 && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register() {
+            if let Some((a, b)) = s.split_once(", ") {
+                if !b.contains(", ") {
+                    let r = a.rsplit(' ').next().unwrap_or("");
+                    s = format!("{}, {}, {}", a, r, b);
+                }
+            }
+        }
+        // x87: capstone leaves the implied st out, names st(0) in fcmov, and always names st(1)
+        if s.starts_with('f') {
+            if let Some((mn, ops)) = s.split_once(' ') {
+                let ops = if mn.starts_with("fcmov") {
+                    ops.replacen("st, ", "st(0), ", 1)
+                } else {
+                    let o = ops.strip_prefix("st, ").unwrap_or(ops);
+                    match o.strip_suffix(", st") {
+                        Some(x) if matches!(mn, "fadd" | "fmul" | "fsub" | "fsubr" | "fdiv" | "fdivr") => format!("{}, st(0)", x),
+                        Some(x) => x.to_string(),
+                        None => o.to_string(),
+                    }
+                };
+                s = format!("{} {}", mn, ops);
+            } else if i.op_count() == 2 && (i.op0_register() == iced_x86::Register::ST1 || i.op1_register() == iced_x86::Register::ST1) {
+                s.push_str(" st(1)");
+            }
+        }
+        let size = |c: iced_x86::Code| -> &'static str { let n = format!("{:?}", c); if n.contains("m8") || n.ends_with("b") || n.contains("_AL") { "byte" } else if n.contains("m16") || n.contains("_AX") { "word" } else { "dword" } };
+        let pre = if i.has_rep_prefix() { if matches!(m, M::Cmpsb | M::Cmpsw | M::Cmpsd | M::Scasb | M::Scasw | M::Scasd) { "repe " } else { "rep " } } else if i.has_repne_prefix() { "repne " } else { "" };
+        let plain = i.segment_prefix() == iced_x86::Register::None && i.memory_base() != iced_x86::Register::SI && i.memory_base() != iced_x86::Register::DI;
+        if plain {
+            let z = size(i.code());
+            let acc = match z { "byte" => "al", "word" => "ax", _ => "eax" };
+            let t = match m {
+                M::Movsb | M::Movsw | M::Movsd if i.op0_kind() != OpKind::Register => Some(format!("{} ptr es:[edi], {} ptr [esi]", z, z)),
+                M::Cmpsb | M::Cmpsw | M::Cmpsd if i.op0_kind() != OpKind::Register => Some(format!("{} ptr [esi], {} ptr es:[edi]", z, z)),
+                M::Stosb | M::Stosw | M::Stosd => Some(format!("{} ptr es:[edi], {}", z, acc)),
+                M::Scasb | M::Scasw | M::Scasd => Some(format!("{}, {} ptr es:[edi]", acc, z)),
+                M::Lodsb | M::Lodsw | M::Lodsd => Some(format!("{}, {} ptr [esi]", acc, z)),
+                M::Insb | M::Insw | M::Insd => Some(format!("{} ptr es:[edi], dx", z)),
+                M::Outsb | M::Outsw | M::Outsd => Some(format!("dx, {} ptr [esi]", z)),
+                _ => None,
+            };
+            if let Some(t) = t {
+                let mn = format!("{:?}", m).to_lowercase();
+                s = format!("{}{} {}", pre, mn, t);
+            }
+        }
+        if s.contains("tbyte ptr") {
+            s = s.replace("tbyte ptr", "xword ptr");
+        }
+        if s.contains("*1 ") {
+            s = s.replace("*1 ", " ");
+        }
+        match s.as_str() {
+            "ret far" => "retf".to_string(),
+            "pushad" => "pushal".to_string(),
+            "popad" => "popal".to_string(),
+            "fwait" => "wait".to_string(),
+            _ => s,
+        }
+    }
+}
+
+/// IN {path, lo, hi}: the linear decode of [lo, hi) of a 32-bit PE image -> [[address, size, text]]
+fn cs_text_cmd(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let (base, img, _lo, _hi) = pe_image(inp["path"].as_str().unwrap_or(""))?;
+    let mut f = CsFmt::new();
+    let rows: Vec<serde_json::Value> = decode32(&img, base, inp["lo"].as_u64().unwrap_or(0), inp["hi"].as_u64().unwrap_or(0)).iter()
+        .map(|i| serde_json::json!([i.ip(), i.len(), f.text(i)])).collect();
+    Ok(serde_json::json!(rows))
 }
