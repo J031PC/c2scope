@@ -265,10 +265,24 @@ def main():
     for t, v in votes.items():
         for n, c in v.items():
             rvotes[n][t] += c
+    # an end's most aligned partner; but one stray alignment must not tie a callee to another's group: a target whose
+    # best name is mostly another target's (three times as often) is left without a partner here, for the pairing by
+    # position below, and gets the edge back if that finds none (the same for a name)
+    stray = []
     for t, v in votes.items():
-        edges.add((t, v.most_common(1)[0][0]))
+        n, c = v.most_common(1)[0]
+        t2, c2 = rvotes[n].most_common(1)[0]
+        if t2 != t and 3 * c <= c2:
+            stray.append((t, n, "o"))
+        else:
+            edges.add((t, n))
     for n, v in rvotes.items():
-        edges.add((v.most_common(1)[0][0], n))
+        t, c = v.most_common(1)[0]
+        n2, c2 = votes[t].most_common(1)[0]
+        if n2 != n and 3 * c <= c2:
+            stray.append((t, n, "d"))
+        else:
+            edges.add((t, n))
     by_addr = {}
     for t in no:
         if addr_of(t) is not None:
@@ -368,79 +382,105 @@ def main():
               "(the draft's are spelled like `%s`; a names-file name is matched whole, without its decoration, or as "
               "a part of the draft's name). Pairing by the aligned call sites and by position instead%s\n" % (
                   len(label), ex, ": %d callee(s) paired by position" % len(positional) if positional else ""))
-    parent = {}
+    for _pass in range(5):
+        parent = {}
 
-    def find(x):
-        while parent.setdefault(x, x) != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-    for t, n in edges:
-        parent[find(("o", t))] = find(("d", n))
-    groups = collections.defaultdict(lambda: ([], []))
-    for t in no:
-        groups[find(("o", t))][0].append(t)
-    for n in nd:
-        groups[find(("d", n))][1].append(n)
+        def find(x):
+            while parent.setdefault(x, x) != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+        for t, n in edges:
+            parent[find(("o", t))] = find(("d", n))
+        groups = collections.defaultdict(lambda: ([], []))
+        for t in no:
+            groups[find(("o", t))][0].append(t)
+        for n in nd:
+            groups[find(("d", n))][1].append(n)
 
-    def tname(t):
-        return "%s [%s]" % (t, label[t]) if t in label else t
-    rows, lone_o, lone_d, helpers = [], [], [], []
-    canon = {}
-    for g, (ts, ns) in groups.items():
-        ts.sort(key=lambda t: -no[t]), ns.sort(key=lambda n: -nd[n])
-        c_o, c_d = sum(no[t] for t in ts), sum(nd[n] for n in ns)
-        hn = next((h for h in map(helper_note, ns + [label[t] for t in ts if t in label]) if h), None)
-        if ts and ns:
-            text = "%s = %s" % (" / ".join(ns), ", ".join(map(tname, ts)))
-            note = "" if c_o == c_d else fewer_note(c_o, c_d, ns, have)
-            more = []
-            if len(ns) > 1:
-                # the draft's own count per name stays visible: one of the names may be calls the original expands
-                per = "%s: %s in the draft, %d in the original" % (
-                    ", ".join(ts), " + ".join("%s %d" % (n, nd[n]) for n in ns), c_o)
-                eq = [n for n in ns if nd[n] == c_o]
-                if c_o != c_d and len(eq) == 1:
-                    per += " (%s alone has the original's count: the original probably expands, or lacks, the %d " \
-                           "call(s) of %s)" % (eq[0], c_d - c_o, " / ".join(n for n in ns if n != eq[0]))
-                note, more = "", [per] + [note] * bool(note)
-                more.append("%d draft names at one address of the original, counted as one callee (identical functions "
-                            "folded by the linker, or one function under two names)" % len(ns))
-            if len(ts) > 1:
-                more.append("%d addresses of the original aligned with this one name (overloads, or a wrong alignment)"
-                            % len(ts))
-            src = sorted({how[e] for e in how if e[0] in ts and e[1] in ns})
-            if src:
-                more.append("paired by " + " and ".join(src))
-            note = "; ".join([note] * bool(note) + more)
-        elif ts:
-            text = tname(ts[0]) + " (never aligned with a draft call)"
-            note = ("a call through an absolute address (an import table slot, or a function pointer global): "
-                    "nothing to expand; ours calls it under another name (an `__imp_` symbol), or lacks these calls"
-                    if "[" in ts[0] else "ours expands every site, or calls it under another name")
-            lone_o.append(ts[0])
-        else:
-            text = ns[0] + " (never aligned)"
-            note = ("an import: nothing to expand; the original calls it under another address (its import table "
-                    "slot, `call dword ptr [0x..]`), or lacks these calls" if "__imp_" in ns[0] else
-                    "the original expands these sites, or calls it under another address")
-            lone_d.append(ns[0])
-        for x in ts:
-            canon[("o", x)] = text
-        for x in ns:
-            canon[("d", x)] = text
-        if hn and c_o != c_d:
-            helpers.append((text, c_o, c_d, hn))
-            lone_o[:] = [t for t in lone_o if t not in ts]
-            lone_d[:] = [n for n in lone_d if n not in ns]
-        else:
-            rows.append((text, c_o, c_d, note))
-    # two callees without a partner, the same number of calls, standing at the same places of the two call sequences:
-    # probably one function the instruction alignment never met
-    so = [(canon[("o", t)], tname(t), "0x%x" % o.addrs[i]) for i, t in co]
-    sd = [(canon[("d", n)], n, "+0x%x" % d.addrs[j]) for j, n in cd]
-    suggest = [(t, n, no[t]) for t, n in suggestions(so, sd, [(canon[("o", t)], t) for t in lone_o],
-                                                     [(canon[("d", n)], n) for n in lone_d])]
+        def tname(t):
+            return "%s [%s]" % (t, label[t]) if t in label else t
+        rows, lone_o, lone_d, helpers = [], [], [], []
+        canon = {}
+        for g, (ts, ns) in groups.items():
+            ts.sort(key=lambda t: -no[t]), ns.sort(key=lambda n: -nd[n])
+            c_o, c_d = sum(no[t] for t in ts), sum(nd[n] for n in ns)
+            hn = next((h for h in map(helper_note, ns + [label[t] for t in ts if t in label]) if h), None)
+            if ts and ns:
+                text = "%s = %s" % (" / ".join(ns), ", ".join(map(tname, ts)))
+                note = "" if c_o == c_d else fewer_note(c_o, c_d, ns, have)
+                more = []
+                if len(ns) > 1:
+                    # the draft's own count per name stays visible: one of the names may be calls the original expands
+                    per = "%s: %s in the draft, %d in the original" % (
+                        ", ".join(ts), " + ".join("%s %d" % (n, nd[n]) for n in ns), c_o)
+                    eq = [n for n in ns if nd[n] == c_o]
+                    if c_o != c_d and len(eq) == 1:
+                        per += " (%s alone has the original's count: the original probably expands, or lacks, the %d " \
+                               "call(s) of %s)" % (eq[0], c_d - c_o, " / ".join(n for n in ns if n != eq[0]))
+                    note, more = "", [per] + [note] * bool(note)
+                    more.append("%d draft names at one address of the original, counted as one callee (identical functions "
+                                "folded by the linker, or one function under two names)" % len(ns))
+                if len(ts) > 1:
+                    more.append("%d addresses of the original aligned with this one name (overloads, or a wrong alignment)"
+                                % len(ts))
+                src = sorted({how[e] for e in how if e[0] in ts and e[1] in ns})
+                if src:
+                    more.append("paired by " + " and ".join(src))
+                note = "; ".join([note] * bool(note) + more)
+            elif ts:
+                text = tname(ts[0]) + " (never aligned with a draft call)"
+                note = ("a call through an absolute address (an import table slot, or a function pointer global): "
+                        "nothing to expand; ours calls it under another name (an `__imp_` symbol), or lacks these calls"
+                        if "[" in ts[0] else "ours expands every site, or calls it under another name")
+                lone_o.append(ts[0])
+            else:
+                text = ns[0] + " (never aligned)"
+                note = ("an import: nothing to expand; the original calls it under another address (its import table "
+                        "slot, `call dword ptr [0x..]`), or lacks these calls" if "__imp_" in ns[0] else
+                        "the original expands these sites, or calls it under another address")
+                lone_d.append(ns[0])
+            for x in ts:
+                canon[("o", x)] = text
+            for x in ns:
+                canon[("d", x)] = text
+            if hn and c_o != c_d:
+                helpers.append((text, c_o, c_d, hn))
+                lone_o[:] = [t for t in lone_o if t not in ts]
+                lone_d[:] = [n for n in lone_d if n not in ns]
+            else:
+                rows.append((text, c_o, c_d, note))
+        # two callees without a partner, the same number of calls, standing at the same places of the two call sequences:
+        # probably one function the instruction alignment never met
+        so = [(canon[("o", t)], tname(t), "0x%x" % o.addrs[i]) for i, t in co]
+        sd = [(canon[("d", n)], n, "+0x%x" % d.addrs[j]) for j, n in cd]
+        suggest = [(t, n, no[t]) for t, n in suggestions(so, sd, [(canon[("o", t)], t) for t in lone_o],
+                                                         [(canon[("d", n)], n) for n in lone_d])]
+        # a suggestion is taken as a pairing (one row, marked): the same number of calls at the same places of the
+        # two call sequences; or, failing that, the only callee without a partner on each side with that number
+        more_ = [(t, n, "position (the same number of calls at the same places of the two call sequences; "
+                  "--names ADDR=NAME confirms it)") for t, n, _c in suggest
+                 if not helper_note(n) and "[" not in t and "__imp_" not in n]
+        taken_o, taken_d = {x[0] for x in more_}, {x[1] for x in more_}
+        for t in lone_o:
+            if t in taken_o or "[" in t:
+                continue
+            same = [n for n in lone_d if nd[n] == no[t] and n not in taken_d and "__imp_" not in n and not helper_note(n)]
+            if len(same) == 1 and sum(1 for u in lone_o if no[u] == no[t] and "[" not in u) == 1:
+                more_.append((t, same[0], "count (the only callee without a partner on each side with %d call(s); a "
+                              "guess: --names ADDR=NAME confirms it)" % no[t]))
+                taken_d.add(same[0])
+        if more_ and _pass < 2:
+            for t, n, why in more_:
+                edges.add((t, n))
+                how[(t, n)] = why
+            continue
+        back = [(t, n) for t, n, end in stray       # no partner by position or count either: the alignment's
+                if not any((e[0] == t) if end == "o" else (e[1] == n) for e in edges)]     # reading stands
+        stray = []
+        if not back:
+            break
+        edges.update(back)
     # an import on both sides under two spellings: a call through an absolute address (the IAT slot) in the original,
     # an `__imp_` symbol in the draft, the same number of calls, and no other such pair with that number
     imports = []

@@ -49,6 +49,13 @@ Reading it:
   k-th here. Taken only when both have no partner yet, each is the other's most frequent partner, and the pairs cover
   at least half of both callees' calls. It is a reading by position: `--names ADDR=NAME` confirms it, and a wrong one
   shows as a callee paired with a name that means something else.
+  Also `paired by position (the same number of calls at the same places of the two call sequences ..)`: what was a
+  `probably one function each` suggestion is now one row (imports stay a suggestion), and `paired by count`: the
+  only callee without a partner on each side with that number of calls (a guess, said so in the row).
+- One stray alignment does not merge two callees: an address aligned with a name that is aligned three times as
+  often with another address (the original calls X where the draft calls M once more, the code before the two calls
+  being the same) is left without a partner there and paired by position or count; only when that finds nothing
+  does the alignment's reading stand (`2 addresses of the original aligned with this one name`).
 - `names file: .. none of its names matches a callee of the draft`: the file names callees the original calls here,
   and no name is a draft callee whole, without its decoration, or as a part of one (the line shows how the draft
   spells one). The file then only labels the addresses; pairing goes by aligned call sites and by position.

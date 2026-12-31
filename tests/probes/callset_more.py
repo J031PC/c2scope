@@ -172,3 +172,22 @@ def callset_position_tests():
 
 
 callset_position_tests()
+
+
+def callset_stray_tests():
+    # stray_orig.s / stray_draft.s (generated, no compile): the original calls 0x402000 four times and 0xd99ac0 once;
+    # the draft calls ?Mul five times (once where the original calls 0xd99ac0: the code before the two calls is the
+    # same) and ?ComputeBodyDistance once elsewhere. One stray alignment must not tie 0xd99ac0 to ?Mul's row
+    D = os.path.join(HERE, "tests", "data", "callset")
+    out = subprocess.run([sys.executable, os.path.join(HERE, "tools", "callset.py"), os.path.join(D, "stray_orig.s"),
+                          os.path.join(D, "stray_draft.s")], capture_output=True, text=True, cwd=HERE).stdout
+    if VERBOSE:
+        print(out)
+    check("callset: a callee aligned once with another callee's name (that name mostly another address's) is not "
+          "merged into that row; it is paired with the draft's unpaired name of the same count, one row, marked",
+          (bool(re.search(r"\?ComputeBodyDistance@Phys@@QAEMPAVBody@@@Z = 0xd99ac0\s+1\s+1\s+paired by position", out)),
+           bool(re.search(r"\?Mul@Quat@@QBE\?AV1@ABV1@@Z = 0x402000\s+4\s+5\s+draft \+1", out)),
+           "never aligned" in out, "2 addresses of the original" in out), (True, True, False, False))
+
+
+callset_stray_tests()
