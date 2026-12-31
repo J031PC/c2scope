@@ -415,7 +415,13 @@ def pair_diff(a, b, A, B, fr_a, fr_b):
                 out.append(("value", "operand size"))
         elif x.kind == "i" and y.kind == "i":
             if a.mn in ("sub", "add") and oa[0].kind == "r" and fam(oa[0].reg) == "sp":
-                out.append(("frame", (x.text, y.text)))
+                # the frame's size is the prologue's `sub esp, N` and the epilogue's `add esp, N` of that N; any
+                # other `add esp, K` pops a call's arguments
+                fa_, fb_ = getattr(A, "frame", None), getattr(B, "frame", None)
+                if a.mn == "sub" or x.text == fa_ and y.text == fb_:
+                    out.append(("frame", (x.text, y.text)))
+                else:
+                    out.append(("args", (x.text, y.text)))
             else:
                 out.append(("value", "%s/%s" % (x.text, y.text)))
         else:
@@ -996,7 +1002,7 @@ def classify(A, B):
     # eax; mov [esp+12], ecx` issued the other way round) pair up position by position; their exact keys are the
     # same multiset on both sides
     cross = collections.defaultdict(list)
-    vpairs, members, crossed = [], [], set()
+    vpairs, members, crossed, argdiff = [], [], set(), []
     allsubs = collections.Counter(d for tg in tags for t, d in tg if t == "reg")
     k = 0
     while k < len(pairs):
@@ -1116,6 +1122,9 @@ def classify(A, B):
                 comp["values"] += 1
                 if len(det["values"]) < 4:
                     det["values"].append("%s %s" % (a.mn, d))
+            elif t == "args":
+                call = next((A[q] for q in range(i - 1, max(i - 12, -1), -1) if A[q].mn == "call"), None)
+                argdiff.append((a.va, b.va, d[0], d[1], ("0x%x" % call.va) if call and call.va is not None else "?"))
             elif t == "member":
                 members.append((k, a.va, b.va, a.mn, b.mn) + tuple(d))
             elif t == "choice":
@@ -1263,6 +1272,22 @@ def classify(A, B):
     elif cls == "values" and bias_n and comp["values"] == bias_n:
         res["sub"] = "biased-pointer"
     res["detail"] = ["%s: %s" % (c, "; ".join(det[c][:4])) for c in ORDER if comp.get(c) and det.get(c)]
+    if argdiff:                         # another number of pushed argument bytes at a call: a calling convention
+        num = lambda t: int(t, 0) if re.fullmatch(r"-?(?:0x[0-9a-f]+|\d+)", t) else 0
+        h = lambda v: "0x%x" % v if v is not None else "?"
+        more = sum(1 for m in argdiff if num(m[3]) > num(m[2]))
+        who = "the draft pushes more" if more * 2 >= len(argdiff) else "the original pushes more"
+        res["detail"].insert(0, "calls (arguments): %d call(s) pop another number of argument bytes (%s; this is not "
+                             "the frame's size, which is the prologue's): %s. One argument more or fewer on the stack "
+                             "at a call to the same function means the other side passes it in a register: a custom "
+                             "calling convention, which only a whole-program build makes (/GL + /LTCG: a callee with "
+                             "its first argument in eax, a dead parameter dropped). Derive under it: `c2ltcg.py`, "
+                             "`c2force.py SRC --func F --asm-vs ORIG.s --ltcg -- FLAGS`; each callee's convention read "
+                             "from the original: `ltcgstub.py callees EXE VA`" % (
+                                 len(argdiff), who, "; ".join(
+                                     "after the call at %s: add esp, %s at %s / add esp, %s at %s" % (
+                                         m[4], m[2], h(m[0]), m[3], h(m[1])) for m in argdiff[:4])))
+        comp["calls"] = comp.get("calls", 0) + len(argdiff)
     if members:                         # a line of its own, before the classes' lines
         res["detail"].insert(0, "values (member): " + member_line)
     return res

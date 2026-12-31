@@ -113,3 +113,20 @@ def neartriage_member_site_tests():
 
 
 neartriage_member_site_tests()
+
+
+def neartriage_args_tests():
+    # `add esp, N` after a call is not the frame's size (tests/data/neartriage_counts/args_*.s, written by hand)
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "args_orig.s"),
+                        os.path.join(D, "args_draft.s"), "-v"], capture_output=True, text=True, cwd=HERE).stdout
+    check("neartriage: both prologues `sub esp, 0x1c` and another `add esp, N` after a call: no frame-size, a `calls "
+          "(arguments)` line with the call, both clean-ups, and the /GL + /LTCG tools",
+          ("frame-size" in r, "calls (arguments): 1 call(s) pop another number of argument bytes (the draft pushes more"
+           in r, "after the call at 0x40100d: add esp, 0x8 at 0x401012 / add esp, 0xc at 0x13" in r,
+           all(w in r for w in ("/GL + /LTCG", "c2ltcg.py", "--ltcg", "ltcgstub.py"))), (False, True, True, True))
+
+
+neartriage_args_tests()

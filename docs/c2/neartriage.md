@@ -276,6 +276,12 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   at least twice more often. That side's source reads the member at each use (`p->n` written out, an accessor, a
   store or call between two reads), the other's keeps a local: docs/c2/loadcse.md says which reads c2 reuses and
   which it reloads.
+- `calls (arguments): N call(s) pop another number of argument bytes ..: after the call at 0x..: add esp, 0x8 at ..
+  / add esp, 0xc at ..` (a detail line of the row): an `add esp, K` that is not the epilogue's (K is not the
+  prologue's `sub esp, N`) pops a call's arguments, so it is never `frame-size`, which is read from the prologue
+  alone. One argument more on the stack at a call to the same function means the other side passes it in a
+  register: a custom calling convention, which only a whole-program build makes (/GL + /LTCG). Tools: `c2ltcg.py`,
+  `c2force.py --ltcg`, `ltcgstub.py callees EXE VA`.
 - `values (member): another member at 2 paired site(s), original / draft: 0x401003 \`movsx word ptr [esi+0x2bc]\` /
   0x3 \`movzx word ptr [esi+0x2b4]\`; ..` (a detail line of the row, the first one): paired instructions through one
   non-frame pointer whose displacement differs and nothing else about the address, with both addresses; also one
