@@ -677,6 +677,7 @@ def unbias(A, B):
             else:
                 gone_a.add(k)
         gone_b.update(rest)
+    at = lambda S, k: ("0x%x" % S[k].va) if S[k].va is not None else "instruction %d" % k
     for (sa, sb, us, n, prea, preb, loop), shown in found:
         for i, j, q in us:
             rekey(out, j, q, with_disp(out[j].ops[q], signed(A[i].ops[q].disp)))
@@ -692,7 +693,8 @@ def unbias(A, B):
                                "draft; every displacement off it shifts with it (%s)%s%s" % (
                                    reg[0], reg[1], abs(n), "along" if n > 0 else "back", ", ".join(ex[:4]),
                                    "; a loop pointer, step %d" % loop[0] if loop else "",
-                                   "" if shown is not False else "; its start is masked or a frame slot: not compared")))
+                                   "" if shown is not False else "; its start is masked or a frame slot: not compared"),
+                      (at(A, us[0][0]), at(B, us[0][1]))))
     # the loop's end pointer moves with it: `cmp ebx, edi` where edi was made the same N bytes further along
     byid = {(id(g[0]), id(g[1])): g[3] for g, _s in found}
     for i, j in pairs:
@@ -704,6 +706,16 @@ def unbias(A, B):
             (ka, oa), (kb, ob) = sa.start(A, i), sb.start(B, j)
             if n and ka == kb and oa is not None and ob is not None and ob - oa == n:
                 same_start(sa, sb, [k for k, _ in sa.steps if k < i], [k for k, _ in sb.steps if k < j])
+    # one line per finding: the same pointer biased the same way in several stretches (a reload, a second loop) is one
+    # note with every place, the first use of each stretch on both sides
+    merged = {}
+    for n, text, where in notes:
+        m = merged.setdefault(text, [0, []])
+        m[0] += n
+        m[1].append(where)
+    notes = [(n, "%s; first use at %s" % (text, ", ".join("%s (original) / %s (draft)" % w for w in ws[:4]) +
+                                          (" and %d more stretch(es)" % (len(ws) - 4) if len(ws) > 4 else "")))
+             for text, (n, ws) in merged.items()]
     return out, notes, gone_a, gone_b
 
 
