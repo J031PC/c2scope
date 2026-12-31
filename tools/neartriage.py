@@ -172,6 +172,11 @@ def read_draft(path, func=None, va=None, osize=None, strict=False):
     return from_listing(d), name
 
 
+def read_obj(path, func=None):
+    """(listing, name) of an object's function."""
+    return read_draft(path, func)
+
+
 class Ins:
     """One instruction of a Side: mn, va, key (bdiff's), mid and coarse (the shapes the aligner compares)."""
     def __init__(self, d):
