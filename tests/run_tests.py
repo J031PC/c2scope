@@ -511,11 +511,15 @@ def symkeys_export_tests():
             "roles = [r for r in S.HOOKS if r not in S.IMM_ROLES]; S.ROLE.update(enumerate(roles))\n"
             "for tag, bf in (('all', None), ('one', S.byfunc('kinl', roles)), ('none', S.byfunc('no_such_fn', roles))):\n"
             "    img, hk, rc, o, log = c2trace.run_trace(src, [S.HOOKS[r] for r in roles], %r, quiet=True, func=False, byfunc=bf)\n"
-            "    sel = lambda n: 'kinl' in n\n"
+            "    fs, cur = [], []\n"
+            "    for ln in log.splitlines():\n"                    # one list per function: its lines after its SymInit
+            "        if ln[:2] == 'E ' and ln.split()[3] == str(roles.index('init')): cur = []; fs.append(cur)\n"
+            "        elif ln[:2] in ('E ', 'X '): cur.append(ln)\n"
+            "    opt = lambda f: next((x for x in f if x[:2] == 'E ' and x.split()[3] == str(roles.index('opt'))), '')\n"
             "    ev = [ln.split('|')[0].split()[3] for ln in log.splitlines() if ln[:2] == 'E ']\n"
             "    out[tag] = dict(named=[f.name for f in S.parse(log, hk, img) if f.name], events=len(ev),\n"
             "                    marker='\\n# byfunc 1\\n' in log, other=[ln[8:] for ln in log.splitlines() if ln.startswith('# other ')],\n"
-            "                    lines=[ln for f in S._select(list(enumerate(log.splitlines())), sel) for ln in f[1:] if ln[:2] in ('E ', 'X ')])\n"
+            "                    lines=[ln for f in fs if 'kinl' in opt(f) for ln in f])\n"
             "print(json.dumps(out))\n" % (SK, FLAGS[1:]))
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE,
                        env=dict(os.environ, C2TRACE_REMOTE="0"))
@@ -7069,10 +7073,11 @@ symkeys_subtree_x86_tests()
 def symkeys17_rs_tests():
     """The Rust engines (tools/c2rs, docs/c2/symkeys.md 12) against the Python code they replace, no compile:
     tests/symkeys_rs_diff.py --quick (keys, whatif --batch, levers --var / --match / --site, compare on the symkeys17
-    fixtures: every output equal) and tests/x64metrics_rs_diff.py (lev, difflib opcodes, metrics())."""
+    fixtures: every output equal); the saved answers of opsites, the
+    trace readers and c2force."""
     rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
     if not os.path.exists(rs):
-        skip("symkeys / x64metrics: Rust engine = Python (2 checks)", "tools/c2rs not built")
+        skip("symkeys: Rust engine = Python; saved answers (4 checks)", "tools/c2rs not built")
         return
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "symkeys_rs_diff.py"), "--quick"], capture_output=True,
                        text=True, cwd=HERE)
@@ -7083,23 +7088,17 @@ def symkeys17_rs_tests():
     m = re.search(r"^opsites_saved: (\d+) of (\d+) the same", r.stdout, re.M)
     check("opsites: the saved records, specs, tally and report (tests/opsites_saved.py: bundles of 13.10, 14.00, "
           "15.00 x86, 17.00 x64)", (m.group(1) == m.group(2) and int(m.group(2)) > 150) if m else None, True)
-    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "symkeys_parse_diff.py")], capture_output=True, text=True,
-                       cwd=HERE)
-    m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
-    if m and m.group(2) == "0":
-        skip("symkeys: c2scope symkeys parse reads a trace log as symkeys.py's parser does", "no saved log of this build")
-    else:
-        check("symkeys: c2scope symkeys parse reads a trace log as symkeys.py's parser does (a saved log of this build, "
-              "whole and per function)", (m.group(1) == m.group(2)) if m else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "trace_saved.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^trace_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    if VERBOSE or not m or m.group(1) != m.group(2):
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("trace logs: the saved values, regs snapshots and symkeys exports (tests/trace_saved.py; every build's logs)",
+          (m.group(1) == m.group(2) and int(m.group(2)) >= 10) if m else None, True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "c2force_saved.py")], capture_output=True, text=True,
                        cwd=HERE)
     m = re.search(r"^c2force_saved: (\d+) of (\d+) the same", r.stdout, re.M)
     check("c2force: the Rust engine gives the saved answers (tests/c2force_saved.py)",
           (m.group(1) == m.group(2) and int(m.group(2)) > 100) if m else r.stderr[-300:], True)
-    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "x64metrics_rs_diff.py"), "--pairs", "20"],
-                       capture_output=True, text=True, cwd=HERE)
-    m = re.search(r"^(\d+) pairs .*: lev (\d+)/\d+, opcodes (\d+)/\d+, metrics\(\) (\d+)/\d+ equal", r.stdout, re.M)
-    check("x64metrics: the Rust lev / opcodes give the Python numbers", (len(set(m.groups())) == 1) if m else None, True)
     r = subprocess.run([os.path.join(os.path.dirname(rs), "rasim" + (".exe" if os.name == "nt" else ""))],
                        capture_output=True, text=True)
     r2 = subprocess.run([rs, "rasim"], capture_output=True, text=True)
@@ -7132,23 +7131,13 @@ def slots_sched_rs_tests():
 slots_sched_rs_tests()
 
 
-def trace_ncolsim_rs_tests():
-    """The Rust trace reader and NColor model (tools/c2rs crates trace / ncolsim; tracer.md "Rust: the trace reader",
-    ncolor.md 14) against the Python code, no compile: tests/trace_rs_diff.py --quick (c2trace._split and c2regs' values
-    on every event line, `c2trace.py regs --log --export` snapshots of tests/data/trace_rs, one log per build) and
+def ncolsim_rs_tests():
+    """The Rust NColor model (tools/c2rs crate ncolsim; ncolor.md 14) against the Python code, no compile:
     tests/ncolsim_rs_diff.py --quick (prio / replay / sim / ilin on every ncol export: the same output)."""
     rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
     if not os.path.exists(rs):
-        skip("trace / ncolsim: Rust engine = Python (2 checks)", "tools/c2rs not built")
+        skip("ncolsim: Rust engine = Python", "tools/c2rs not built")
         return
-    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "trace_rs_diff.py"), "--quick"], capture_output=True,
-                       text=True, cwd=HERE)
-    m = re.search(r"^(\d+)/(\d+) logs agree", r.stdout, re.M)
-    sp = re.search(r"^split: (\d+)/(\d+) ", r.stdout, re.M)
-    if VERBOSE or not m or m.group(1) != m.group(2):
-        print(r.stdout[-3000:], r.stderr[-2000:])
-    check("trace: the Rust tokenizer and `c2scope trace regs` give the Python values and snapshots (tests/data/trace_rs)",
-          (m.group(1) == m.group(2) and int(m.group(2)) >= 5 and sp.group(1) == sp.group(2)) if m and sp else None, True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "ncolsim_rs_diff.py"), "--quick"], capture_output=True,
                        text=True, cwd=HERE)
     m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
@@ -7158,7 +7147,7 @@ def trace_ncolsim_rs_tests():
           (m.group(1) == m.group(2) and int(m.group(2)) >= 100) if m else None, True)
 
 
-trace_ncolsim_rs_tests()
+ncolsim_rs_tests()
 
 
 def inlinefind_rs_tests():

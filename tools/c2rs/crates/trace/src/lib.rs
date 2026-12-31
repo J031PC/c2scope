@@ -6,7 +6,7 @@
 //! - `regs`: c2regs.parse + c2regs.export (the rasim snapshot), `c2scope trace regs LOG --export OUT`.
 //!
 //! The Python side calls `split` in-process through the extension module (crates/pyext: c2scope_py.split /
-//! split_sval); tests/trace_rs_diff.py checks both against the Python code.
+//! split_sval); tests/trace_saved.py holds saved answers.
 
 pub mod cmd;
 pub mod pyjson;

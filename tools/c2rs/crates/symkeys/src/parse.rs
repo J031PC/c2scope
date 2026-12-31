@@ -4,7 +4,7 @@
 //! per hook index], "base": the image's preferred base, "text_vsize": N, "has_table": bool, "funcs": [[va, size,
 //! symbol] sorted by va], "build": NAME, "params": the build's symkeys options as symkeys.py resolved them}.
 //! Writes {"funcs": the export (symkeys.py to_json), "seen": the function names of the log}.
-//! tests/symkeys_parse_diff.py holds it against the Python parser.
+//! tests/trace_saved.py holds saved answers.
 
 use crate::model::short;
 use regex::Regex;

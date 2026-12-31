@@ -386,35 +386,8 @@ class Snap:
 def log_events(log, snap_ids, nm):
     """One reading of the trace log: ([(an "E " line of a hook in snap_ids, its "T " lines' text)], the lines of the
     merge hooks 0..nm-1 alone, as c2merges.parse reads them). A text that recurs (most do, in every snapshot) is one
-    string. The log of a big function is hundreds of MB: in Rust when tools/c2rs is built (tests/test_seqmatch.py)."""
-    import x64metrics
-    rs = getattr(x64metrics._RS, "icount_events", None)
-    if rs:
-        return rs(log, sorted(snap_ids), nm)
-    out, cur, one = [], None, {}
-    sub, keep_t = [], False
-    for m in LOG_LINE.finditer(log):
-        ln = m.group()
-        if ln.startswith("T "):
-            if cur is not None:
-                x = ln[2:]
-                cur.append(one.setdefault(x, x))
-            if keep_t:
-                sub.append(ln)
-        elif ln[:2] in ("E ", "X "):
-            hid = int(ln.partition("|")[0].split()[3])
-            if ln[0] == "E":
-                cur = None
-                if hid in snap_ids:
-                    cur = []
-                    out.append((ln, cur))
-            if "|" in ln:
-                keep_t = hid < nm
-                if keep_t:
-                    sub.append(ln)
-        elif nm and ln.startswith("# thread "):         # cl 17.00's worker threads: c2merges.parse demuxes by them
-            sub.append(ln)
-    return out, "\n".join(sub)
+    string. The log of a big function is hundreds of MB: read in Rust (tests/test_seqmatch.py)."""
+    return c2trace.engine().icount_events(log, sorted(snap_ids), nm)
 
 
 def parse_snaps(events, hooks, passes, func):
@@ -620,53 +593,10 @@ def align(a, b, kinds_a=None, kinds_b=None):
     fb = [(x, _bshape(x), _mask(x), _nodisp(_mask(x)), x[0]) for x in b]
     ka = kinds_a or [None] * n
     kb = kinds_b or [None] * m
-    import x64metrics
-    rs = getattr(x64metrics._RS, "icount_align", None)      # n * m steps: 3,000 instructions a side took minutes here
-    if rs:
-        ids = {}
-        levels = [[[ids.setdefault((k, x[k] if k < 4 else (x[4], q, len(x[0]))), len(ids)) for x, q in zip(f, kk)]
-                   for k in range(5)] for f, kk in ((fa, ka), (fb, kb))]
-        return rs(*levels)
-
-    def sim(i, j):
-        x, y = fa[i], fb[j]
-        if x[0] == y[0]:
-            return 4.0
-        if x[1] == y[1]:
-            return 3.0
-        if x[2] == y[2]:
-            return 2.0
-        if x[3] == y[3]:
-            return 1.5
-        if x[4] == y[4] and ka[i] == kb[j] and len(a[i]) == len(b[j]):
-            return 0.5
-        return None
-    prev = [0.0] * (m + 1)
-    back = []
-    for i in range(1, n + 1):
-        cur = [0.0] * (m + 1)
-        bk = bytearray(m + 1)
-        for j in range(1, m + 1):
-            best, how = prev[j], 1                 # 1: skip a[i-1]
-            if cur[j - 1] > best:
-                best, how = cur[j - 1], 2          # 2: skip b[j-1]
-            s_ = sim(i - 1, j - 1)
-            if s_ is not None and prev[j - 1] + s_ > best:
-                best, how = prev[j - 1] + s_, 3
-            cur[j], bk[j] = best, how
-        back.append(bk)
-        prev = cur
-    pairs, i, j = [], n, m
-    while i > 0 and j > 0:
-        h = back[i - 1][j]
-        if h == 3:
-            pairs.append((i - 1, j - 1))
-            i, j = i - 1, j - 1
-        elif h == 1:
-            i -= 1
-        else:
-            j -= 1
-    return pairs[::-1]
+    ids = {}                    # n * m steps: in Rust (3,000 instructions a side took minutes in Python)
+    levels = [[[ids.setdefault((k, x[k] if k < 4 else (x[4], q, len(x[0]))), len(ids)) for x, q in zip(f, kk)]
+               for k in range(5)] for f, kk in ((fa, ka), (fb, kb))]
+    return c2trace.engine().icount_align(*levels)
 
 
 def listing_lines(asm, func):

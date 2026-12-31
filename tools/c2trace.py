@@ -8369,8 +8369,7 @@ def decode(log, hooks, raw):
 
 def _load_rs():
     """The Rust engine (tools/c2rs, crate pyext: module c2scope_py), or None: not built, or C2SCOPE_PY=1 for the tools
-    that still have Python code beside it. Its split / split_sval are _split / [c2regs.sval(x) for x in _split(s)]
-    (tests/trace_rs_diff.py; tracer.md "Rust")."""
+    that still have Python code beside it."""
     if os.environ.get("C2SCOPE_PY", "") not in ("", "0"):
         return None
     m, _why = _open_engine()
@@ -8421,32 +8420,15 @@ def engine_exe():
     return exe
 
 
-_RS = _load_rs()
+_RS = None              # the engine module, from the first _split on
 
 
 def _split(s):
     """The values of an event line after its `|`: blank-separated, a `[..]` (nested) or `".."` token kept whole."""
-    if _RS is not None:
-        return _RS.split(s)
-    return _split_py(s)
-
-
-def _split_py(s):
-    out, cur, lvl, q = [], "", 0, False
-    for ch in s.strip() + " ":
-        if ch == '"':
-            q = not q
-        elif ch == "[" and not q:
-            lvl += 1
-        elif ch == "]" and not q:
-            lvl -= 1
-        if ch == " " and not lvl and not q:
-            if cur:
-                out.append(cur)
-            cur = ""
-        else:
-            cur += ch
-    return out
+    global _RS
+    if _RS is None:
+        _RS = engine()
+    return _RS.split(s)
 
 
 def func_filter(pat):

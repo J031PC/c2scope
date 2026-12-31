@@ -1,7 +1,7 @@
-"""difflib.SequenceMatcher(None, a, b, autojunk=False), in Rust when tools/c2rs is built: the same blocks, opcodes and
-ratio, 10 to 50 times faster on listings of thousands of instructions, where difflib's time grows with the square of the
-length. The items need only be hashable, as for difflib. Not built, or C2SCOPE_PY=1: difflib itself. Anything beyond
-get_opcodes / get_matching_blocks / ratio goes to difflib. Test: tests/test_seqmatch.py."""
+"""difflib.SequenceMatcher(None, a, b, autojunk=False) from the Rust engine: the same blocks, opcodes and ratio, 10 to 50
+times faster on listings of thousands of instructions, where difflib's time grows with the square of the length. The
+items need only be hashable, as for difflib. Anything beyond get_opcodes / get_matching_blocks / ratio, a junk filter
+and autojunk go to difflib. Test: tests/test_seqmatch.py."""
 import difflib
 
 import x64metrics
@@ -12,7 +12,7 @@ class SequenceMatcher:
         self.a, self.b = a, b
         self._real = None
         self._ops = None
-        self._rs = x64metrics._RS if isjunk is None and not autojunk else None
+        self._rs = x64metrics if isjunk is None and not autojunk else None
         if self._rs is None:
             self._real = difflib.SequenceMatcher(isjunk, a, b, autojunk=autojunk)
 

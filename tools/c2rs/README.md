@@ -28,8 +28,8 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
 
 ## How the Python tools use it
 
-`c2force.py`, `opsites.py` and `tsweep.py`'s scores (bdiff, rdiff, regdiff: every tool that ranks a variant) need the
-engine: without it they stop and say how to build it. The other tools below still have Python code of their own beside
+Every tool that reads a trace log, `c2force.py`, `opsites.py`, `icount.py`'s alignment, `x64metrics.py` and `tsweep.py`'s
+scores (bdiff, rdiff, regdiff: every tool that ranks a variant) need the engine: without it they stop and say how to build it. The other tools below still have Python code of their own beside
 it, which runs when the engine is not built.
 
 - `tools/symkeys.py keys (--imm) | sites | events | tmps | whatif | levers | compare` run `c2scope symkeys` with the parsed arguments when the binary
@@ -37,8 +37,7 @@ it, which runs when the engine is not built.
   `whatif --batch -` stays a persistent process that ends each answer with `## end`). The trace parser runs in the
   binary too: `symkeys.parse()` hands the log and the build's parameters (hook roles, the image's function table,
   the build table's `symkeys_*` keys) to `c2scope symkeys parse CFG.json` (crates/symkeys/src/parse.rs) and reads the
-  export records back; `parse_py` is the same in Python (the fallback and the reference:
-  tests/symkeys_parse_diff.py compares the two on saved logs of ten builds, whole and per `--func`). `name:` edits
+  export records back (tests/trace_saved.py: saved logs of nine builds, whole and per `--func`). `name:` edits
   are Python only.
 - `tools/opsites.py` (`symkeys.py sites | levers --asm-vs`, c2force's swap derive): `opsites.analyse()` hands the
   function's export record, its bundle (listing, final / codegen / lowered IL) and the original's rows to
@@ -60,7 +59,7 @@ it, which runs when the engine is not built.
   derive's lines come with the opsites answer (`swaps`, `swap_counts`). tests/c2force_saved.py: saved questions and
   their answers (docs/c2/c2force.md "What runs in Rust").
 - `tools/x64metrics.py` loads `target/release/libc2scope_py.{dylib,so}` (`c2scope_py.dll`) for `lev` and the
-  difflib opcodes `metrics()` uses; sequences that are not lists of str take the Python code.
+  difflib opcodes `metrics()` uses (tests/test_seqmatch.py).
 - `tools/c2slots.py what` runs `c2scope slots what`; c2slots.search() (the `search` command and `--search`) runs
   `c2scope slots search` with the snapshot and the original's offsets in temporary files; slotwant.search() hands
   its replay / score loop to `c2scope slots wantsearch` (JSON on stdin and stdout; the candidate edits are still
@@ -73,15 +72,14 @@ it, which runs when the engine is not built.
 - `tools/c2trace.py` loads the same module for `split` / `split_sval` (c2trace._split, every parser's tokenizer;
   c2regs' values); `c2trace.py regs --log LOG --export PATH --export-only` runs `c2scope trace regs`.
   `tools/ncolsim.py prio | replay | sim | ilin` run `c2scope ncolsim` (whatif and the il* commands are Python only).
-  tests/trace_rs_diff.py and tests/ncolsim_rs_diff.py diff them (`trace_ncolsim_rs_tests` runs their `--quick`
-  subsets); docs/c2/tracer.md "Rust: the trace reader", docs/c2/ncolor.md section 14.
+  tests/trace_saved.py holds saved answers of the first, tests/ncolsim_rs_diff.py diffs the second with its Python; docs/c2/tracer.md "Rust: the trace reader", docs/c2/ncolor.md section 14.
 - `c2scope inlinefind-dump` prints what `crates/inlinefind` computes; tests/inlinefind_rs_diff.py holds it against
   tools/codeflow.py and judge.py: random expressions, opcodes, cases, objects, an image and its index (`image EXE LIST`
   takes any image; Mount & Blade's 4,080 functions in about 20 s). A change to codeflow.py or to judge.py's
   constructors has to be made in the crate too.
 - For the tools with Python code beside the engine, `C2SCOPE_PY=1` picks it. The outputs are the same:
-  `tests/symkeys_rs_diff.py` (every command, fixtures or `--export FILE --c2 BUILD`) and
-  `tests/x64metrics_rs_diff.py` diff the two; tests/run_tests.py runs both (`symkeys17_rs_tests`).
+  `tests/symkeys_rs_diff.py` (every command, fixtures or `--export FILE --c2 BUILD`) diffs the two; tests/run_tests.py
+  runs it (`symkeys17_rs_tests`).
   `tests/slots_rs_diff.py` and `tests/sched_rs_diff.py` do the same for the slots and scheduler engines on every
   snapshot, export and kept trace on disk (`slots_sched_rs_tests` runs their `--smoke` subsets).
 - A change to those symkeys commands in symkeys.py has to be made in `crates/symkeys` too (the diff test fails

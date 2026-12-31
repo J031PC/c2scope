@@ -365,8 +365,9 @@ def sval(v):
     return v if v.startswith('"') or v in ("?", "IL", "FP", "GV") else int(v, 16)
 
 
-# an event line's values: c2trace's Rust tokenizer when it is built (the same list; tests/trace_rs_diff.py)
-_values = c2trace._RS.split_sval if c2trace._RS is not None else (lambda rest: [sval(x) for x in c2trace._split(rest)])
+def _values(rest):
+    """An event line's values: c2trace._split's, numbers as int (the engine's split_sval)."""
+    return c2trace.engine().split_sval(rest)
 
 
 def _bits(base, lo, hi):

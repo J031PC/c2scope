@@ -474,7 +474,7 @@ def trace_bundle(src, cl, keep=None, func=None, trim=False):
     if rc:
         sys.stdout.write(out)
     symkeys.progress("traced: log %.1f MB; parsing" % (len(text) / 1e6))
-    funcs = symkeys.parse(text, hooks, img, want=(lambda n: c2trace.func_match(func, n)) if func else None, func=func)
+    funcs = symkeys.parse(text, hooks, img, func)
     symkeys.progress("parsed %d function%s" % (len(funcs), "" if len(funcs) == 1 else "s"))
     ptrs, ildump = _parse_extra(text, img, si, len(roles), [p for p in ils], symkeys)
     asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")

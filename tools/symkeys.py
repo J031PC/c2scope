@@ -204,14 +204,6 @@ class Func:
         self.orders = []      # role "order" (13.00.9044): OptRebuildTuples' evaluation order of a binary node
 
 
-def _vals(rest):
-    return c2trace._split(rest)
-
-
-def _str(v):
-    return v[1:-1] if v.startswith('"') else None
-
-
 def parse_params():
     """The build's parser options as `c2scope symkeys parse` reads them (crates/symkeys/src/parse.rs)."""
     return dict(kind_class=KIND_CLASS, inl_ret=INL_RET, sort_ret=SORT_RET, skip=SKIP, free_by=FREE_BY, free_map=FREE_MAP,
@@ -221,11 +213,19 @@ def parse_params():
                 float_class=FLOAT_CLASS, tycls=TYCLS)
 
 
+def parse(text, hooks, img, func=None):
+    """-> [Func] in compile order of a trace log: from_json() of what parse_rust reads (each has export_rec). `func`:
+    only the functions that match this --func value; the others' names are in SEEN_NAMES."""
+    r = parse_rust(text, img, func)
+    SEEN_NAMES[:] = r["seen"]
+    funcs = from_json(r["funcs"])
+    for f, lno in zip(funcs, r["order"]):
+        f.order = lno
+    return funcs
+
+
 def parse_rust(text, img, func=None):
-    """The export records and the function names of a log, parsed by `c2scope symkeys parse`; None without the
-    binary (or with C2SCOPE_PY=1)."""
-    if not rust_engine():
-        return None
+    """The export records and the function names of a log, parsed by `c2scope symkeys parse`."""
     import subprocess, tempfile
     d = tempfile.mkdtemp(prefix="symkeys_parse_")
     try:
@@ -237,10 +237,9 @@ def parse_rust(text, img, func=None):
                            text_vsize=c2trace.TEXT_HDR_VSIZE, has_table=bool(c2trace.c2build.table()),
                            funcs=[[va, img.by_va[va]["size"], img.by_va[va]["symbol"]] for va in img.starts],
                            build=c2trace.c2build.name(), params=parse_params()), fp)
-        r = subprocess.run([RUST_BIN, "symkeys", "parse", cfg], capture_output=True, text=True)
+        r = subprocess.run([c2trace.engine_exe(), "symkeys", "parse", cfg], capture_output=True, text=True)
         if r.returncode:
-            sys.stderr.write("symkeys: c2scope symkeys parse failed (%s): the Python parser runs\n" % r.stderr.strip()[-300:])
-            return None
+            sys.exit("symkeys: c2scope symkeys parse failed: " + r.stderr.strip()[-600:])
         with open(out) as fp:
             return json.load(fp)
     finally:
@@ -248,371 +247,7 @@ def parse_rust(text, img, func=None):
         shutil.rmtree(d, ignore_errors=True)
 
 
-def parse(text, hooks, img, want=None, func=None):
-    """-> [Func] in compile order. With `func` (the --func value `want` stands for) or no `want`, the Rust parser
-    runs when it is built: the functions are then from_json() of its export (each has export_rec); parse_py is the
-    Python parser, the fallback and the reference (tests/symkeys_parse_diff.py)."""
-    if want is None or func:
-        r = parse_rust(text, img, func if want is not None else None)
-        if r is not None:
-            SEEN_NAMES[:] = r["seen"]
-            funcs = from_json(r["funcs"])
-            for f, lno in zip(funcs, r["order"]):
-                f.order = lno
-            return funcs
-    return parse_py(text, hooks, img, want)
-
-
-def parse_py(text, hooks, img, want=None):
-    """-> [Func] in compile order.  c2 17.00 compiles each function on one of its worker threads (SymInit and the
-    symbol table are per thread): the log's `# thread N` lines say whose events follow, and each thread's events
-    are parsed on their own; functions are ordered by their SymInit.
-    want(name): parse only the functions whose name (OptFuncExpr's) it accepts; the others' lines are dropped first
-    (each function's events start at its SymInit and nothing carries over, so this is the same Func for those kept).
-    A big unit's full log holds hundreds of functions and the target is one (Mount & Blade 0x44eb00); trace() has the
-    DLL log only that one, with an `# other NAME` line for each function it dropped."""
-    lines = text.splitlines()
-    del SEEN_NAMES[:]
-    if not any(ln.startswith("# thread ") for ln in lines):
-        return _parse(_select(list(enumerate(lines)), want), img)
-    groups, head, thr = {}, [], "0"
-    for i, ln in enumerate(lines):
-        if ln.startswith("# thread "):
-            thr = ln.split()[2]
-        elif ln.startswith("# c2trace base "):
-            head.append((i, ln))
-        else:
-            groups.setdefault(thr, []).append((i, ln))
-    funcs = []
-    for t in groups:
-        funcs += _parse(_select(head + groups[t], want), img)
-    funcs.sort(key=lambda f: f.order)
-    return funcs
-
-
-SEEN_NAMES = []         # the function names _select saw, those the DLL dropped included (for "no function matching")
-
-
-def _select(lines, want):
-    """The numbered lines without the functions (SymInit to the next SymInit) whose name want() rejects; a function
-    without a name (no OptFuncExpr) is dropped too (no command selects it). Lines before the first SymInit stay."""
-    if want is None:
-        return lines
-    rk = {v: k for k, v in ROLE.items()}
-    init, opt = rk.get("init"), rk.get("opt")
-    if init is None or opt is None:
-        return lines
-    pi, po = re.compile(r"E \S+ \S+ %d\b" % init), re.compile(r"E \S+ \S+ %d\b" % opt)
-    out, cur, name = [], None, None
-    for item in lines:
-        ln = item[1]
-        if ln.startswith("# other "):
-            SEEN_NAMES.append(ln[8:])
-            continue
-        if ln[:2] == "E " and pi.match(ln):
-            if cur is not None and name is not None and want(name):
-                out += cur
-            cur, name = [item], None
-        elif cur is None:
-            out.append(item)
-        else:
-            cur.append(item)
-            if name is None and ln[:2] == "E " and po.match(ln):
-                v = _vals(ln.partition("|")[2])
-                name = _str(v[0]) if v else None
-                if name:
-                    SEEN_NAMES.append(name)
-    if cur is not None and name is not None and want(name):
-        out += cur
-    return out
-
-
-def _parse(lines, img):
-    funcs, f = [], None
-    stack = []            # open SymAlloc frames (exit order), each a dict
-    uvar = []             # open SymMakeUserVar frames: (name, ssr)
-    equiv = []            # open SymNewEquiv frames: (base ptr, off)
-    inl = []              # open inline expansions: [name, id]
-    rd_inl = []           # INL_RET: per open RdrReadProc, whether the inliner called it
-    nread = 0
-    sorts, nopt, lastsort = [], 0, None
-    wrec = {}             # tuple pointer -> its latest OptLeftWeightTree record in this pass (_wt_record)
-    bykeys = {}           # frozenset of a sort's operand keys -> its event index (an intrinsic's args, sorted earlier)
-    pend3 = None          # the operand list of the sort just logged, until the sort3 probe adds operands 3 and 4
-    live, bykey = {}, {}  # sym ptr / key -> Sym (current function)
-    counts = {}
-    names = {}            # va -> creator name cache
-
-    delta = [0]          # runtime base - preferred base (15.00's c2.dll is rebased under wine)
-    hsh = [0, 0, "hshwalk" in ROLE.values()]   # depth in HshBuildTable, HshEnterAssign
-
-    def creator(words):
-        a = [(int(x, 16) - delta[0]) & 0xffffffff if x != "?" else 0 for x in words]
-        k, fn = 0, "?"
-        while k < len(a):
-            hit = names.get(a[k])
-            if hit is None:
-                r = c2trace.containing(img, a[k])
-                nm = r["symbol"] if r else "%08x" % a[k]
-                m = re.match(r"\?(\w+)@@", nm)            # 15.00 C++ names: ?SymMakeTmpReg@@YI... -> SymMakeTmpReg
-                mc = None if m else re.match(r"\?(\w+)@(\w+)@@", nm)    # 17.00 members: ?MakeTmpBinary@Tuple@@
-                hit = names[a[k]] = (m.group(1) if m else "%s::%s" % (mc.group(2), mc.group(1)) if mc else nm, nm,
-                                     "%08x" % r["va"] if r else "")
-            fn = hit[0]
-            step = SKIP.get(hit[1]) or SKIP.get(hit[2]) or SKIP.get(fn)
-            if not step:
-                return fn
-            k += step
-        return fn
-
-    for lno, ln in lines:
-        if ln.startswith("# c2trace base "):
-            delta[0] = int(ln.split()[3], 16) - img.base
-            continue
-        if not (ln.startswith("E ") or ln.startswith("X ")):
-            continue
-        head, _, rest = ln.partition("|")
-        hd = head.split()
-        hk = ROLE.get(int(hd[3]))
-        v = _vals(rest)
-        ent = hd[0] == "E"
-        if hk == "init" and ent:
-            f = Func()
-            f.order = lno
-            funcs.append(f)
-            live, bykey, stack, uvar, equiv, inl, nread = {}, {}, [], [], [], [], 0
-            rd_inl = []
-            sorts, nopt, lastsort = [], 0, None
-            wrec = {}
-            bykeys = {}
-            pend3 = None
-            counts = {}
-            continue
-        if f is None:
-            continue
-        ev = f.events
-        if hk in ("alloc", "alloc2"):    # alloc2: a second allocator (the Xbox 360 c2's temporaries)
-            if ent:
-                stack.append(dict(kind=(int(v[0], 16) & 0xff) if hk == "alloc" else 3, cr=creator(v[2:]),
-                                  line=int(v[1], 16) & 0xffff if v[1] != "?" else 0))   # alloc2: always a temporary
-            elif stack:
-                fr = stack.pop()
-                s = Sym(idx=len(ev), cls=KIND_CLASS.get(fr["kind"], "tmp"), kind=fr["kind"], key=int(v[0], 16),
-                        ptr=v[1], creator=fr["cr"], line=fr["line"], inl="%s#%d" % tuple(inl[-1]) if inl else None,
-                        phase="opt" if f.optidx is not None else ("inline" if inl else "reader"))
-                if uvar:
-                    s.user = True
-                if equiv:
-                    s.base, s.off = equiv[-1]
-                    s.base = live.get(s.base)
-                if s.cls == "hash" and hsh[2]:
-                    s.hph = "assign" if hsh[0] and hsh[1] else "walk" if hsh[0] else "later"
-                live[s.ptr] = s
-                bykey[s.key] = s
-                ev.append(("alloc", s))
-                f.syms.append(s)
-        elif hk in ("free", "free2", "free3", "free4", "free5"):
-            k = int(v[0], 16)
-            if FREE_BY == "kind":
-                cls = FREE_KIND.get(int(v[1], 16) & 0xff, "frame") if v[1] != "?" else "frame"
-            elif FREE_BY == "kindmap":
-                cls = FREE_MAP.get(int(v[1], 16) & 0xff, FREE_DEFAULT) if v[1] != "?" else FREE_DEFAULT
-            else:
-                cls = FREE_CLASS.get(int(v[1], 16))
-            ev.append(("free", k, cls, hd[1]))
-            s = bykey.pop(k, None)
-            if s is not None:
-                s.freed = len(ev) - 1
-                live.pop(s.ptr, None)
-        elif hk == "uservar":
-            if ent:
-                uvar.append((_str(v[0]), v[1], v[2] if len(v) > 2 else "?"))
-            elif uvar:
-                name, ssr, fek = uvar.pop()
-                s = live.get(v[0])
-                if s is not None and s.name is None:
-                    s.name = name or ("$T%d" % int(fek, 16) if fek != "?" else None)
-                    s.ssr = ssr
-        elif hk == "equiv":
-            if ent:
-                off = int(v[2], 16)
-                if EQUIV_REL and len(v) > 3 and v[3] != "?":
-                    off = (off - int(v[3], 16)) & 0xffffffff
-                    off = off - (1 << 32) if off >= 1 << 31 else off
-                equiv.append((v[1], off))
-            elif equiv:
-                equiv.pop()
-                s = live.get(v[0])
-                if s is not None and len(v) > 2 and v[2] != "?":
-                    s.fe = "%x/%d" % (int(v[1], 16) & 0xffff, int(v[2], 16))
-        elif hk == "equivp":
-            sm = live.get(v[0])
-            if sm is not None and sm.base is None:
-                sm.base, sm.off = live.get(v[1]), int(v[2], 16) if v[2] != "?" else 0
-                if len(v) > 4 and v[3] != "?" and v[4] != "?":
-                    sm.fe = "%x/%d" % (int(v[3], 16) & 0xffff, int(v[4], 16))   # type word, size (13.00.9044)
-        elif hk in ("splice", "getinl"):
-            if ent:
-                nm = _str(v[0]) or "?"
-                if hk == "getinl" or nm not in counts:
-                    counts[nm] = counts.get(nm, 0) + 1
-                inl.append([nm, counts[nm]])
-                ev.append(("inl+" if hk == "getinl" else "spl+", nm, counts[nm], int(v[1], 16) & 0xffff if v[1] != "?" else 0))
-            elif inl:
-                inl.pop()
-                ev.append(("inl-" if hk == "getinl" else "spl-",))
-        elif hk == "read":
-            if INL_RET and ent:
-                rd_inl.append(len(v) > 2 and v[2] != "?" and (int(v[2], 16) - delta[0]) & 0xffffffff == INL_RET)
-                if rd_inl[-1]:                      # 12.00.8966: the inliner's own call of the reader reads an inlinee
-                    nm = _str(v[0]) or "?"
-                    counts[nm] = counts.get(nm, 0) + 1
-                    inl.append([nm, counts[nm]])
-                    ev.append(("inl+", nm, counts[nm], int(v[1], 16) & 0xffff if v[1] != "?" else 0))
-            ev.append(("mark", "read" if ent else "read-end"))
-            if INL_RET and not ent and rd_inl and rd_inl.pop() and inl:
-                inl.pop()
-                ev.append(("inl-",))
-        elif hk == "opt":
-            if f.name is None:
-                f.name = _str(v[0])
-                f.line0 = int(v[1], 16) if len(v) > 1 and v[1] != "?" else 0
-            if f.optidx is None:
-                f.optidx = len(ev)
-            nopt += 1
-            wrec = {}
-            ev.append(("mark", "OptFuncExpr"))
-        elif hk == "gc":
-            ev.append(("mark", "GC"))
-        elif hk in IMM_ROLES:
-            _parse_imm(f, hk, ent, v)
-        elif hk == "order":
-            _parse_order(f, nopt, v, bykey)
-        elif hk in ("rebuild", "rebuild2"):
-            row = _rebuild_row(nopt, v, wrec, bykey)
-            if row is not None:
-                ev.append(row)
-        elif hk in ("hshwalk", "hshasg"):
-            j = 0 if hk == "hshwalk" else 1
-            hsh[j] = max(0, hsh[j] + (1 if ent else -1))
-            if hk == "hshwalk":
-                ev.append(("mark", "HshBuildTable" if ent else "HshBuildTable-end"))
-        elif hk == "pool" and not ent:
-            ev.append(("pool", int(v[0], 16)))
-        elif hk == "sort":
-            def num(x):
-                return int(x, 16) if x != "?" else None
-            if ent and SORT_RET:
-                # optional entry fields (13.10; the exit has no room, MAXSPEC 12): 1-8 weight, kind, base leaf key,
-                # displacement of the first two list members, so that a memory-leaf operand gets its base; 9-10 the
-                # base leaf key of each one's second source (used when sortx says that source is a memory operand)
-                pre = [[num(x) for x in v[j:j + 4]] + [num(v[9 + k]) if len(v) > 9 + k else None]
-                       for k, j in enumerate((1, 5)) if len(v) >= j + 4]
-                sorts.append(((int(v[0], 16) - delta[0]) & 0xffffffff if v[0] != "?" else 0, pre))
-            elif (ent and not SORT_RET) or (not ent and sorts and sorts[-1][0] == SORT_RET):
-                pre = [] if (ent and not SORT_RET) else sorts.pop()[1]
-                ops = []
-                for j in (2, 7):
-                    kind, w, key, skind, skey = (num(x) for x in v[j:j + 5])
-                    if kind is None:
-                        break
-                    kind = tkind(kind & 0xff)
-                    skind = tkind(skind & 0xff) if skind is not None else None
-                    leaf = key if kind in (1, 2) else None
-                    sub = skey if kind == 13 and skind is not None and (skind & 0xff) in (1, 2) else None
-                    ops.append(dict(kind=kind, w=w, key=leaf, dkey=sub, op=None,
-                                    sym=bykey.get(leaf) if leaf is not None else None,
-                                    dsym=bykey.get(sub) if sub is not None else None))
-                    if MEM_SRC and kind == 6 and skind in (1, 2) and skey is not None:
-                        # 17.00 x64: a memory leaf's base is at the source-list offset (+0x30), so the "first
-                        # source" fields are its base leaf (the displacement is not logged here)
-                        dv = num(v[12 + len(ops) - 1]) if SORT_DISP and len(v) > 13 else None
-                        dv = (dv - (1 << 32) if dv >= 1 << 31 else dv) if dv is not None else "?"
-                        ops[-1]["mem"] = (skey, dv, bykey.get(skey))
-                    # a memory leaf (13.10's sort operands are [base+d] leaves): its base from the entry fields,
-                    # matched by kind and weight (the sort is stable, so equal ones keep the entry order)
-                    for q, (pw, pk, pb, pd, pb2) in enumerate(pre):
-                        if pk is not None and pk & 0xff == kind and pw == w:
-                            if kind == 6 and pb is not None:
-                                ops[-1]["mem"] = (pb, pd, bykey.get(pb))
-                            if kind == 13 and pb2 is not None:
-                                ops[-1]["b2"] = pb2
-                            del pre[q]
-                            break
-                if len(v) >= 14 + 2 * DEF_FIELDS:
-                    for o, j in zip(ops, (14, 14 + DEF_FIELDS)):
-                        t = _def_tree(o, [num(x) for x in v[j:j + DEF_FIELDS]], bykey, bykeys, ev)
-                        if t is not None:
-                            o["tree"] = t
-                opn = _str(v[0]) or OPNAMES.get("%x" % (num(v[0]) or 0)) or "op%s" % v[0]
-                ev.append(("sort", nopt, opn, (num(v[1]) or 0) & 0xffff, ops))
-                if all(o["key"] is not None for o in ops):
-                    bykeys[frozenset(o["key"] for o in ops)] = len(ev) - 1
-                lastsort = ops
-                pend3 = ops if len(ops) == 2 else None
-            elif sorts:
-                sorts.pop()
-        elif hk == "sort3" and pend3 is not None:
-            # the 3rd and 4th operands of the list just sorted (none when the list has two: the reads give '?')
-            def num(x):
-                return int(x, 16) if x != "?" else None
-            vals = [num(x) for x in v] + [None] * 12
-            for kind, w, key, skind, skey, mb, md in (vals[0:7], vals[7:11] + [None, None, None]):
-                if kind is None or w is None:
-                    break
-                kind = tkind(kind & 0xff)
-                skind = tkind(skind & 0xff) if skind is not None else None
-                if kind not in (1, 2, 6, 7, 8, 9, 13, 3, 4, 5):
-                    break
-                o = dict(kind=kind, w=w, key=key if kind in (1, 2) else None, dkey=None, op=None,
-                         sym=bykey.get(key) if kind in (1, 2) and key is not None else None, dsym=None, nth=True)
-                if kind == 13 and skind is not None and (skind & 0xff) in (1, 2) and skey is not None:
-                    o["dkey"], o["dsym"] = skey, bykey.get(skey)
-                if kind == 6 and mb is not None:
-                    o["mem"] = (mb, md, bykey.get(mb))
-                pend3.append(o)
-            if vals[11] is not None and len(pend3) == 4:
-                pend3.append(dict(kind=tkind(vals[11] & 0xff), w=None, key=None, dkey=None, op=None, sym=None, dsym=None, nth=True))
-            pend3 = None
-        elif hk == "sortx" and not ent and len(v) >= WT_AT + WT_FIELDS:
-            # every OptLeftWeightTree exit (17.00 x64): the node, its sources and their definitions (_wt_record)
-            rec = _wt_record(v, wrec, bykey, lastsort is not None)
-            if lastsort is not None:
-                if rec is not None and rec["t"] == "op":
-                    for o, ch in zip(lastsort, rec["a"]):
-                        o["wt"] = ch
-                        if o["kind"] in (1, 2):
-                            call_name(o)
-                _sortx_srcs(lastsort, v, bykey)
-                lastsort = None
-        elif hk == "sortx" and not ent and lastsort is not None:
-            _sortx_srcs(lastsort, v, bykey)
-            lastsort = None
-    for f in funcs:
-        name_syms(f)
-        finish_names(f)
-    return funcs
-
-
-def _sortx_srcs(lastsort, v, bykey):
-    """sortx (OptLeftWeightTree's exit right after a sort): first and second source of the two operands."""
-    def num(x):
-        return int(x, 16) if x != "?" else None
-    for o, j in zip(lastsort, (0, 6)):
-        if o["kind"] != 13:
-            continue
-        sk, key, base, disp, sk2, key2 = (num(x) for x in v[j:j + 6])
-        sk = tkind(sk & 0xff) if sk is not None else None
-        sk2 = tkind(sk2 & 0xff) if sk2 is not None else None
-        if sk2 is not None and (sk2 & 0xff) in (1, 2) and key2 is not None:
-            o["dkey2"], o["dsym2"] = key2, bykey.get(key2)
-        elif sk2 is not None and (sk2 & 0xff) == 6 and o.get("b2") is not None:
-            o["mem2"] = (o["b2"], None, bykey.get(o["b2"]))     # second source [base+d] (13.10)
-        sk = sk & 0xff if sk is not None else None
-        if sk in (1, 2) and key is not None:
-            o["dkey"], o["dsym"] = key, bykey.get(key)
-        elif sk == 6 and base is not None:
-            o["mem"] = (base, disp, bykey.get(base))
+SEEN_NAMES = []         # the function names the log holds, those the DLL dropped included (for "no function matching")
 
 
 # 17.00 x64 (docs/c2/symkeys.md 10.1, c2scope issue #2): an operand that is a temporary with a single definition
@@ -643,42 +278,9 @@ def _leaf(kind, key, w, bykey):
     return dict(key=s.key if s is not None else key, sym=s)
 
 
-def _node(op, child_args, key, more=False, sev=None):
-    return dict(op=_opn(op), c=(op - HASH_OP0) & 0xffff, t=key, args=child_args, more=more, sev=sev)
-
-
 def _tkey(t):
     """The key of what a tree node is: a leaf's symbol key, an instruction's result temporary."""
     return t["t"] if "op" in t else t["key"]
-
-
-def _def_tree(o, d, bykey, bykeys, ev):
-    """The subtree behind a temporary operand (OPARG x, OPARG(OPINTRINSIC(OPARG y, OPARG z))) from the def fields,
-    or None. An argument of a sorted intrinsic takes its tree from that sort's operand (logged when it was sorted)."""
-    if o["kind"] not in (1, 2) or o["sym"] is None or o["sym"].cls not in ("tmp", "hash"):
-        return None
-    dop, sk, skey, sw, iop = d[0:5]
-    if _opn(dop) != "OPARG":
-        return None
-    if _opn(iop) == "OPINTRINSIC" and skey is not None:
-        args = []
-        for j in (5, 11):
-            ak, akey, adop, ask, askey, asw = d[j:j + 6]
-            if _opn(adop) == "OPARG":
-                args.append(_node(adop, [_leaf(ask, askey, asw, bykey)], akey))
-            else:
-                args.append(_leaf(ak, akey, None, bykey))
-        sev = bykeys.get(frozenset(_tkey(a) for a in args))
-        if sev is not None:
-            prev = {p["key"]: p for p in ev[sev][4]}
-            for k, a in enumerate(args):
-                p = prev.get(_tkey(a))
-                if p is not None and p.get("tree") is not None:
-                    args[k] = p["tree"]
-        inner = _node(iop, args, skey, more=d[17] is not None, sev=sev)
-        inner["sops"] = ev[sev][4] if sev is not None else None
-        return _node(dop, [inner], o["key"])
-    return _node(dop, [_leaf(sk, skey, sw, bykey)], o["key"])
 
 
 def tree_hash(t, newkey):
@@ -967,42 +569,6 @@ def wt_used(o):
     return t if t is not None and t.get("ok") and t.get("kd") and t["w"] == o["w"] else None
 
 
-def _parse_order(f, nopt, v, bykey):
-    """role "order" (13.00.9044, a probe in OptRebuildTuples before its OptCmpHashVal call): a binary node (TupIsBinary:
-    OPADD..OPSHR, OPCMP, OPEQ..OPGE) being turned back into tuples.  Its second operand's subtree is emitted (evaluated)
-    first when weight(src0) < weight(src1), unsigned, and the node's type class is not float (0x4000); the operand
-    order of the node itself is kept.  Logged: opcode, line, type word, then per operand kind, weight, leaf key and
-    the opcode of the leaf's single definition (the subtree a temporary stands for)."""
-    def num(x):
-        return int(x, 16) if x not in ("?", None) else None
-    vals = [num(x) for x in v] + [None] * 16      # (16: a row of 11 fields still has the 2nd / 3rd sources' slots)
-    op, line, ty = vals[0], vals[1], vals[2]
-    ops = []
-    for kind, w, key, dop in (vals[3:7], vals[7:11]):
-        kind = tkind(kind & 0xff) if kind is not None else None
-        leaf = key if kind in (1, 2) else None
-        ops.append(dict(kind=kind, w=w, key=leaf, sym=bykey.get(leaf) if leaf is not None else None,
-                        dop=OPNAMES.get("%x" % dop) if dop is not None else None))
-    for j, o in enumerate(ops):          # D's 2nd / 3rd sources (13.00.9044 logs them after the 11 fields above)
-        srcs = []
-        for k in range(2):
-            sk, key, sk2, key2 = vals[11 + 8 * j + 4 * k: 15 + 8 * j + 4 * k]
-            sk = tkind(sk & 0xff) if sk is not None else None
-            sk2 = tkind(sk2 & 0xff) if sk2 is not None else None
-            if sk in (1, 2) and key is not None and sk2 in (1, 2, 3) and key2 is not None and o["dop"]:
-                srcs.append([sk2, key2, bykey.get(key2)])     # a temporary defined by OPARG x / OPASSIGN x: x
-            elif sk in (1, 2, 3) and key is not None:
-                srcs.append([sk, key, bykey.get(key)])
-            else:
-                srcs.append([sk, None, None])
-        o["srcs"] = srcs
-    if len(ops) < 2 or ops[0]["w"] is None or ops[1]["w"] is None:
-        return
-    swap = (ty or 0) & 0xf000 != 0x4000 and ops[0]["w"] < ops[1]["w"]
-    f.orders.append(dict(npass=nopt, op=OPNAMES.get("%x" % (op or 0)) or "op%x" % (op or 0), line=(line or 0) & 0xffff,
-                         ops=ops, swap=swap))
-
-
 EVAL = "/eval"          # opcode suffix of an evaluation-order row (is_eval)
 FLOAT_CLASS = int(c2trace.c2build.get("symkeys_float_class", "5000"), 16)
 
@@ -1068,42 +634,6 @@ def call_name(o):
     o["wtcall"] = "call" if at and at[0] == 0 else "expr"
 
 
-def pass1_rows(f):
-    """Two calls whose order pass 1 settles (Xbox 360).  Pass 1 sorts or rebuilds `(a->F() + 3) / b->F()` with both calls
-    below the node; the value emitted first is then live across the other call and gets a statement of its own, so
-    pass 2 finds a temporary there and has no row for the pair.  Such a pass-1 row is repeated as a pass-2 one,
-    `OPDIV/p1/eval`: it is an emission order (is_eval) and has no K."""
-    if c2trace.c2build.get("symkeys_wt_op0") is None or c2trace.c2build.get("arch") != "ppc":
-        return
-    leaves = lambda o: tuple(sorted(s.idx for s in wt_leaves(o["wt"]) if s.cls != "tmp"))
-
-    def pair(e):
-        ops = [o for o in e[4] if (o["w"] or 0) >> 24 >= 7 and o.get("wt") is not None]
-        if len(e[4]) != 2 or len(ops) != 2:
-            return None
-        return e[2].split("/")[0], e[3], tuple(sorted(map(leaves, ops)))
-    have = {pair(e) for e in f.events if e[0] == "sort" and e[1] == 2}
-    out = []
-    for e in f.events:
-        out.append(e)
-        if e[0] == "sort" and e[1] == 1:
-            k = pair(e)
-            if k is not None and k not in have:
-                out.append(("sort", 2, e[2].split("/")[0] + "/p1" + EVAL, e[3], [dict(o) for o in e[4]]))
-    f.events[:] = out
-
-
-def finish_names(f):
-    """The text of call_name()'s operands, once every symbol has its name."""
-    pass1_rows(f)
-    for e in f.events:
-        for o in e[4] if e[0] == "sort" else ():
-            if "wtsyms" in o:
-                a = ", ".join("%s key %d" % (label(s), s.key) if s.cls != "tmp" or s.phase == "opt" else "t%d" % s.key
-                              for s in o.pop("wtsyms"))
-                o["what"] = "%s%s(%s)" % ("t%d = " % o["key"] if o["key"] is not None else "", o.pop("wtcall"), a)
-
-
 def orddesc(o):
     w = o["w"] or 0
     s = o["sym"]
@@ -1142,42 +672,6 @@ def print_orders(f, a, lo, hi):
                                                     "   (1st operand%s)" % (", tie" if o0["w"] == o1["w"] else "")))
         print("%31s then   %s" % ("", orddesc(second)))
 
-
-def _parse_imm(f, hk, ent, v):
-    """--imm (13.00.9044): the immediate table of Globregs (GrgRewriteImmedAsReg, its 64 buckets, the walk that frees
-    the unused ones) and every globreg number GrgNewGlobreg hands out (a freed record keeps its number)."""
-    def num(x):
-        return int(x, 16) if x not in ("?", None) else None
-    if hk == "immnew":
-        kind, val = num(v[0]), num(v[1])
-        kind = kind & 0xff if kind is not None else None
-        name, fe = (_str(v[2]), num(v[3])) if kind == 3 else (_str(v[4]), num(v[5])) if kind == 4 else (None, None)
-        if kind == 7 and val is not None:
-            what, bucket = "%d" % (val - (1 << 32) if val >= 1 << 31 else val), val & 0x3f
-        else:
-            what, bucket = ("&" if kind == 3 else "") + (name or "?"), fe & 0x3f if fe is not None else None
-        f.imms.append(dict(ev="imm", kind=kind, what=what, fe=fe if kind in (3, 4) else None, bucket=bucket, gr=None))
-    elif hk == "immwalk":
-        f.imms.append(dict(ev="walk", sym=v[0], bucket=(num(v[1]) or 0) // 4, refs=num(v[2])))
-    elif hk == "immfree":
-        f.imms.append(dict(ev="free", gr=num(v[0])))
-    elif hk == "newgr":
-        if ent:
-            f._grpend = dict(ev="gr", sym=v[0], kind=num(v[1]), ikind=num(v[2]), val=num(v[3]), name=_str(v[4]),
-                             top=num(v[5]))
-            return
-        g, f._grpend = getattr(f, "_grpend", None), None
-        if g is None:
-            return
-        g["gr"] = num(v[0])
-        g["reused"] = g["top"] is not None and g["top"] == g["gr"]
-        walked = any(x["ev"] == "walk" for x in f.imms)
-        if not walked:
-            # before the walk: only an immediate's own web, made at its first reference, is of interest
-            if (g["kind"] or 0) & 0xff == 0xd and f.imms and f.imms[-1]["ev"] == "imm" and f.imms[-1]["gr"] is None:
-                f.imms[-1]["gr"] = g["gr"]
-            return
-        f.imms.append(g)
 
 TYCLS = {1: "i", 2: "u", 3: "p", 4: "p", 5: "f", 6: "b", 7: "b"}
 # the TY word's class nibble per build (13.00.9044: 1 int, 2 unsigned, 3 pointer, 4 float, 5 block)
@@ -2223,11 +1717,6 @@ def target_ok(a, k):
     return True
 
 
-def resolve_ref(f, v):
-    """--above/--below/--hash-* may name a symbol: its current key (hash)."""
-    return v
-
-
 def same_statement_start(f, i):
     """Is event i (an inline expansion's start) in the same statement as an earlier top-level expansion, or inside
     another expansion's body?  Then no source statement of the caller falls between the two, and an edit there has
@@ -3241,7 +2730,7 @@ def trace(src, cl, imm=False, func=None, trim=False):
     progress("traced%s: log %.1f MB; parsing" % (" (from the compile cache)" if hit else "", len(text) / 1e6))
     if rc:
         sys.stdout.write(out)
-    funcs = parse(text, hooks, img, want=(lambda n: c2trace.func_match(func, n)) if func else None, func=func)
+    funcs = parse(text, hooks, img, func)
     progress("parsed %d function%s%s" % (len(funcs), "" if len(funcs) == 1 else "s",
                                          " (those matching --func; the others left out)" if func else ""))
     return funcs

@@ -16,36 +16,8 @@ m = {"edits": Levenshtein distance over the instructions,
 edits_noreg 0 with mapcost > 0: the code is right and only registers / slots differ (regfix64's case). Computed over
 x64check's listings."""
 import collections
-import difflib
-import os
 import re
 
-
-def _load_rs():
-    """The Rust fast path (tools/c2rs, crate pyext: module c2scope_py with lev and opcodes), or None: not built, or
-    C2SCOPE_PY=1. The numbers are the Python ones (tests/x64metrics_rs_diff.py)."""
-    if os.environ.get("C2SCOPE_PY", "") not in ("", "0"):
-        return None
-    import sys
-    if "c2scope_py" in sys.modules:        # loaded already (tools/c2trace.py): a pyo3 module initialises once
-        return sys.modules["c2scope_py"]
-    d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release")
-    for n in ("libc2scope_py.dylib", "libc2scope_py.so", "c2scope_py.dll"):
-        p = os.path.join(d, n)
-        if os.path.isfile(p):
-            try:
-                import importlib.machinery, importlib.util
-                ld = importlib.machinery.ExtensionFileLoader("c2scope_py", p)
-                m = importlib.util.module_from_spec(importlib.util.spec_from_file_location("c2scope_py", p, loader=ld))
-                ld.exec_module(m)
-                sys.modules["c2scope_py"] = m
-                return m
-            except (ImportError, OSError):
-                return None
-    return None
-
-
-_RS = _load_rs()
 
 REGS = re.compile(r"\b(?:[re]?(?:ax|bx|cx|dx|si|di|bp|sp)|[abcd]l|[abcd]h|sil|dil|bpl|spl|r(?:8|9|1[0-5])[dwb]?|"
                   r"[xy]mm1[0-5]|[xy]mm[0-9])\b")
@@ -61,37 +33,15 @@ for _k in range(8, 16):
 
 
 def lev(a, b):
-    """Levenshtein distance between two sequences (unit cost insert / delete / substitute). Sequences of str go to
-    the Rust fast path when it is built."""
-    if _RS is not None:
-        try:
-            return _RS.lev(a, b)
-        except TypeError:          # not sequences of str: the Python loop
-            pass
-    return lev_py(a, b)
-
-
-def lev_py(a, b):
-    """lev in Python (the fallback, and the reference the Rust one is diffed against)."""
-    if len(a) < len(b):
-        a, b = b, a
-    prev = list(range(len(b) + 1))
-    for i, x in enumerate(a, 1):
-        cur = [i]
-        for j, y in enumerate(b, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (x != y)))
-        prev = cur
-    return prev[-1]
+    """Levenshtein distance between two sequences of str (unit cost insert / delete / substitute)."""
+    import c2trace
+    return c2trace.engine().lev(a, b)
 
 
 def opcodes(a, b):
-    """difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes(), in Rust when it is built."""
-    if _RS is not None:
-        try:
-            return _RS.opcodes(a, b)
-        except TypeError:
-            pass
-    return difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes()
+    """difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes() of two sequences of str, from the Rust engine."""
+    import c2trace
+    return c2trace.engine().opcodes(a, b)
 
 
 def keys(rows):

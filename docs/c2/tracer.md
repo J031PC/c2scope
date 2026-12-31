@@ -2160,14 +2160,12 @@ With tools/c2rs built (tools/c2rs/README.md), two pieces of the log reading run 
   (`--export-only` with c2scope built) reads the log as it is. With `--export-only` and the build, it runs
   `c2scope trace regs LOG --export PATH --c2 BUILD [--func F] [--pieces]`: c2regs.parse and c2regs.export in Rust,
   the same files byte for byte (`json.dump(indent=0)` text, key order and all) and the same `# exported` lines.
-- `tests/trace_rs_diff.py` checks both on every kept log under work/ (a log is a regs log when its c2trace.cfg lists
-  c2regs.HOOKS of a build): 4,936 logs, 82,444,760 event lines with equal tokens and values; 1,732 regs logs (14.00
-  601, 13.10.3077 507, 15.00 521, 13.10.3052 90, 13.00.9044 13) with 40,720 snapshot files identical (no `--pieces`
-  log is on disk: that path is untested). End to end per log: 188 MB, 1,343 snapshots, 19.2 s -> 4.4 s; the 1,654
-  regs logs up to 3 MB 263 s -> 39 s (interpreter start-up dominates there). `--quick` runs the five fixtures in
-  tests/data/trace_rs (one log per build), from tests/run_tests.py (`trace_ncolsim_rs_tests`).
-- A change to c2regs.parse / export (or the hook layout c2regs.py computes at import) has to be made in
-  tools/c2rs/crates/trace/src/regs.rs too: the diff test fails otherwise.
+- Before the Python tokenizer was removed (2026-12-31) the two were compared on every kept log: 4,936 logs, 82,444,760
+  event lines with equal tokens and values, and 1,732 regs logs with 40,720 identical snapshot files. Now
+  `tests/trace_saved.py` holds saved answers: the tokens and the snapshots of the five logs in tests/data/trace_rs, and
+  the symkeys exports of nine builds' logs. End to end per log: 188 MB, 1,343 snapshots, 19.2 s -> 4.4 s.
+- `c2trace.py regs` without `--export-only` prints its report from c2regs.parse, in Python; the snapshot of
+  `--export-only` comes from tools/c2rs/crates/trace/src/regs.rs. A change to what a snapshot holds goes into both.
 
 ## Things learned while building it (useful for the specs)
 

@@ -1,7 +1,7 @@
 //! c2scope_py: the Python side's in-process fast paths (per-call overhead matters: x64metrics runs per candidate).
-//! tools/x64metrics.py loads target/release/{lib}c2scope_py.{dylib,so,dll} when it exists and falls back to its own
-//! Python otherwise (or with C2SCOPE_PY=1); the numbers are the same (tests/x64metrics_rs_diff.py). tools/c2trace.py
-//! loads it too for `split` / `split_sval`, the event-line tokenizer every trace parser runs (tests/trace_rs_diff.py).
+//! tools/x64metrics.py loads target/release/{lib}c2scope_py.{dylib,so,dll} through tools/c2trace.py
+//! (`engine()`), which uses `split` / `split_sval`, the event-line tokenizer every trace parser runs
+//! (tests/test_seqmatch.py, tests/trace_saved.py).
 
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};

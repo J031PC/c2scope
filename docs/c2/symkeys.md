@@ -1225,9 +1225,9 @@ C2SCOPE_PY=1 uv run tools/symkeys.py levers --from a.json ...     # the Python c
 - symkeys.py hands those commands (and `sites`, `events`, `tmps`, `keys --imm` since 2026-12-30) to the binary when it exists (argparse first, then the parsed arguments; stdin
   and stdout are inherited, so `whatif --batch -` is still a persistent process ending each answer with `## end`).
   Without a build, or with `C2SCOPE_PY=1`, everything runs in Python as before. The trace parser runs in the binary
-  as well (`c2scope symkeys parse`, since 2026-12-30: `symkeys.parse()` reads its export records; `parse_py` is the
-  Python parser it is held against, tests/symkeys_parse_diff.py, on saved logs of 12.00, 13.00, 13.10, 14.00, 15.00,
-  17.00 x64 and both Xbox 360 builds). `name:` edits are Python only. The `--asm-vs` analysis (section 13, tools/opsites.py) runs in `c2scope opsites`
+  as well (`c2scope symkeys parse`, since 2026-12-30: `symkeys.parse()` reads its export records; there is no other parser, so a
+  traced source needs the engine; tests/trace_saved.py holds its exports of saved logs of 12.00, 13.00, 13.10, 14.00,
+  15.00, 17.00 x64 and both Xbox 360 builds). `name:` edits are Python only. The `--asm-vs` analysis (section 13, tools/opsites.py) runs in `c2scope opsites`
   the same way: tests/opsites_saved.py holds its answers on saved bundles.
 - The output is Python's, byte for byte except the timing figures. `tests/symkeys_rs_diff.py` diffs the two per
   command (stdout, stderr, exit code): 351 of 351 cases on the symkeys17, symkeys17_intrin and symkeys17_subtree
@@ -1236,9 +1236,8 @@ C2SCOPE_PY=1 uv run tools/symkeys.py levers --from a.json ...     # the Python c
   14 of 14, 0x005c6320 15 of 15, Spore RotateSH 13 of 13, M&B Operation::execute 13 of 13. A change to these commands
   in symkeys.py has to be made in the crate too; the test fails otherwise. Exceptions, Python only: `name:`
   edits and everything with an original on an Xbox 360 build (14.7).
-- The same applies to tools/x64metrics.py: `lev` and the difflib opcodes `metrics()` uses run in the extension module
-  `c2scope_py` (tools/c2rs/crates/pyext) when it is built: 581 of 581 pairs give the same lev, opcodes and metrics
-  (`tests/x64metrics_rs_diff.py`), and metrics() is 12.5x faster on them (10.2 s against 0.81 s).
+- tools/x64metrics.py takes `lev` and the difflib opcodes `metrics()` uses from the extension module `c2scope_py`
+  (tools/c2rs/crates/pyext); metrics() is 12.5x faster than with difflib (10.2 s against 0.81 s on 581 pairs).
 
 Measured (M-series laptop with 10 cores, wall clock, one process each, Python with its fork pool of 8, Rust 8 threads):
 
