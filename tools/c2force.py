@@ -4928,6 +4928,76 @@ def inline_cands(fname, sites, size, fit, near, mine, more, less, net, seen):
 
 
 def derive_inline(src, cl, keep, func, fname, asm_vs, log0, asm0, given, cap=16, say=print):
+    """derive_inline_py's rounds, run by search.rs (inline_search): when to go on, which trial is kept; the candidate
+    lines, the compiles and their scores are asked back here."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force_inline_search") or os.environ.get("C2SCOPE_PY"):
+        return derive_inline_py(src, cl, keep, func, fname, asm_vs, log0, asm0, given, cap, say)
+    orig = tsweep.orig_instrs(asm_vs)
+    n_orig = shape_counts(orig)[1]
+    st = {"cur": list(given), "log": log0, "asm": asm0}
+    seen = set(st["cur"])
+
+    def score(asm):
+        L_ = tsweep.listing_instrs(asm, fname)
+        return (abs(shape_counts(L_)[1] - n_orig), tsweep.rdiff(L_, orig), tsweep.bdiff(L_, orig)), L_
+    best, st["L"] = score(st["asm"])
+    say("# inline derive against %s: calls the original %d, ours %d (%d apart); rdiff %d bdiff %d" % (
+        os.path.basename(asm_vs), n_orig, shape_counts(st["L"])[1], best[0], best[1], best[2]))
+
+    def call(q, arg):
+        arg = json.loads(arg)
+        if q == "cands":
+            sites = inline_sites(st["log"], fname)
+            srcl, base = listing_srclines(st["asm"], fname)
+            near, mine, more, less = orig_call_lines(st["L"], orig, srcl)
+            size = {}
+            for s_ in sites:
+                if s_["callee"] not in size:
+                    try:
+                        size[s_["callee"]] = len(tsweep.listing_instrs(st["asm"], s_["callee"]))
+                    except (KeyError, ValueError):
+                        size[s_["callee"]] = None
+
+            def fit(s_, blocks):
+                n = size.get(s_["callee"])
+                return min([(abs(n - u) if n else 999, abs(s_["line"] - (x - base)) if x is not None else 0)
+                            for x, u in blocks] or [(999, 0)])
+            lines, names, inl, kept = inline_cands(fname, sites, size, fit, near, mine, more, less,
+                                                   len(st["L"]) - len(orig), seen)
+            st["lines"] = lines
+            return json.dumps({"lines": [ln for ln, _s in lines], "none": (
+                "#   no candidate site: %d call(s) only the original makes, %d only ours makes (%s), %d stretch(es) "
+                "where ours is longer, %d shorter; %d site(s) weighed, %d inlined, %d kept a call by the cost model" % (
+                    len(near), len(mine), ", ".join(sorted(names))[:200] or "none direct", len(more), len(less),
+                    len(sites), len(inl), len(kept)))})
+        if q == "trials":
+            lines = st["lines"] = st["lines"][:arg["n"]]
+
+            def trial(item):
+                d = os.path.join(keep, "r%d_%d" % (arg["round"], lines.index(item)))
+                lg, asm, _o = compile_one(src, cl, d, func, [], st["cur"] + [item[0], "inlinelog %s" % fname])
+                return lg, asm
+            st["res"] = pmap(trial, lines)
+            out = []
+            for (ln, _s), (_lg, asm) in zip(lines, st["res"]):
+                seen.add(ln)
+                out.append(list(score(asm)[0]))
+            return json.dumps(out)
+        if q == "keep":
+            st["log"], st["asm"] = st["res"][arg["index"]]
+            st["L"] = score(st["asm"])[1]
+            st["cur"].append(st["lines"][arg["index"]][0])
+            return "null"
+        if q == "out_of_time":
+            return json.dumps(bool(out_of_time()))
+        say(arg)
+        return "null"
+    r = json.loads(m.c2force_inline_search(json.dumps({"best": list(best), "cap": cap}), call))
+    return r["out"], (st["log"], st["asm"])
+
+
+def derive_inline_py(src, cl, keep, func, fname, asm_vs, log0, asm0, given, cap=16, say=print):
     """The inline derive (docs/c2/c2force.md "Inline decisions"): runs first, on the stock compile (log0 / asm0, every
     site logged), before every other kind, as rounds of trial compiles. Candidates: from the alignment
     (orig_call_lines), a call only the original makes asks for `no` on a site ours inlined (nearest in body size, then

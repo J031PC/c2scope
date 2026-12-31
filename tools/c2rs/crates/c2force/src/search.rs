@@ -723,3 +723,57 @@ pub fn scratch_cascade<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Resu
     }
     Ok(json!({"added": added.iter().map(|(n, r)| json!([fname, n, r])).collect::<Vec<_>>()}))
 }
+
+/// derive_inline's rounds (c2force.py): each round asks for the candidate lines, compiles at most 8 of them, keeps
+/// the best trial when it lowers (rdiff, bdiff) without moving the call counts further apart, and starts the next
+/// round from it; at most `cap` trial compiles. `call` asks Python: cands ({round} -> {lines: [line], none: the
+/// "no candidate" message}), trials ({round, n} -> [[calls apart, rdiff, bdiff]]: the first n lines compiled),
+/// keep ({index}: that trial is the state now), out_of_time, say.
+/// IN {best: [calls apart, rdiff, bdiff], cap} -> {out: [line]}
+pub fn inline_search<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    let three = |v: &Value| (v[0].as_i64().unwrap_or(0), v[1].as_i64().unwrap_or(0), v[2].as_i64().unwrap_or(0));
+    let mut best = three(&inp["best"]);
+    let cap = inp["cap"].as_i64().unwrap_or(0);
+    let (mut compiles, mut rnd) = (0i64, 0i64);
+    let mut out: Vec<String> = vec![];
+    // the text after `inline FUNC ` (Python's l.split(None, 2)[2])
+    let tail_raw = |l: &str| -> String {
+        let t = l.trim_start();
+        let t = t.split_once(char::is_whitespace).map_or("", |x| x.1).trim_start();
+        t.split_once(char::is_whitespace).map_or("", |x| x.1).trim_start().to_string()
+    };
+    while best.2 != 0 && compiles < cap && !call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) {
+        rnd += 1;
+        let c = call("cands", json!({"round": rnd}))?;
+        let mut lines: Vec<String> = c["lines"].as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default();
+        lines.truncate(std::cmp::max(1, std::cmp::min(8, cap - compiles)) as usize);
+        if lines.is_empty() {
+            call("say", c["none"].clone())?;
+            break;
+        }
+        call("say", json!(format!("#   round {}, {} trial(s): {}", rnd, lines.len(), lines.iter().map(|l| tail_raw(l)).collect::<Vec<_>>().join("; "))))?;
+        let res = call("trials", json!({"round": rnd, "n": lines.len()}))?;
+        compiles += lines.len() as i64;
+        let mut pick: Option<((i64, i64, i64), usize)> = None;
+        for (k, ln) in lines.iter().enumerate() {
+            let sc = three(&res[k]);
+            let short: String = tail_raw(ln).chars().take(70).collect();
+            call("say", json!(format!("#     {:<70} calls {} apart, rdiff {} bdiff {}", short, sc.0, sc.1, sc.2)))?;
+            if sc.0 <= best.0 && (sc.1, sc.2) < (best.1, best.2) && pick.map_or(true, |(p, _)| (sc.1, sc.2) < (p.1, p.2)) {
+                pick = Some((sc, k));
+            }
+        }
+        let Some((sc, k)) = pick else {
+            call("say", json!("#   no trial brought the code closer: stopped"))?;
+            break;
+        };
+        best = sc;
+        call("keep", json!({"index": k}))?;
+        out.push(lines[k].clone());
+        call("say", json!(format!("#   kept: {} (calls {} apart, rdiff {} bdiff {})", lines[k], best.0, best.1, best.2)))?;
+    }
+    if compiles >= cap && best.1 + best.2 != 0 {
+        call("say", json!(format!("#   the inline derive's {} trial compiles are spent (calls {} apart, rdiff {})", cap, best.0, best.1)))?;
+    }
+    Ok(json!({"out": out}))
+}

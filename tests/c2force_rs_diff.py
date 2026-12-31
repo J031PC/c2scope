@@ -988,6 +988,63 @@ def cascade_cases():
     return n, bad
 
 
+def inline_search_cases():
+    """derive_inline (its rounds in search.rs) against derive_inline_py, with made-up candidates and scores."""
+    import hashlib, random
+    R = random.Random(13)
+    n = bad = 0
+    names = ("compile_one", "inline_sites", "listing_srclines", "orig_call_lines", "inline_cands", "shape_counts", "out_of_time", "pmap")
+    saved = {k: getattr(C, k) for k in names}
+    old_ts = (C.tsweep.orig_instrs, C.tsweep.listing_instrs, C.tsweep.rdiff, C.tsweep.bdiff)
+    h = lambda *x: int(hashlib.md5(repr(x).encode()).hexdigest()[:8], 16)  # noqa: E731
+    try:
+        C.tsweep.orig_instrs = lambda _p: ["o"] * 7
+        C.tsweep.listing_instrs = lambda asm, f: [asm] if f == "_f" else ["x"] * 4
+        C.pmap = lambda fn, items: [fn(x) for x in items]
+        C.inline_sites = lambda lg, f: [{"callee": "g", "line": 3}]
+        C.listing_srclines = lambda asm, f: ([], 0)
+        C.orig_call_lines = lambda L, o, s_: ([], [], [], [])
+        for case in range(700):
+            seed, spread = R.randint(0, 10 ** 9), R.choice([2, 6, 40])
+            calls, clock = [], [0, R.choice([10 ** 9] * 4 + [R.randint(0, 4)])]
+            C.shape_counts = lambda L: (0, 5 if L and L[0] == "o" else h(seed, "c", L) % 3 + 4)
+            C.tsweep.rdiff = lambda L, o: h(seed, "r", L) % spread
+            C.tsweep.bdiff = lambda L, o: h(seed, "b", L) % spread
+
+            def compile_one(src, cl, keep, func, regs, more):
+                calls.append((os.path.basename(keep), tuple(more)))
+                return "log" + repr(more), "asm" + repr(more), None
+
+            def inline_cands(fname, sites, size, fit, near, mine, more, less, net, seen):
+                st_ = h(seed, "cd", sorted(seen))
+                ls = [("inline _f  callee%d#%d %s" % (st_ % 7, k, "no" if k % 2 else "yes") + "x" * (60 * (k % 2)), {"k": k}) for k in range(st_ % 12)]
+                return [x for x in ls if x[0] not in seen], {"g", "h"}, [1], [2, 3]
+
+            def out_of_time():
+                clock[0] += 1
+                return clock[0] > clock[1]
+            C.compile_one, C.inline_cands, C.out_of_time = compile_one, inline_cands, out_of_time
+            given, cap = ["reg _f a esi"][:R.randint(0, 1)], R.choice([16, 16, 3, 9, 0])
+            res = []
+            for py in (True, False):
+                del calls[:]
+                clock[0] = 0
+                said = []
+                out = (C.derive_inline_py if py else C.derive_inline)("s.c", [], "keep", "f", "_f", "dir/o.s", "log0", "asm0", list(given), cap=cap,
+                                                                      say=said.append)
+                res.append(repr((out, said, list(calls))))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 2:
+                    print("DIFF derive_inline case %d\n  py %s\n  rs %s" % (case, res[0][:2500], res[1][:2500]))
+    finally:
+        for k, v in saved.items():
+            setattr(C, k, v)
+        C.tsweep.orig_instrs, C.tsweep.listing_instrs, C.tsweep.rdiff, C.tsweep.bdiff = old_ts
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -1124,6 +1181,8 @@ def main():
         mn, mbad = flow_search_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = cascade_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = inline_search_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0
