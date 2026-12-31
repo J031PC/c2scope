@@ -892,8 +892,17 @@ def classify(A, B):
                             O_ = B if S is A else A
                             for q, x in enumerate(nx):
                                 if x.mn == "call":
-                                    if x.ops and x.ops[0].kind == "t" and sum(y.mn == "call" for y in S) == sum(
-                                            y.mn == "call" for y in O_):
+                                    # the other side's same call (k-th call of each side) with ecx written since
+                                    # its previous call loads it too, only earlier: issue order, not a declaration
+                                    cs_, co_ = ([z for z, y in enumerate(T) if y.mn == "call"] for T in (S, O_))
+                                    early = False
+                                    if len(cs_) == len(co_):
+                                        p_ = co_[cs_.index(k + 1 + q)]
+                                        z = p_ - 1
+                                        while z >= 0 and O_[z].mn != "call":
+                                            early = early or (O_[z].mn in ("mov", "lea", "pop", "xor") and reg0(O_[z], "c"))
+                                            z -= 1
+                                    if x.ops and x.ops[0].kind == "t" and len(cs_) == len(co_) and not early:
                                         det["count"].append(
                                             "only %s loads ecx (`mov ecx, %s`) right before the direct call%s: there the "
                                             "callee is a member function (thiscall, also one that never reads `this`); "
@@ -1271,7 +1280,8 @@ def _next_step(res, ctx):
     table = {
         "match": "",
         "structure": "%slift.py %s --func %s --asm-vs %s -- %s   (what the original computes; judge.py --listing "
-                     "for equivalence)" % (u, S, F, O, FL),
+                     "for equivalence; a draft much longer or shorter with the same logic: %scallset.py %s %s --func F, "
+                     "which callees one side expands inline)" % (u, S, F, O, FL, u, O, D),
         "calls": "%scallset.py %s %s --func F  (per callee: calls in the original / in the draft, which side expands it "
                  "inline); dispatch forms: %scallform.py %s %s --targets" % (u, O, D, u, O, D),
         "tail-merge": "%sc2trace.py merges %s --func %s --pairs -- %s   (then c2force --derive flow)" % (u, S, F, FL),

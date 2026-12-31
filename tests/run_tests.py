@@ -6393,6 +6393,11 @@ def callset_tests():
         got.append((bool(re.search(r"0x500000(?: \(never aligned with a draft call\))?\s+3\s+[01]\s", r.stdout)),
                     bool(re.search(r"\?dot@Q@@QBEMABU1@@Z \(never aligned\)\s+0\s+2", r.stdout)),
                     bool(re.search(r"\?ext@@YAHH@Z = 0x501000\s+1\s+1", r.stdout))))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "callset.py"), os.path.join(D, "pad_orig.s"),
+                        os.path.join(D, "pad_draft.s")], capture_output=True, text=True, cwd=HERE)
+    check("callset: a pad run before the calls (one row for the aligner, two in the listing) does not shift the pairing "
+          "(reported with this repro by the spore-decomp session)",
+          ("0 callee(s) with another count" in r.stdout, "0x500200 = 0x500200" in r.stdout), (True, True))
     check("callset: per callee the calls of the original and of the draft, names paired through the aligned calls "
           "(listing and object)", got, [(True, True, True)] * 2)
 

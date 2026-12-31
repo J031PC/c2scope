@@ -28,6 +28,12 @@ at once. Per site: `c2force.py SRC --func F --force inlinelog: -- FLAGS` lists e
 source line and the cost model's verdict, `--force 'inline:CALLEE#k=no'` (or `yes`) forces one, and the default derive
 tries them first. Why c2 chose: docs/c2/inline.md, `c2inline.py` (cl 13.10).
 
+`--names ADDR=NAME` (repeatable) gives a pairing you know (the original's call target, a substring of our callee's
+name); it wins over the alignment. Use it when a row pairs wrongly or two rows are one callee: on a draft that differs
+a lot the alignment pairs few calls (Spore 0x009f4660's old draft: one of five callees mispaired, three unpaired). A
+call through an absolute address (`call dword ptr [0x13cc45c]`, an import or a function pointer) is counted like a
+direct call; only calls through a register are "indirect".
+
 Limits: pairing rests on the alignment, which is weakest exactly where the two sides differ most; indirect calls are
 counted by form only (callform.py); it does not say which inlining rule decided a site. Checked on a synthetic pair
 (`callset_tests`); the case it was written for is Spore 0x009f4660 (reported by that project, not rerun here).

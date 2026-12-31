@@ -1,0 +1,9 @@
+00500000  push  esi
+00500001  mov  esi, ecx
+00500003  nop
+00500004  nop
+00500005  call  0x500100
+0050000a  mov  ecx, esi
+0050000c  call  0x500200
+00500011  pop  esi
+00500012  ret

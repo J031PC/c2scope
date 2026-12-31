@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """callset.py: which callees does one side call where the other expands them inline?
 
-usage: callset.py ORIG.s DRAFT --func F [--json FILE]
+usage: callset.py ORIG.s DRAFT --func F [--names ADDR=NAME ..] [--json FILE]
        DRAFT: our /FAsc listing (.asm / .cod) or .obj; ORIG.s: the original, `VA mnemonic operands` per line
 
 A function that is much longer or shorter than the original with the same logic usually differs in inlining: the
@@ -35,7 +35,9 @@ def calls(lst):
         if x[0] != "call":
             continue
         t = str(x[1]).strip()
-        if re.search(r"\[|^(?:e|r)?[a-ds][xip]$|^r\d+$", t) and "__imp_" not in t:
+        # indirect: through a register. `call dword ptr [0x4a1b20]` / `[__imp__f]` (an import, a function pointer
+        # global) names its target and is counted like a direct call
+        if re.search(r"\b(?:e[a-ds][xi]|e[sb]p|r[a-ds]x|r[sb]p|r[sd]i|r\d+)\b", t) and "__imp_" not in t:
             ind[re.sub(r"\b(?:e[a-ds][xi]|e[sb]p|r\w\w?)\b", "reg", t)] += 1
         else:
             direct.append((i, re.sub(r"^(?:dword ptr |DWORD PTR )?\[?(__imp_[^\]]+)\]?$", r"\1", t)))
@@ -65,6 +67,8 @@ def main():
     ap.add_argument("draft")
     ap.add_argument("--func")
     ap.add_argument("--json")
+    ap.add_argument("--names", action="append", default=[], metavar="ADDR=NAME",
+                    help="a pairing you know (the original's call target, a substring of our callee's name); repeatable")
     a = ap.parse_args()
     o = NT.read_orig(a.orig)
     d = NT.read_draft(a.draft, a.func)[0]
@@ -78,11 +82,38 @@ def main():
     if not a.draft.lower().endswith((".asm", ".cod", ".s", ".lst")):
         cd = obj_names(a.draft, NT.read_draft(a.draft, a.func)[1], d, cd)
     to, td = dict(co), dict(cd)
+    # NT.align pairs indexes of the Sides, which are not the listings' (a pad run is one Side row): the k-th call of a
+    # listing is the k-th call of its Side
+    def to_side(S, lst):
+        sc = [k for k, x in enumerate(S) if x.mn == "call"]
+        lc = [k for k, x in enumerate(lst) if x[0] == "call"]
+        return dict(zip(sc, lc)) if len(sc) == len(lc) else None
+    ma, mb = to_side(A, o), to_side(B, d)
+    if ma is None or mb is None:
+        sys.exit("callset: the aligner sees another number of calls than the listing has (a listing it reads differently): "
+                 "please report this pair")
     votes = collections.defaultdict(collections.Counter)        # original target -> draft names it was aligned with
     for i, j in pairs:
+        i, j = ma.get(i), mb.get(j)
         if i in to and j in td:
             votes[to[i]][td[j]] += 1
     name = {t: v.most_common(1)[0][0] for t, v in votes.items()}
+    given = {}
+    for x in a.names:                    # --names ADDR=NAME: pairs you know; they win over the alignment
+        ad, _, nm_ = x.partition("=")
+        key = next((t for t in set(to.values()) if re.sub(r"[\[\]]|dword ptr ", "", t).lower().lstrip("0x") ==
+                    ad.lower().lstrip("0x")), None)
+        cands = [n for n in set(td.values()) if nm_ in n]
+        if key is None or len(cands) != 1:
+            sys.exit("callset: --names %s: %s" % (x, "the original calls no such address" if key is None else
+                                                  "%d draft callees match %r" % (len(cands), nm_)))
+        given[key] = cands[0]
+    name = {t: n for t, n in name.items() if n not in given.values()}
+    name.update(given)
+    # callees without a partner on both sides may be one callee the alignment never met, or really two (said below)
+    guess = set()
+    lone_o = [t for t in set(to.values()) if t not in name]
+    lone_d = [n for n in set(td.values()) if n not in name.values()]
     back = collections.defaultdict(list)
     for t, n in name.items():
         back[n].append(t)
@@ -102,6 +133,9 @@ def main():
         rows.append(("%s = %s" % (n, ", ".join(ts)), c_o, c_d,
                      "" if c_o == c_d else "draft %+d: ours expands %d site(s) the original calls" % (c_d - c_o, c_o - c_d)
                      if c_d < c_o else "draft %+d: the original expands %d site(s) ours calls" % (c_d - c_o, c_d - c_o)))
+        if n in guess:
+            rows[-1] = rows[-1][:3] + ((rows[-1][3] + "; " if rows[-1][3] else "") +
+                                       "paired by elimination (the only callee of each side without a partner), not by alignment",)
         if len(ts) > 1:
             rows[-1] = rows[-1][:3] + ((rows[-1][3] + "; " if rows[-1][3] else "") +
                                        "%d addresses of the original aligned with this one name (overloads, or a wrong alignment)" % len(ts),)
@@ -113,12 +147,16 @@ def main():
         len(co), len(no), len(cd), len(nd), len(diff)))
     print("\n  %-64s %8s %6s" % ("callee", "original", "draft"))
     for r in sorted(rows, key=lambda r: (r[1] == r[2], -abs(r[1] - r[2]))):
-        print("  %-64s %8d %6d   %s" % (r[0][:64], r[1], r[2], r[3]))
+        print("  %-64s %8d %6d   %s" % (r[0], r[1], r[2], r[3]))
     if io != idr:
         print("\nindirect calls by form (original / draft):")
         for f in sorted(set(io) | set(idr), key=lambda f: -abs(io[f] - idr[f])):
             if io[f] != idr[f]:
                 print("  call %-40s %4d %4d" % (f, io[f], idr[f]))
+    if lone_o and lone_d:
+        print("\n%d callee(s) of the original and %d of the draft were never aligned with a call of the other side. If two "
+              "of them are one function (you know the address), say so: --names ADDR=NAME; they are counted as different "
+              "callees until then." % (len(lone_o), len(lone_d)))
     if diff:
         print("\nnext: `c2force.py SRC --func F --force inlinelog: -- FLAGS` lists every inline site of ours with its source "
               "line; `--force 'inline:CALLEE#k=no'` (or yes) per site; `__declspec(noinline)` / `__forceinline` on the "
