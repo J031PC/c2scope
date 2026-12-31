@@ -663,8 +663,63 @@ fn report_plain(inp: &Value, op: &str) -> Value {
     }
 }
 
+/// The `reg` rows of c2force.py's report (x86): IN fn (the unforced compile's report), fn1 (the forced one's), dirs
+/// [[func, var, reg]], echo / evs per directive, fname, ebpw [text | null] (the frame-pointer note, Python's),
+/// missing (c2regs.missing of fn), unspill [var] (names an unspill line covers).
+/// -> [{"lines", "count", "dead"}]
+fn report_regs(inp: &Value) -> Value {
+    let (f0, f1) = (Fn_::new(&inp["fn"]), Fn_::new(&inp["fn1"]));
+    let (none0, none1) = (inp["fn"].is_null(), inp["fn1"].is_null());
+    let fname = s(&inp["fname"]);
+    static NONE: Vec<Value> = Vec::new();
+    let mut out = vec![];
+    for (k, d) in inp["dirs"].as_array().unwrap_or(&NONE).iter().enumerate() {
+        let (f, v, r) = (s(&d[0]), s(&d[1]), s(&d[2]));
+        let es = inp["evs"][k].as_array().unwrap_or(&NONE);
+        let head = format!("  reg {:<12} {:<6}", v, r);
+        if matches!(s(&inp["echo"][k]), "unsupported" | "bad") {
+            out.push(json!({"lines": [head + " BAD directive (the DLL could not read it)"], "count": "bad", "dead": true}));
+            continue;
+        }
+        let ebpw = inp["ebpw"][k].as_str().filter(|x| !x.is_empty());
+        let mine = f == fname && !none0;
+        let mut lines = vec![];
+        if es.is_empty() {
+            lines.push(format!("{} not reached: {}", head, if mine { f0.not_reached(v, &inp["missing"]) } else { "the function was not register-allocated (not compiled, inlined away, or another name)".to_string() }));
+            lines.extend(ebpw.map(|x| x.to_string()));
+            out.push(json!({"lines": lines, "count": "not reached", "dead": true}));
+            continue;
+        }
+        for e in es {
+            let (web, nth, had) = (i(&e["web"]), i(&e["nth"]), pyint(&e["had"]));
+            lines.push(match s(&e["what"]) {
+                "applied" => format!("{} applied  web {:x} (colouring #{}): {} -> {}", head, web, nth, had, pyint(&e["want"])),
+                "same" => format!("{} applied  web {:x} (colouring #{}): already {} (the compiler's own choice)", head, web, nth, had),
+                _ => {
+                    let mut why = s(&e["why"]).to_string();
+                    if why.starts_with("interferes") {
+                        why = format!("interferes: {}", if none1 { String::new() } else { f1.holder(&e["gr"], &e["had"], s(&e["want"]), s(&e["var"])).1 });
+                    }
+                    format!("{} REFUSED  web {:x} (colouring #{}): kept {}; {}; avail {}", head, web, nth, had, why,
+                            e["avail"].as_array().unwrap_or(&NONE).iter().map(s).collect::<Vec<_>>().join(","))
+                }
+            });
+        }
+        lines.extend(ebpw.map(|x| x.to_string()));
+        let sd = if !mine || v.contains('#') { 0 } else { f0.rows.iter().filter(|r| named(r, v) && r["out"] == "spill/defer").count() };
+        if sd > 0 && !inp["unspill"].as_array().unwrap_or(&NONE).iter().any(|x| s(x) == v) {
+            lines.push(format!("      ({}: {} more web(s) of that name {} spilled or deferred (benefit <= 0): no ChoosePhysReg call, so this line does not reach {}; `unspill {}` gives such a web the least positive benefit)",
+                               v, sd, if sd == 1 { "was" } else { "were" }, if sd == 1 { "it" } else { "them" }, v));
+        }
+        let refused = es.iter().all(|e| e["what"] == "refused");
+        out.push(json!({"lines": lines, "count": if refused { "refused" } else { "applied" }, "dead": refused}));
+    }
+    json!(out)
+}
+
 pub fn answer(inp: &Value) -> Result<Value, String> {
     match s(&inp["op"]) {
+        "report_regs" => return Ok(report_regs(inp)),
         "report_prio" => return Ok(report_prio(inp)),
         op @ ("report_riscify" | "report_dest" | "report_swap") => return Ok(report_plain(inp, op)),
         "report_spill" => return Ok(report(inp, false)),

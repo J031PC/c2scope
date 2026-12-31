@@ -2528,7 +2528,7 @@ def colour_log_py(log):
     return ev
 
 
-def report_colours(kdirs, base, ev, echo, fname, dead=None):
+def report_colours_py(kdirs, base, ev, echo, fname, dead=None):
     dead = set() if dead is None else dead
     counts = collections.Counter()
     for k, (f, kind, rest) in enumerate(kdirs):
@@ -2569,7 +2569,7 @@ def report_colours(kdirs, base, ev, echo, fname, dead=None):
     return counts
 
 
-def report_pads(pdirs, base, ev, echo, dead):
+def report_pads_py(pdirs, base, ev, echo, dead):
     """One line per pad directive (index base + k); -> (Counter, any applied). An applied pad counts as `test-only
     pad`, never as `applied`: a check that wants every directive applied (M&B's c2force_chk) then fails on it."""
     counts, any_ = collections.Counter(), False
@@ -2863,7 +2863,7 @@ def c2slots_ename(s, i):
     return nm
 
 
-def report_slots(sdirs, base, ev, echo, s0, fname, dead=None):
+def report_slots_py(sdirs, base, ev, echo, s0, fname, dead=None):
     """Print one line per slot directive (index base + k); -> Counter of outcomes. Indices of directives that did
     nothing (bad, not reached, refused) are added to `dead`."""
     dead = set() if dead is None else dead
@@ -3924,7 +3924,7 @@ def derive_orders_py(regions, fname):
     return out
 
 
-def report_orders(odirs, base, ev, echo, picks, fname, dead=None, dags=None):
+def report_orders_py(odirs, base, ev, echo, picks, fname, dead=None, dags=None):
     """One line per order directive (index base + k) and its pairs; -> Counter of outcomes (`dead` as report_slots;
     a chain only some of whose pairs hold is kept). `dags` ({region: (schedwant Region, the original's order)}, from
     the derive's sched_regions compile): a chain with a pair refused not-ready also gets schedwant's --dagdiff of its
@@ -4320,7 +4320,7 @@ def derive_flow(src, cl, keep, func, fname, asm_vs, ldirs, given, keep_root, cap
     return cur, odirs
 
 
-def report_flow(ldirs, log, dead):
+def report_flow_py(ldirs, log, dead):
     """One line per flow directive (matched by its text to the DLL's echo); -> Counter. `dead` gets the indices (into
     ldirs) of lines that did nothing (refused / not reached), so --write-directives leaves them out."""
     counts = collections.Counter()
@@ -4496,7 +4496,7 @@ def print_sites(sites, head="# the sites c2's inliner weighed"):
                                                          "INLINE" if s["inlined"] else "call", why))
 
 
-def report_inline(idirs, log, dead, asm=None, calls=None):
+def report_inline_py(idirs, log, dead, asm=None, calls=None):
     """One line per inline directive (matched by its text to the DLL's echo); -> Counter. `dead` gets the indices (into
     idirs) of lines that did nothing (refused, not reached, or c2's own choice at every site it reached). Our calls
     (for `not a candidate`): read off the listing `asm`, or `calls(FUNC)` (x64: our object's call relocations)."""
@@ -6228,6 +6228,148 @@ def report_dest(k, d, base, dev, echo, dead, counts):
         report_dest_py(k, d, base, dev, echo, dead, counts)
 
 
+def _rs_log_report(op, dirs, log, dead, **kw):
+    """report.rs's lines for the flow / inline directives of a log (printed here); -> Counter, or None without the
+    engine."""
+    got = rs_log(log)
+    m = sys.modules.get("c2scope_py")
+    if got is None or m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return None
+    t = got["report"]
+    keys = ("flowdirs", "flowev", "frameev", "nbad") if op == "flow" else ("inlinedirs", "inlineev")
+    text = json.dumps(dict(kw, op=op, dirs=list(dirs), **{k: t[k] for k in keys}))
+    if os.environ.get("C2FORCE_RS_RECORD"):
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write('{"cmd": "report", %s\n' % text[1:])
+    r = json.loads(m.c2force("report", text))
+    for ln in r["lines"]:
+        print(ln)
+    dead.update(r["dead"])
+    return collections.Counter(dict(r["counts"]))
+
+
+def report_flow(ldirs, log, dead):
+    got = _rs_log_report("flow", ldirs, log, dead)
+    return report_flow_py(ldirs, log, dead) if got is None else got
+
+
+def report_inline(idirs, log, dead, asm=None, calls=None):
+    got0 = rs_log(log)
+    if got0 is None or os.environ.get("C2SCOPE_PY"):
+        return report_inline_py(idirs, log, dead, asm, calls)
+    t = got0["report"]
+    num = {}
+    for n, text in t["inlinedirs"]:
+        num.setdefault(text, n)
+    have = {e[0] for e in t["inlineev"]}
+    ours = {}
+    for line in idirs:                      # our calls, for the lines no site answered (`not a candidate`)
+        f = line.split()
+        if f[0] == "inlinelog" or num.get(" ".join(f)) is None or num[" ".join(f)] in have or f[1] in ours:
+            continue
+        try:
+            ours[f[1]] = list(calls(f[1]) if calls else listing_calls(asm, f[1]) if asm else [])
+        except KeyError:
+            ours[f[1]] = []
+    got = _rs_log_report("inline", idirs, log, dead, sites=inline_sites(log), calls=ours)
+    return report_inline_py(idirs, log, dead, asm, calls) if got is None else got
+
+
+def _rs_report_rows(op, dirs, base, ev, echo, **kw):
+    """report.rs's rows for the directives `dirs` (indices base + k), or None without the engine."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return None
+    try:
+        text = json.dumps(dict(kw, op=op, dirs=[list(d) for d in dirs], echo=[echo.get(base + k) for k in range(len(dirs))],
+                               evs=[ev.get(base + k, []) for k in range(len(dirs))]))
+    except (TypeError, ValueError):
+        return None
+    if os.environ.get("C2FORCE_RS_RECORD"):
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write('{"cmd": "report", %s\n' % text[1:])
+    return json.loads(m.c2force("report", text))
+
+
+def _rows_out(rows, base, dead, counts):
+    for k, r in enumerate(rows):
+        for ln in r["lines"]:
+            print(ln)
+        counts[r["count"]] += 1
+        if r["dead"]:
+            dead.add(base + k)
+
+
+def report_scratch(cdirs, base, ev, echo, fname, dead=None):
+    rows = _rs_report_rows("scratch", cdirs, base, ev, echo, fname=fname)
+    if rows is None:
+        return report_scratch_py(cdirs, base, ev, echo, fname, dead)
+    dead, counts = set() if dead is None else dead, collections.Counter()
+    _rows_out(rows, base, dead, counts)
+    return counts
+
+
+def report_colours(kdirs, base, ev, echo, fname, dead=None):
+    rows = _rs_report_rows("colours", kdirs, base, ev, echo, fname=fname)
+    if rows is None:
+        return report_colours_py(kdirs, base, ev, echo, fname, dead)
+    dead, counts = set() if dead is None else dead, collections.Counter()
+    _rows_out(rows, base, dead, counts)
+    return counts
+
+
+def report_pads(pdirs, base, ev, echo, dead):
+    rows = _rs_report_rows("pads", pdirs, base, ev, echo)
+    if rows is None:
+        return report_pads_py(pdirs, base, ev, echo, dead)
+    counts = collections.Counter()
+    _rows_out(rows, base, dead, counts)
+    return counts, counts["test-only pad"] > 0
+
+
+def report_slots(sdirs, base, ev, echo, s0, fname, dead=None):
+    rows = _rs_report_rows("slots", sdirs, base, ev, echo, fname=fname, s0="x64" if s0 == "x64" else "none" if s0 is None else "snap")
+    if rows is None:
+        return report_slots_py(sdirs, base, ev, echo, s0, fname, dead)
+    dead, counts = set() if dead is None else dead, collections.Counter()
+    _rows_out(rows, base, dead, counts)
+    return counts
+
+
+def report_orders(odirs, base, ev, echo, picks, fname, dead=None, dags=None):
+    try:
+        rows = _rs_report_rows("orders", odirs, base, ev, echo, fname=fname, hold=[isinstance(ch, Hold) for _f, _r, ch in odirs],
+                        picks=[[fn, rr, list(v)] for (fn, rr), v in picks.items()])
+    except (TypeError, ValueError):
+        rows = None
+    if rows is None:
+        return report_orders_py(odirs, base, ev, echo, picks, fname, dead, dags)
+    dead, dags, counts = set() if dead is None else dead, dags or {}, collections.Counter()
+    for k, (row, (f, r, ch)) in enumerate(zip(rows, odirs)):
+        for ln in row["lines"]:
+            print(ln)
+        counts[row["count"]] += 1
+        if row.get("why") is not None:
+            ORDERWHY[base + k] = list(row["why"])
+            if f == fname and row["notready"]:              # schedwant's dagdiff of the region: Python's
+                d = dags.get(r)
+                if d is None or d[1] is None:
+                    print("      (dagdiff: region %d not placed in the original; `schedwant.py ... --dagdiff --region %d`)"
+                          % (r, r))
+                else:
+                    import schedwant
+                    print("      dagdiff of region %d (schedwant --dagdiff: our DAG against the original's order):" % r)
+                    blk = schedwant.dagdiff(d[0], d[1], say=lambda x: print("     " + x)) or []
+                    ORDERWHY[base + k] += ["BLOCKS cut:%d>%d %s" % (d[0].N[e[0]]["lex"], d[0].N[e[1]]["lex"],
+                                                                     schedwant.etype(e[3])) for e in blk[:6]]
+        if row["dead"]:
+            dead.add(base + k)
+        elif row.get("bad") is not None:
+            PARTLY[base + k] = [tuple(x) for x in row["bad"]]
+            PARTGOT[base + k] = (list(row["got"]), row["n"])
+    return counts
+
+
 def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None, bev=None, pev=None, gev=None, dev=None):
     """One line per swap / fpreg / spill / prio directive (index base + k); -> Counter of outcomes."""
     dead = set() if dead is None else dead
@@ -6372,7 +6514,9 @@ def rs_log(log):
            "prio": _table(d.get("prio", [])), "riscify": _table(d.get("riscify", [])),
            "scratch": _table(d.get("scratch", [])),
            "force64": (_table(d.get("force64", [])), dict((k, v) for k, v in d.get("echo", []))),
-           "flowsites": d.get("flowsites", []), "inlinesites": d.get("inlinesites", [])}
+           "flowsites": d.get("flowsites", []), "inlinesites": d.get("inlinesites", []),
+           "report": {k: d.get(k, 0 if k == "nbad" else []) for k in ("flowdirs", "flowev", "frameev", "inlinedirs", "inlineev",
+                                                                       "nbad")}}
     with _RS_LOCK:
         _RS_LOGS[key] = got
         while len(_RS_LOGS) > 6:
@@ -6561,7 +6705,7 @@ def scratch_cascade(src, cl, keep, fname, asm_vs, other, cdirs, picks0, say=prin
     return added
 
 
-def report_scratch(cdirs, base, ev, echo, fname, dead=None):
+def report_scratch_py(cdirs, base, ev, echo, fname, dead=None):
     dead = set() if dead is None else dead
     counts = collections.Counter()
     for k, (f, t, r) in enumerate(cdirs):

@@ -135,6 +135,27 @@ def log_cases(paths):
                     bad += 1
                     if bad <= 3:
                         print("DIFF %s %s(%s)\n  py %s\n  rs %s" % (p, name, fn, json.dumps(py)[:600], json.dumps(rs)[:600]))
+        import contextlib, io
+        fl = [" ".join(m.group(2).split()) for m in map(C.FLDIR.match, text.splitlines()) if m]
+        il = [" ".join(m.group(2).split()) for m in map(C.INDIRE.match, text.splitlines()) if m]
+        fl = fl + ["tailmerge _nosuch L1,L2 on", "frame _nosuch align pad", "flowlog _f"] if fl else fl
+        il = il + ["inline _nosuch _g yes", "inline _nosuch _h#2 no", "inlinelog _f"] if il else il
+        for name, dirs, py_, rs_, kw in (("report_flow", fl, C.report_flow_py, C.report_flow, {}),
+                                         ("report_inline", il, C.report_inline_py, C.report_inline,
+                                          dict(calls=lambda fn_: ["_g"] if fn_ == "_nosuch" else {}[fn_]))):
+            if not dirs:
+                continue
+            res = []
+            for f in (py_, rs_):
+                dead, buf = set(), io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    cnt = f(dirs, text, dead, **kw)
+                res.append((buf.getvalue(), sorted(dead), sorted(cnt.items())))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 3:
+                    print("DIFF %s %s\n  py %r\n  rs %r" % (p, name, res[0], res[1]))
     return n, bad
 
 
@@ -509,6 +530,78 @@ def plain_report_cases():
     return n, bad
 
 
+def row_report_cases():
+    """The scratch, colour, pad, slot and order report rows (report.rs) against the Python, on made-up events."""
+    import contextlib, io, random
+    R = random.Random(23)
+    n = bad = 0
+    for _ in range(600):
+        kind = R.choice(["scratch", "colours", "pads", "slots", "orders"])
+        nd, base = R.randint(1, 4), R.randint(0, 3)
+        echo = {base + k: R.choice(["bad", "unsupported", "directive"]) for k in range(nd) if R.random() < 0.15}
+        what = lambda: R.choice(["applied", "same", "refused"])
+        ev, dirs, extra = {}, [], ()
+        for k in range(nd):
+            ne = R.choice([0, 1, 1, 2])
+            if kind == "scratch":
+                dirs.append(("_f", R.choice(["t12", "t12#2", "t7"]), R.choice(["eax", "esi"])))
+                es = [dict(what=R.choice(["applied", "refused"]), nth=R.randint(1, 3), tmp=12, cur=R.choice(["eax", "ecx"]), pref="-",
+                           to=R.choice(["eax", "esi", None]), keep=R.random() < 0.5, why=R.choice(["busy", None])) for _k in range(ne)]
+            elif kind == "colours":
+                ck = R.choice(["corder", "cwidth", "csplit", "cjoin"])
+                dirs.append(("_f", ck, "_a$ _b$" if ck == "cjoin" else R.choice(["_a$ _b$", "_x$ 4", "_p$"])))
+                es = [dict(what=what(), text=R.choice([" conflict with _q$ ", "size 4 against 16", "moved", " ok\t"])) for _k in range(ne)]
+            elif kind == "pads":
+                dirs.append(("_f", R.choice([-20, "8"]), R.randint(1, 16), R.choice([(None, "noboundary"), ("@3", "colour 2 at 4..8")])))
+                es = [dict(what=R.choice(["applied", "refused"]), text=R.choice([" grown ", "no room"])) for _k in range(ne)]
+            elif kind == "slots":
+                dirs.append((R.choice(["_f", "_g"]), R.choice(["_x$", "tv12"]), R.choice([-8, "p1", 16])))
+                es = [dict(what=what(), name="_x$", elem=R.choice([-1, 3]), size=R.choice([None, 0, 4, 8]), off=R.choice([-12, "p0"]),
+                           to=R.choice([-8, "p1"]), slot=R.choice([None, (-8, 4), ("p1", 8)]), want=R.choice([None, -8, "p1"]),
+                           why=R.choice(["overlap _y$ at -8 (4)", None])) for _k in range(ne)]
+                es = [e for e in es if e["what"] != "applied" or (e["slot"] and e["size"] is not None)]
+            else:
+                ch = R.sample(range(1, 9), R.randint(2, 5))
+                dirs.append((R.choice(["_f", "g"]), R.randint(0, 2), C.Hold(ch) if R.random() < 0.3 else ch))
+                es = [dict(what=R.choice(["applied", "refused", "held", "hold"]), a=R.choice(ch), b=R.choice(ch), c=R.randint(1, 9),
+                           why=R.choice(["not-ready (lex 3 waits on unissued lex 2)", "x87", None])) for _k in range(ne)]
+            if es:
+                ev[base + k] = es
+        picks = {(R.choice(["_f", "__f", "_g"]), r): R.sample(range(1, 9), R.randint(3, 8)) for r in range(3) if R.random() < 0.8}
+        fname = "_f"
+        res = []
+        for py in (True, False):
+            C.PARTLY.clear(); C.PARTGOT.clear(); C.ORDERWHY.clear()
+            dead, buf = set(), io.StringIO()
+            if py:
+                os.environ["C2SCOPE_PY"] = "1"
+            sfx = "_py" if py else ""
+            try:
+                with contextlib.redirect_stdout(buf):
+                    if kind == "scratch":
+                        r = getattr(C, "report_scratch" + sfx)(dirs, base, ev, echo, fname, dead)
+                    elif kind == "colours":
+                        r = getattr(C, "report_colours" + sfx)(dirs, base, ev, echo, fname, dead)
+                    elif kind == "pads":
+                        r, any_ = getattr(C, "report_pads" + sfx)(dirs, base, ev, echo, dead)
+                        r = dict(r, _any=any_)
+                    elif kind == "slots":
+                        r = getattr(C, "report_slots" + sfx)(dirs, base, ev, echo, R.choice(["x64"]) if n % 3 == 0 else None if n % 3 == 1 else {}, fname, dead)
+                    else:
+                        r = getattr(C, "report_orders" + sfx)(dirs, base, ev, echo, picks, fname, dead, {})
+            finally:
+                os.environ.pop("C2SCOPE_PY", None)
+            res.append((buf.getvalue(), sorted(dead), sorted(dict(r).items()), sorted(C.PARTLY.items()), sorted(C.PARTGOT.items()),
+                        sorted(C.ORDERWHY.items())))
+        n += 1
+        if json.dumps(res[0]) != json.dumps(res[1]):
+            bad += 1
+            if bad <= 3:
+                print("DIFF report %s %s\n  py %r\n  rs %r" % (kind, dirs, res[0], res[1]))
+    C.PARTLY.clear(); C.PARTGOT.clear(); C.ORDERWHY.clear()
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -631,6 +724,8 @@ def main():
         mn, mbad = minimize_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = plain_report_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = row_report_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0
