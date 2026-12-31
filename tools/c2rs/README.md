@@ -14,7 +14,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/metrics` | lib | tools/x64metrics.py's hot loops: Levenshtein distance, difflib `SequenceMatcher(autojunk=False)` opcodes |
 | `crates/slots` | lib | tools/c2slots.py's packer replay (Model, what-if edits): `what`, the `## search` loop of c2slots.py search, slotwant.py's model search (`wantsearch`) |
 | `crates/sched` | lib | the scheduler replays: c2sched_x64.py's `simulate` / `check` (K8, Atom), schedwant.py's `analyse` (x86 Region with the P6 / P5 / shortcut replay, x64 Region17 with replay17), c2sched.py on a kept log (parse, `--verify`, report) |
-| `crates/trace` | lib | reading c2trace.dll's logs: c2trace._split (the event-line tokenizer), c2regs.parse + export (`c2scope trace regs LOG --export PATH`), a JSON value with Python's key order and `json.dumps` text |
+| `crates/trace` | lib | reading c2trace.dll's logs as typed records, and the register reports made from them: `c2scope trace regs`, `scratch`, `regmap` (docs/c2/tracer.md "Rust: the trace reader and the register reports") |
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
 | `crates/inlinefind` | lib | the engine of tools/inlinefind.py: machine code as values (codeflow.py), the image index, the search for inlined functions, the project library: `c2scope inlinefind index`, `lib`, `scan` |
 | `crates/c2scope` | bins `c2scope`, `rasim` | the command line |
@@ -67,10 +67,10 @@ it, which runs when the engine is not built.
   log (a compile's, or a kept one with the new `--log LOG`), with the build's OpSchedInfo rows in a parameter file;
   schedwant.analyse() writes the region to `c2scope sched want -` (the x64 statement moves are still computed in
   Python: each is a DAG predicted from moved IL). docs/c2/sched.md "The Rust engine", sched17.md section 8.
-- `tools/c2trace.py` loads the same module for `split` / `split_sval` (c2trace._split, every parser's tokenizer;
-  c2regs' values); `c2trace.py regs --log LOG --export PATH --export-only` runs `c2scope trace regs`.
+- `tools/c2trace.py` loads the same module for `split` (c2trace._split, the tokenizer); `c2trace.py regs`, `scratch` and
+  `regmap` start `c2scope trace`, and c2regs.py, c2scratch.py and regmap.py get their records from its `trace_call`.
   `tools/ncolsim.py prio | replay | sim | ilin` run `c2scope ncolsim` (whatif and the il* commands are Python only).
-  tests/trace_saved.py holds saved answers of the first, tests/ncolsim_rs_diff.py diffs the second with its Python; docs/c2/tracer.md "Rust: the trace reader", docs/c2/ncolor.md section 14.
+  tests/trace_saved.py and tests/regs_saved.py hold saved answers of the first, tests/ncolsim_rs_diff.py diffs the second with its Python; docs/c2/tracer.md "Rust: the trace reader and the register reports", docs/c2/ncolor.md section 14.
 - `c2scope inlinefind-dump` prints what `crates/inlinefind` computes; tests/inlinefind_rs_diff.py holds it against
   tools/codeflow.py and judge.py: random expressions, opcodes, cases, objects, an image and its index (`image EXE LIST`
   takes any image; Mount & Blade's 4,080 functions in about 20 s). A change to codeflow.py or to judge.py's

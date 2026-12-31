@@ -32,11 +32,11 @@ A non-default build is described by tools/c2builds/<build>.json:
   probes                  {va hex: label} mid-function hook addresses that are legal for this build
   globals                 {name: va hex}
   hooks                   {tool key: hook list or spec} replacing the 14.00 lists (regs, scratch, sched, il_spec,
-                          il_default, default; scratch_x = c2scratch.HOOKS_X for scratch --why/--export;
-                          regs_dec = c2regs.DEC_HOOKS, the decision events of `regs --export` / `rasim check
+                          il_default, default; scratch_x = the longer list of scratch --why/--export;
+                          regs_dec = the decision events (regs_hooks.rs) of `regs --export` / `rasim check
                           --predict`, appended after regs; regs_dec_exit = {regs hook index: decision event} for
                           an event read at that hook's exit); origin = {ra, rp, gr, rm}: the IL at RewriteAsReal
-                          and (13.10) at Riscify / MdmAvoidMOBStalls, and every GetReg call (c2scratch.ORIGIN)
+                          and (13.10) at Riscify / MdmAvoidMOBStalls, and every GetReg call (OriginRole in regs_hooks.rs)
   regs_events             {regs hook index: extra event} (13.10: the FPColor events)
   regs_ops                {enterload, last}: OPENTERLOAD and the first pseudo-opcode (hex), which the decision
                           rules compare with (copied into the snapshot as `c2.ops`)

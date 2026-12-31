@@ -1633,7 +1633,7 @@ len; ...`) has no regs row of its own: each field is a member SYM of t's equival
 `local21` for t.x, t.y, t.z), which no source edit can name and which moves with any edit. VAR may now be the field
 as `BASE+OFF` (the base's name, the member's byte offset in it): the DLL compares it with the web's field name as well
 as its regs name (fgrfield), and `regs` reads the same name from FPColor's list insert (hooks.regs_fp event 5 logs the
-base SYM's name and both offsets; c2regs.field_name, `fn["_fields"]`: 0x439d60 `{local19: t+4, local21: t+8, local22:
+base SYM's name and both offsets; `Func::fields` in regs.rs, `fn["_fields"]`: 0x439d60 `{local19: t+4, local21: t+8, local22:
 t+0}`). The fpreg derive emits that name for a field's web (`#   fpreg FUNC t+4 st`), and the report reads it back.
 The field is named by offset, not member name: c2 has no member names.
 
@@ -2093,7 +2093,7 @@ applied as `p`, `p#9` not reached, run equal.
   the stack temps are tried as `mem`). Probe: nest3 forced with `a mem` as the original: the search finds `a mem`,
   bdiff 0.
 - **fpreg names.** A candidate is named as the DLL takes it: an aggregate field's `t+4` for its `local<key>` row
-  (c2regs.field_name, as before; M&B 0x4b3ce0's `local386`, `local392`, `local234`, `local226` are `w+4`, `e+4`,
+  (`Func::fields` in regs.rs, as before; M&B 0x4b3ce0's `local386`, `local392`, `local234`, `local226` are `w+4`, `e+4`,
   `s+4`, `b+4`), the plain name for the first web of a name and `VAR#k` for the k-th web after it (before, a name
   with several webs was one candidate). Not done: the `local339 local345 ...` of the F16 session's 0x48a420 (a
   revision returning the matrix by value, not in the M&B checkout) are, as far as the DLL's rule says, members of a
