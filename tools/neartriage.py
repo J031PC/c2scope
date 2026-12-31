@@ -1232,8 +1232,22 @@ def next_step(res, ctx):
     cmd = _next_step(res, ctx)
     import c2build
     if cmd and c2build.table() is not None:
-        cmd = re.sub(r"(\.py(?: \w+)?)( )", r"\1 --c2 %s\2" % c2build.cli_name(), cmd, count=1)
+        cmd = with_build(cmd, c2build.cli_name())
+        cmd += "   [compiler: `--c2 %s` on every tool named here, or C2_BUILD=%s in the environment]" % (
+            c2build.cli_name(), c2build.cli_name())
     return cmd
+
+
+def with_build(cmd, build):
+    """Every `uv run tools/NAME.py` command of a next-step text with `--c2 BUILD` after the tool's name (the tools take
+    it anywhere on the line); a `--c2 BUILD` placeholder becomes the build; a command that names a build is left."""
+    cmd = cmd.replace("--c2 BUILD", "--c2 " + build)
+    parts = re.split(r"(uv run tools/\w+\.py)", cmd)
+    out = [parts[0]]
+    for k in range(1, len(parts), 2):
+        rest = parts[k + 1] if k + 1 < len(parts) else ""
+        out.append(parts[k] + ("" if re.search(r"(?<!\S)--c2 ", rest) else " --c2 " + build) + rest)
+    return "".join(out)
 
 
 def _next_step(res, ctx):

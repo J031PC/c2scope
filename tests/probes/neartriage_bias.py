@@ -59,3 +59,33 @@ def neartriage_next_flags_tests():
 
 
 neartriage_next_flags_tests()
+
+
+def neartriage_next_build_tests():
+    # every suggested command carries the build neartriage runs with
+    if X64 or ARCH:
+        return
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import neartriage as NB
+    t = ("uv run tools/lift.py SRC --func F -- /O2   (then uv run tools/slotwant.py SRC --func F -- /O2; no source: "
+         "uv run tools/il2c_lift.py lift BINARY VA --size N --c2 BUILD; uv run tools/c2trace.py slots SRC)")
+    check("neartriage.with_build: --c2 after every `uv run tools/NAME.py`, the BUILD placeholder filled, none doubled",
+          NB.with_build(t, "15.00"),
+          "uv run tools/lift.py --c2 15.00 SRC --func F -- /O2   (then uv run tools/slotwant.py --c2 15.00 SRC --func F "
+          "-- /O2; no source: uv run tools/il2c_lift.py lift BINARY VA --size N --c2 15.00; uv run tools/c2trace.py "
+          "--c2 15.00 slots SRC)")
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    run = lambda *a: subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"),
+                                     os.path.join(D, "fold_orig.s"), os.path.join(D, "fold_draft.s")] + list(a),
+                                    capture_output=True, text=True, cwd=HERE,
+                                    env={k: v for k, v in os.environ.items() if k != "C2_BUILD"}).stdout
+    a, b = run("--c2", "15.00"), run()
+    nx = a[a.find("next: "):]
+    check("neartriage --c2 15.00: each command of the next line has --c2 15.00 (lift.py and callset.py here) and the "
+          "line ends with the compiler note; the default build adds nothing",
+          (nx.count("uv run tools/"), nx.count(".py --c2 15.00 ") + nx.count("--size N --c2 15.00"),
+           "[compiler: `--c2 15.00` on every tool named here, or C2_BUILD=15.00" in nx, "--c2" in b.replace("--c2 BUILD", "")),
+          (3, 3, True, False))
+
+
+neartriage_next_build_tests()
