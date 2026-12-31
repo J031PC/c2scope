@@ -339,7 +339,7 @@ def _names():
     """`names:` (c2force17.names): [cyc5's frame rows without a line (stems, offsets, sizes, indexes), the same under the
     five slot moves plus a reg line that names nothing and one for a register that does not exist; whether the probe
     compiles left every function's code as the stock compile's; cm (no frame element): its head line and note, its
-    candidates under `reg s ebp` and `spill i`]."""
+    candidates under `reg s ebp` and `spill i`; the notes about the two lines that did not apply (none without them)]."""
     D = os.path.join(HERE, "tests", "data", "c2f17")
     env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
 
@@ -365,7 +365,45 @@ def _names():
             "# SUMMARY: 5 applied, 1 refused, 1 not reached" in t1,
             [x for x in t2.splitlines() if x.startswith("# names ")],
             "# note: no frame list" in t2, [(x[0], x[4], x[5]) for x in c2 if x[0] in ("_s$1", "_i$1", "t173")],
-            [x[1:4] for x in c2 if x[0] == "_s$1"]]
+            [x[1:4] for x in c2 if x[0] == "_s$1"],
+            [x[8:].split("   (")[0] for x in t1.splitlines() if x.startswith("# note: ")], "did not apply" in t0 + t2]
+
+
+def _numbers():
+    """`numbers:` (c2force17.numbers) on cn.c's useh: [x86 without a line: the head line, the first and last block, the
+    counters (of a countsmap compile, and the note that says so), each region's node count, region 0's issue order, the cse
+    sites; whether the probe compiles left every function's code as it was; x86 with a profile, a helper's counts line,
+    an order line c2 follows by itself and three stale lines: the head line, the helper copies' counters, the notes, the
+    code again; x64 with a profile: the head line and the owners; `names:` under counts c2 drops: its two notes]."""
+    D = os.path.join(HERE, "tests", "data", "c2f17")
+    env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
+
+    def run(c2, what, force=(), line=()):
+        k = _tf.mkdtemp(prefix="c2f17_")
+        r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", c2, os.path.join(D, "cn.c"),
+                     "--func", "useh", "--force", what] + [y for x in force for y in ("--force", x)] +
+                    [y for x in line for y in ("--line", x)] + ["--keep", k, "--", "/nologo", "/GS-", "/O2"],
+                    capture_output=True, text=True, cwd=HERE, env=env)
+        t = (r.stdout + r.stderr).splitlines()
+        rows = {w: [x.split()[1:] for x in t if x.startswith(w + " ")] for w in ("block", "counter", "region", "site")}
+        return k, [x for x in t if x.startswith("# numbers ")], rows, [x[8:].split("   (")[0] for x in t if x.startswith("# note: ")]
+
+    def same(k, *dirs):
+        code = ("import sys; sys.path.insert(0, 'tools'); import c2force17\n"
+                "a = [c2force17.functions(sys.argv[1] + '/' + w + '/cn.obj') for w in sys.argv[2:]]\n"
+                "print(all(x == a[0] for x in a) and len(a[0]) > 5)")
+        return _sp.run([_sys.executable, "-c", code, k] + list(dirs), capture_output=True, text=True, cwd=HERE,
+                       env=dict(env, C2_BUILD="17.00-x86")).stdout.strip()
+    k0, h0, r0, n0 = run("17.00-x86", "numbers:")
+    prof = ["counts:entry=1000 fill"]
+    k1, h1, r1, n1 = run("17.00-x86", "numbers:", prof + ["prio:t999=last"],
+                         ["counts _clampsum L10=1/99", "counts _nosuch entry=4", "order . 2 1 < 3", "order . 99 7 < 2"])
+    _k, h2, r2, _n = run("17.00", "numbers:", prof)
+    _k, _h, _r, n3 = run("17.00-x86", "names:", ["counts:entry=1000 @1=7 @2=5"])
+    return [h0, r0["block"][0], r0["block"][-1], r0["counter"], [x[1] for x in r0["region"]], r0["region"][0][4],
+            [x[1] for x in r0["site"] if x[0] == "cse"], [x[:20] for x in n0], same(k0, "base", "numbers", "numbers_counts"),
+            h1, [x for x in r1["counter"] if x[0] == "_clampsum"], n1, same(k1, "forced", "numbers"),
+            h2, sorted(set((x[0], x[1]) for x in r2["counter"])), [x[:60] for x in n3[:1] + n3[2:3]]]
 
 
 def _many():
@@ -415,7 +453,28 @@ def c2force17_tests():
             ("_n", 8, "4", "@5")],
            "True", True, True, ["# names _cm: 0 frame element(s), 7 register candidate(s); webs and tuples in hex"], True,
            [("_s$1", "ebp", "#1"), ("_i$1", "spilled", "#1"), ("_i$1", "esi", "#2"), ("t173", "eax", "#1")],
-           [["1", "5", "3d"]]])
+           [["1", "5", "3d"]],
+           ["2 of 7 line(s) did not apply: these are the names of the build without them",
+            "not reached: reg _cyc5 nosuchvar esi", "refused: reg _cyc5 n nosuch"], False])
+    cs = [[h, c, "branch", "L9#1", "@1,@2", "L13", "L10"] for h, c in (("_clampsum", "c1"), ("_clampsum", "c2"))]
+    check("c2force17 17.00 numbers: a function's blocks, profile counters (its own and each inlined helper copy's, with "
+          "their L keys), scheduling regions (nodes, issue order) and flow sites, on both compilers; the notes for lines "
+          "that did not apply (an order line c2 follows by itself is none) and for a dropped profile; the probe compiles "
+          "change no code", _numbers(),
+          [["# numbers _useh: 16 block(s), 4 counter(s), 10 scheduling region(s), 115 flow site(s)"],
+           ["0", "2", "9", "jcc", "5"], ["15", "5", "6", "ends", "-"],
+           [["_useh", "-", "probe:12", "L2", "@1", "-", "-"], ["_useh", "-", "branch", "L3#1", "@5,@6", "L4", "L3"],
+            ["_useh", "-", "probe:12", "L3", "@9", "-", "-"], ["_useh", "-", "probe:12", "L4", "@13", "-", "-"]],
+           ["9", "3", "3", "3", "7", "3", "3", "6", "7", "7"], "1,2,6,4,5,3,8,7,9",
+           ["L2#1", "L2#2", "L2#3", "L3#1", "L3#2", "L3#3"], ["no counts line for _"], "True",
+           ["# numbers _useh: 16 block(s), 10 counter(s), 10 scheduling region(s), 106 flow site(s)"],
+           [["_clampsum", "c1", "probe:0", "L7", "@0", "-", "-"], cs[0], ["_clampsum", "c1", "branch", "L10#1", "@5,@6", "L11", "L10"],
+            ["_clampsum", "c2", "probe:0", "L7", "@0", "-", "-"], cs[1], ["_clampsum", "c2", "branch", "L10#1", "@5,@6", "L11", "L10"]],
+           ["3 of 6 line(s) did not apply: these are the numbers of the build without them",
+            "refused: prio _useh t999 last", "not reached: counts _nosuch entry=4", "not reached: order _useh 99 7 < 2"],
+           "True", ["# numbers useh: 17 block(s), 10 counter(s), 8 scheduling region(s), 107 flow site(s)"],
+           [("clampsum", "c1"), ("clampsum", "c2"), ("useh", "-")],
+           ["1 of 1 line(s) did not apply: these are the names of the bui", "PROFILE DROPPED: the counts do not fit the function's flow g"]])
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _F17 if t[5] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):

@@ -16,6 +16,8 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
           shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog: ncolsteps: (read by ncolsteps.py) ncollog: (NColor's regions: name,
           constant, register, benefit, cost) names: (every frame element and register candidate of the build the
           other lines give, in a fixed form: `frame NAME OFFSET SIZE @INDEX`, `cand NAME WEB FIRST LAST REG|spilled #K`)
+          numbers: (what lines name by number, in the same build: `block N LINE INSTRS END TARGET`, `counter OWNER COPY
+          KIND KEY IDS TAKEN FALLS`, `region R NODES FIRST LAST ISSUE-ORDER`, `site KIND SITE VISITS`)
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
 import argparse
 import collections
@@ -35,7 +37,7 @@ import msvc  # noqa: E402
 ONE = ("csplit", "spill", "unspill", "swap")                              # KIND:ARG -> KIND FUNC ARG
 TWO = ("reg", "slot", "cwidth", "cjoin", "prio", "fpreg", "inline", "tailmerge", "codemotion", "blockmove", "headmerge",
        "ftail", "crossjump", "copyprop", "cse", "frame", "recalc", "recalcload")   # KIND:A=B -> KIND FUNC A B
-LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap", "ncollog", "ncolsteps", "names")   # nothing forced
+LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap", "ncollog", "ncolsteps", "names", "numbers")   # nothing forced
 PROFILE = ("layout", "speed", "counts")
 KINDS = ONE + TWO + LISTS + PROFILE + ("scratch", "corder", "order", "hold", "conv", "sswap", "shrinkwrap")
 X64_DRIVER = {"reg", "slot", "corder", "cwidth", "inline", "inlinelog"}   # c2force.main64's own kinds
@@ -454,7 +456,7 @@ def summary(rec, log):
             why = next((e.partition(" ")[2] for e in r["events"] if e.split()[0] in ("refused", "bad", "unsupported")), "")
             out.append("#   %s: %s%s" % (r["status"].upper(), r["line"][:200], "   (%s)" % why[-200:] if why else ""))
     if "c2 dropped the profile" in log:
-        out.append("#   PROFILE DROPPED: the counts do not fit the function's flow graph, so c2 compiled it without them")
+        out.append("#   " + DROPPED)
     if any(r["line"].split()[0] == "spill" and r["status"] == "applied" for r in rec):
         out.append("# NOTE: a value whose register `spill` took may take one from a neighbour instead (NColTryToImproveAllocation), "
                    "even while others are free: `ncolsteps.py SRC --func F --directives FILE --lost` lists each loss (x86)")
@@ -513,18 +515,19 @@ def names(fn, lines, compile_fn):
     compile_fn(lines, tag) -> the traced log of one forced compile. Nothing is forced beyond `lines`: the two probe
     lines are refused by the DLL before it changes anything (a slot line for an element that does not exist, a reg line
     for a register that does not exist), and the second compile's slot lines name each element's own offset (`same`).
-    One compile, two when the frame has elements (their sizes). A refused line among `lines` changes nothing here."""
+    One compile, two when the frame has elements (their sizes). A refused line among `lines` changes nothing here; the
+    notes begin with every line of `lines` that did not apply (line_notes): the lists are then of the build without it."""
     def mine(x):
-        return x == fn or x == "_" + fn or "_" + x == fn
-    notes = []
-    asked = [x for x in lines if x.split()[:1] != ["names"]]
-    probe = asked + ["slot %s %s 0" % (fn, NAMES_PROBE)]
+        return same_func(x, fn)
+    asked = [x for x in lines if x.split()[:1] not in (["names"], ["numbers"])]
+    probe, notes = asked + ["slot %s %s 0" % (fn, NAMES_PROBE)], []
     star = sum(x.split()[:1] == ["reg"] for x in asked) < MAXFD
     if star:
         probe.append("reg %s * %s" % (fn, NAMES_REG))
     else:
         notes.append("%d reg lines or more: only the candidates they name are listed" % MAXFD)
     log = compile_fn(probe, "names")
+    notes = line_notes(asked, log, "names") + notes
     slot = re.compile(r"^# c2force \d+ (applied|same|refused) (\S+) (\S+) elem (\d+) size (-?\d+) (-?\d+)(?: -> (-?\d+))?", re.M)
 
     def sizes(text, size, moved):
@@ -576,6 +579,189 @@ def names_text(fn, frame, cands, notes):
     return ([NAMES_HEAD % (fn, len(frame), len(cands))] +
             ["frame %s %d %s @%d" % (n, o, "?" if s is None else s, k) for n, o, s, k in frame] +
             ["cand %s %s %s %s %s #%d" % c for c in cands] + ["# note: " + x for x in notes])
+
+
+def same_func(a, b):
+    """Two spellings of one function's name: the DLL takes `f` for c2's `_f`."""
+    return a == b or a == "_" + b or "_" + a == b
+
+
+def order_status(line, log):
+    """(status, why) of an `order` / `hold` line the DLL logged no event for, from the picks of its region (`# c2force
+    pick FUNC R LEX`, logged for every region a line names): same when the region issued the chain's nodes in the
+    chain's order by itself, else not reached, with the reason (no such region, no node of that lex)."""
+    w = line.replace("<", " ").split()
+    try:
+        f, r, chain = w[1], int(w[2]), [int(x) for x in w[3:]]
+    except (IndexError, ValueError):
+        return "not reached", ""
+    picks = [int(l) for g, q, l in re.findall(r"^# c2force pick (\S+) (\d+) (\d+)$", log, re.M) if same_func(g, f) and int(q) == r]
+    if not picks:
+        return "not reached", "no scheduling region %d was scheduled in %s" % (r, f)
+    gone = [x for x in chain if x not in picks]
+    if gone:
+        return "not reached", "region %d has no node of lex %s: its %d node(s) are lex %d..%d" % (
+            r, ", ".join(map(str, gone)), len(picks), min(picks), max(picks))
+    at = [picks.index(x) for x in chain]
+    return ("same", "") if at == sorted(at) else ("not reached", "")
+
+
+DROPPED = "PROFILE DROPPED: the counts do not fit the function's flow graph, so c2 compiled it without them"
+
+
+def line_notes(asked, log, what):
+    """The notes of a `names` / `numbers` listing about the lines it was given: one per line the forced compile refused
+    or did not reach (status(); an order / hold line without an event by order_status), under a first one that counts
+    them, and one when c2 dropped the profile. None when every line applied: the listing is of the build they give."""
+    ev, _rows = events(log)
+    out, n = [], 0
+    for k, x in enumerate(asked):
+        kind = x.split()[0]
+        if kind in LISTS:
+            continue
+        n += 1
+        es = ev.get(k, [])
+        st = status(kind, es)
+        why = next((t for w, t in es if w in ("refused", "bad", "unsupported")), "")
+        if kind in ("order", "hold") and not es:
+            st, why = order_status(x, log)
+        if st in ("refused", "not reached", "BAD"):
+            out.append("%s: %s%s" % (st, x[:200], "   (%s)" % why[-200:] if why else ""))
+    if out:
+        out.insert(0, "%d of %d line(s) did not apply: these are the %s of the build without them" % (len(out), n, what))
+    if "c2 dropped the profile" in log:
+        out.append(DROPPED)
+    return out
+
+
+NUMBERS_HEAD = "# numbers %s: %d block(s), %d counter(s), %d scheduling region(s), %d flow site(s)"
+NUMBERS_LEX = (65001, 65002)        # (no region has nodes of these lex numbers: an order line for them changes no pick,
+MAXFO = 512                         #  and the DLL then logs every pick of its region; c2trace.py MAXFO: order / hold lines)
+MAXCN = 256                         # counts / countslog / countsmap lines the DLL takes
+NUMBERS_ROUNDS = 16                 # compiles for the regions, MAXFO of them each, before the list is cut
+
+
+def numbers(fn, lines, compile_fn):
+    """What a c2force line of function fn (c2's name of it) addresses by number, in the build `lines` give (none: the
+    stock build) -> (blocks, counters, regions, sites, notes).
+      block    (N, LINE, INSTRS, END, TARGET)   c2's blocks at the layout, as `layout FUNC ORDER` numbers them: the first
+               source line (relative to the function), the instruction count, how it ends (jcc, jmp, falls, ends) and
+               the block a jump goes to ("-": none; "end" / "out": no block)
+      counter  (OWNER, COPY, KIND, KEY, IDS, TAKEN, FALLS)   the profile counters a `counts` line can set: OWNER the
+               function whose line takes the key (fn, or a helper inlined into it), COPY "cK" for the helper's K-th
+               inlined copy ("-": the function itself), KIND branch (KEY `L<line>#k`, IDS `@T,@F`, TAKEN and FALLS
+               the lines of its two targets) or probe:TYPE / switch / call / op (KEY `L<line>`, IDS `@ID` or `v@ID`)
+      region   (R, NODES, FIRST, LAST, ISSUE)   the scheduling regions, as `order FUNC R ..` numbers them: how many
+               nodes c2 issued, their lowest and highest lex, and the lex numbers in the order they were issued
+      site     (KIND, SITE, VISITS)   the flow sites (cse, copyprop, tailmerge, codemotion, blockmove, headmerge, ftail,
+               crossjump) in the order c2 first met them, SITE as a line of that kind takes it, and how often c2 came
+    compile_fn(lines, tag) -> the traced log of one forced compile. Nothing is forced beyond `lines`: the lines added are
+    list kinds (blocks, flowlog, countslog *) and one `order FUNC R 65001 < 65002` per region, which names no node. One
+    compile; one more (with `countsmap`) for the counters when no line gives fn a profile; one more per MAXFO regions."""
+    def mine(x):
+        return same_func(x, fn)
+
+    def has(kinds):
+        return any(w[0] in kinds and len(w) > 1 and mine(w[1]) for w in (x.split() for x in asked))
+    asked = [x for x in lines if x.split()[:1] not in (["names"], ["numbers"])]
+    notes, probe = [], list(asked)
+    if not has(("layout", "blocks")):
+        probe.append("blocks " + fn)
+    if not has(("flowlog",)):
+        probe.append("flowlog " + fn)
+    ncn = sum(x.split()[0] in ("counts", "countslog", "countsmap") for x in asked)
+    profiled = has(("counts",))
+    if profiled and ncn < MAXCN and "countslog *" not in [" ".join(x.split()) for x in asked]:
+        probe.append("countslog *")
+    room = MAXFO - sum(x.split()[0] in ("order", "hold") for x in asked)
+
+    def window(lo):
+        return ["order %s %d %d < %d" % ((fn, r) + NUMBERS_LEX) for r in range(lo, lo + room)]
+    log = compile_fn(probe + window(0), "numbers")
+    notes += line_notes(asked, log, "numbers")
+    blocks = {}
+    for f, n, line, cnt, end, to, tail, _kind in re.findall(
+            r"^# c2force block (\S+) (\d+) line (\d+) instrs (\d+) (jcc|jmp|falls|ends)(?: -> (-?\d+)( end| out)?| kind ([0-9a-f]+))",
+            log, re.M):
+        if mine(f) and int(n) not in blocks:
+            blocks[int(n)] = (int(n), int(line), int(cnt), end, tail.strip() or to or "-")
+    if not blocks:
+        notes.append("no block list: c2 did not reach its layout for this function")
+    clog = log
+    if not profiled and not has(("countsmap",)):
+        if ncn < MAXCN:
+            clog = compile_fn(asked + ["countsmap " + fn], "numbers_counts")
+            notes.append("no counts line for %s among the lines: its counters are those of a compile with `countsmap %s` "
+                         "added (the numbering a counts line's compile has). The copies of inlined helpers have counters "
+                         "only in a compile with a counts line" % (fn, fn))
+        else:
+            notes.append("no counters: %d counts / countslog / countsmap lines already" % MAXCN)
+    counters, copy = [], None
+    for ln in clog.splitlines():
+        if not ln.startswith("# c2force count") and not ln.startswith("# c2force value "):
+            continue
+        m = re.match(r"# c2force countscopy (\S+) c(\d+) ctx \S+ in (\S+)$", ln)
+        if m:                                        # (the copy's rows follow under `counts H: an inlined copy in F`,
+            copy = (m.group(1), "c" + m.group(2), mine(m.group(3)))      # up to its `countsset H cK` line)
+            continue
+        if ln.startswith("# c2force countsset "):
+            copy = None
+            continue
+        m = re.match(r"# c2force counter (\S+) branch (L\d+#\d+) (@-?\d+,@-?\d+) status -?\d+ taken->L(-?\d+) falls->L(-?\d+)", ln)
+        row = m and (m.group(1), "branch", m.group(2), m.group(3), "L" + m.group(4), "L" + m.group(5))
+        if not m:
+            m = re.match(r"# c2force counter (\S+) probe type ([0-9a-f]+) op \S+ kind \S+ (L\d+) (@-?\d+)", ln)
+            row = m and (m.group(1), "probe:" + m.group(2), m.group(3), m.group(4), "-", "-")
+        if not m:
+            m = re.match(r"# c2force value (\S+) (switch|call|op) (L\d+) (v@\d+) ", ln)
+            row = m and (m.group(1), m.group(2), m.group(3), m.group(4), "-", "-")
+        if not m:
+            continue
+        if copy and copy[0] == row[0]:
+            if copy[2]:
+                counters.append((row[0], copy[1]) + row[1:])
+        elif mine(row[0]) and (row[0], "-") + row[1:] not in counters:
+            counters.append((row[0], "-") + row[1:])
+    if not counters and not any(x.startswith("no counters") for x in notes):
+        notes.append("no counters: c2 placed none in this function")
+    picks, lo = collections.defaultdict(list), 0
+
+    def read(text):
+        for f, r, l in re.findall(r"^# c2force pick (\S+) (\d+) (\d+)$", text, re.M):
+            if mine(f):
+                picks[int(r)].append(int(l))
+    read(log)
+    if room < 1:
+        notes.append("%d order / hold lines already: only the regions they name are listed" % MAXFO)
+    for _k in range(NUMBERS_ROUNDS - 1):
+        if room < 1 or lo + room - 1 not in picks:
+            break
+        lo += room
+        read(compile_fn(asked + window(lo), "numbers_r%d" % lo))
+    else:
+        if room > 0 and lo + room - 1 in picks:
+            notes.append("more than %d scheduling regions: the first %d are listed" % (lo + room, lo + room))
+    regions = [(r, len(v), min(v), max(v), ",".join(map(str, v))) for r, v in sorted(picks.items())]
+    if not regions:
+        notes.append("no scheduling regions: c2's scheduler did not run for this function (compiled without "
+                     "optimisation or for size, or this build has no order point)")
+    sites = collections.OrderedDict()
+    for f, kind, site in re.findall(r"^# c2force flow (\S+) (\w+) (L\S+) (?:call|walk|size|pull)\b", log, re.M):
+        if mine(f):
+            sites[kind, site] = sites.get((kind, site), 0) + 1
+    for f, n, kind in re.findall(r"^# c2force flow (\S+): more than (\d+) (\w+) sites, the rest not named$", log, re.M):
+        if mine(f):
+            notes.append("more than %s %s sites: the first %s are listed" % (n, kind, n))
+    return ([blocks[k] for k in sorted(blocks)], counters, regions, [k + (v,) for k, v in sites.items()], notes)
+
+
+def numbers_text(fn, blocks, counters, regions, sites, notes):
+    """The listing `numbers:` prints: the head line, `block N LINE INSTRS END TARGET`, `counter OWNER COPY KIND KEY IDS
+    TAKEN FALLS`, `region R NODES FIRST LAST ISSUE-ORDER`, `site KIND SITE VISITS`, then `# note: ...` lines."""
+    return ([NUMBERS_HEAD % (fn, len(blocks), len(counters), len(regions), len(sites))] +
+            ["block %d %d %d %s %s" % b for b in blocks] + ["counter %s %s %s %s %s %s %s" % c for c in counters] +
+            ["region %d %d %d %d %s" % r for r in regions] + ["site %s %s %d" % x for x in sites] +
+            ["# note: " + x for x in notes])
 
 
 def status(kind, es):
@@ -768,11 +954,15 @@ def main(argv):
     if a.directives:
         lines += [re.sub(r"\s#.*", "", x).strip() for x in c2force.file_lines(a.directives)]
     lines = [x for x in lines if x]
-    if any(x.split()[0] == "names" for x in lines):   # the names of the build the other lines give (no DLL kind)
-        lines = [x for x in lines if x.split()[0] != "names"]
+    lists = [k for k in ("names", "numbers") if any(x.split()[0] == k for x in lines)]
+    if lists:                           # the names / numbers of the build the other lines give (no DLL kinds)
+        lines = [x for x in lines if x.split()[0] not in lists]
         if any(x.split()[0] == "sswap" for x in lines):
             lines = expand_sswaps(lines, src, cl, os.path.join(keep, "frame"), fn)
-        print("\n".join(names_text(fn, *names(fn, lines, lambda ls, tag: compile17(src, cl, os.path.join(keep, tag), ls)[0]))))
+        run = lambda ls, tag: compile17(src, cl, os.path.join(keep, tag), ls)[0]     # noqa: E731
+        for k in lists:
+            print("\n".join(names_text(fn, *names(fn, lines, run)) if k == "names" else
+                            numbers_text(fn, *numbers(fn, lines, run))))
         if not lines:
             return 0
     if not lines:

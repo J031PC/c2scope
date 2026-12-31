@@ -64,6 +64,24 @@ there: the bytes match, but our source may lack a return value retail has ("Retu
 takes nothing in ecx / edx (x64 rcx, rdx, r8, r9, xmm0..3) where the forced code and retail's call leave a value a
 forced choice put there: retail's callee may read an argument ours lacks ("Register arguments at a call" below).
 
+## What runs in Rust
+
+The analyses of tools/c2force.py that need no compile run in the Rust engine when it is built (`cargo build
+--release` in tools/c2rs; tools/c2rs/README.md), in the Python process (the extension module `c2scope_py`) or as
+`c2scope c2force CMD`:
+
+| part | what it answers | Python reference |
+|---|---|---|
+| `review` | the return-value and the register-argument review of a forced compile | `return_review_py`, `call_review_py`, `il_return_py`, `il_calls_py` |
+| `log` | every `# c2force` line of a trace log, read once into the tables each report and search asks for | `force_log_py` .. `scratch_log_py` |
+| `frame` | the slot, colour and colour-membership derives from the packer's snapshot and the original's offsets | `derive_slots_py`, `derive_colours_py`, `derive_members_py` |
+| `regs` | what the derive reads off a regs report: the rows a VAR names, the DLL's ordinals for `spill` / `fpreg` / `prio`, a prio line's number, the web holding a register, fpreg candidates, why a line was not reached | `colourings_py`, `spill_ordinals_py`, `prio_resolve_py`, .. |
+| `c2scope opsites` | the swap derive's reading of the original's operand orders | `opsites.analyse_py`, `swap_lines_py` |
+
+The results are the Python code's: that code stays in c2force.py under the `*_py` names, runs when the engine is
+missing or under `C2SCOPE_PY=1`, and tests/c2force_rs_diff.py compares the two on saved cases. A change to one side
+has to be made on the other. The compiles, the searches and the reports are Python.
+
 ## Where the hook sits, per build, and why **[C]**
 
 ChoosePhysReg (regalloc.md section 4) is the only place a Color web gets its register: it computes weights, walks
@@ -4295,7 +4313,40 @@ one the region had after the lines' own `reg` and `spill` lines (a later step, N
 move it); `#K` is the row's place among the rows of that name, as `reg F NAME#K REG` counts. A lifetime in several
 regions (a split, or the rest of a spilled value) has several rows with one web. The head line always comes; an empty
 list comes with a `# note:` that says why (`no frame list`: the packer placed no element, so no slot line can name
-one). A refused or unreached line among the others changes nothing.
+one).
+
+**Lines that did not apply (2026-12-30).** The listing is of the build the given lines give, and a line the forced
+compile refuses or does not reach changes nothing: the listing is then of the build without it. It says so, with one
+`# note:` per such line under one that counts them, and one when c2 dropped the profile:
+
+    # note: 2 of 9 line(s) did not apply: these are the names of the build without them
+    # note: refused: prio _f t1135 last   (_f prio t1135: missing (no candidate of that name))
+    # note: not reached: reg _f t1151#1 eax
+    # note: PROFILE DROPPED: the counts do not fit the function's flow graph, so c2 compiled it without them
+
+The statuses are the forced compile's own (the `# SUMMARY` lines of a plain run), with one difference: an `order` /
+`hold` line the DLL logged no event for is checked against the picks of its region. If the region issued the chain's
+nodes in the chain's order by itself there is no note (the plain run calls it `not reached`); if the function has no
+such region, or the region no node of that lex, the note says which. No note at all: every line applied or was `same`.
+
+**Renaming a directive file after the names moved: in stages.** Some lines create the names other lines use: a `prio`
+or `spill` line that takes a value's register away makes its home (`tv1135`, an element a `slot` line then names) and
+splits a region (one more `cand` row). With stale `reg` / `prio` / `spill` lines the listing is of a build without
+those elements, so the old and the new listing differ in their counts although the function did not change. The order
+that works:
+
+1. List the stock build on both trees (`--force names:` and nothing else; `prove_layout.py 0xVA --names --force names:`)
+   and compare the counts. Equal: the function's frame and candidates are the same, only names moved; go on. Not
+   equal: the change reached the function itself (an element that shares a colour or is never referenced can come or
+   go without a byte changing), and the `slot` / `corder` lines need a new derive.
+2. List both trees with the lines that use no name (`layout`, `frame align`, `speed`, `counts`): they change the
+   candidates' order and registers. Pair the `cand` rows (same WEB and `#K`, then FIRST and LAST) and rename the
+   `reg`, `prio`, `spill`, `unspill`, `recalc` and `recalcload` lines.
+3. List the new tree again with those lines added: no `# note:` should be left for them. Pair the `frame` rows of
+   this listing with the old tree's full listing (by `@INDEX` when the counts agree, else the k-th row of each stem)
+   and rename the `slot`, `sswap`, `corder`, `cwidth`, `csplit` and `cjoin` lines.
+4. List once more with every line: no `# note:` means the listing is of the proof's build. A line that names things
+   by number (`layout`, `counts`, `order`, a flow site) can still be stale with every name right: `numbers`, below.
 
 It is not a kind of the DLL: `c2force17.names(fn, lines, compile_fn)` adds two lines the DLL refuses before it changes
 anything, `slot F no!such!element 0` (answered with the element list) and `reg F * no!such` (answered once per
@@ -4303,8 +4354,62 @@ region no other reg line named; the regions a marker's own `reg * ecx` takes are
 is where a scrape of `reg * esi` came back empty), and, when the frame has elements, compiles once more with
 `slot F @K OFFSET-IT-HAS` per element (answered `same`, with the size). The probe compiles' code is the code of the
 lines alone (tests/probes/c2force17.py `_names`). Not listed: parameters the packer does not place, constants' `k`
-names (a constant's row has its temporary's name), block and scheduling numbers. With 512 reg lines or more (the DLL's
-limit) only the candidates they name are listed.
+names (a constant's row has its temporary's name), block and scheduling numbers (`numbers`, next). With 512 reg lines
+or more (the DLL's limit) only the candidates they name are listed.
+
+### `numbers`: what a line names by number, in a fixed form (2026-12-30)
+
+`layout`, `counts`, `order` / `hold` and the flow kinds name blocks, counters, scheduling regions and sites by number.
+One tuple more or fewer before them renumbers what follows, with every name still the same; the line then applies to
+another block or region, or to none. `numbers` lists them for the build the other lines give, as `names` does names
+(both compilers, x86 code and x64 code):
+
+    uv run tools/c2force.py --c2 17.00-x86 SRC --func F --force numbers: [--directives FILE] -- FLAGS
+    uv run tools/prove_layout.py 0xVA [0xVA ..] --numbers        # a `forced` marker's own order and lines
+
+    # numbers _useh: 14 block(s), 10 counter(s), 9 scheduling region(s), 104 flow site(s)
+    block 4 3 3 jcc 11                             block N LINE INSTRS END TARGET
+    counter _useh - branch L3#1 @5,@6 L4 L3        counter OWNER COPY KIND KEY IDS TAKEN FALLS
+    counter _clampsum c2 branch L10#1 @5,@6 L11 L10
+    counter _useh - probe:12 L2 @1 - -
+    region 0 8 1 8 5,1,3,4,2,7,6,8                 region R NODES FIRST LAST ISSUE-ORDER
+    site cse L2#1 1                                site KIND SITE VISITS
+
+`block`: c2's blocks where the layout is decided, numbered as `layout FUNC ORDER` numbers them (the rows of `blocks:`):
+the first source line (relative to the function; 0: none), the instruction count, how the block ends (`jcc`, `jmp`,
+`falls`, `ends`) and the block its jump goes to (`-`: no jump; `end` / `out`: a jump to no block). With a `layout`
+line among the lines the numbers are still those before it reorders.
+
+`counter`: what a `counts` line can set. OWNER is the function whose `counts` line takes the key: the function, or a
+helper inlined into it, with COPY `cK` for the helper's K-th inlined copy (the `cK` prefix of a key; `-`: the
+function's own). KIND `branch`: KEY is the `L<line>#k` key, IDS the two counter ids (`@T,@F`: taken, not taken), TAKEN
+and FALLS the source lines of the two targets. KIND `probe:TYPE` (12: a call; 0: an inlined copy's entry), `switch`,
+`call`, `op` (value tables): KEY is the line, IDS the `@ID` or `v@ID`. An inlined copy numbers its counters from 0 and
+its lines from another base than the helper's own body, so two copies' rows differ only in COPY. The rows are the
+`countslog` rows of the compile: with a `counts` line for the function among the lines, of that build (`countslog *` is
+added); without one, of a second compile with `countsmap F` added, and a `# note:` says so: its numbering is the one a
+`counts` line's compile has, but inlined copies have counters only under a `counts` line, so none is listed then.
+
+`region`: the scheduling regions as `order FUNC R ..` numbers them, with the number of nodes c2 issued, their lowest
+and highest lex, and the lex numbers in the order c2 issued them (after the lines' own `order` / `hold` lines). Two
+trees pair their regions by position while NODES and the issue order agree; the first region that differs is where a
+tuple was added or removed.
+
+`site`: every flow site (`cse`, `copyprop`, `tailmerge`, `codemotion`, `blockmove`, `headmerge`, `ftail`,
+`crossjump`) in the order c2 first met it, SITE as a line of that kind takes it (`L<a>[,L<b>]#k`), and how many times
+c2 came to it. These are `flowlog:`'s rows; what c2 chose at each visit is there, not here.
+
+The `# note:` lines about lines that did not apply are the same as in `names`; others say what is missing (`more than
+N scheduling regions`, `more than 4096 KIND sites`, `no counters`).
+
+Like `names` it is not a kind of the DLL and needs no newer one: `c2force17.numbers(fn, lines, compile_fn)` adds list
+lines the DLL has (`blocks F` unless a `layout` line is there, `flowlog F`, `countslog *`) and, for the regions, one
+`order F R 65001 < 65002` per region number: the DLL logs every pick of a region an order line names, and a chain of
+two lex numbers no region has changes no pick. 512 order / hold lines fit in a compile, so a function with more regions
+than that is compiled again per 512 (at most 16 times). The probe compiles' code is the code of the lines alone
+(tests/probes/c2force17.py `_numbers`). Not listed: the K of `swap` lines and the tuple position of `recalcload
+VAR@POS` (no list line logs them; a DLL change would be needed), and the `#k` of `inline` lines (`inlinelog:` lists
+those sites). A region has no source line in the log, so regions pair by position and content only.
 
 ### Several files in one process: `compile_many` (x86, 2026-12-22)
 
