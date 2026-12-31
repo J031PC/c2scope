@@ -38,6 +38,7 @@ class Coff:
     """An AMD64 COFF object: sections (data, relocations, COMDAT selection) and symbols by index."""
 
     def __init__(self, path):
+        self.path = path
         d = open(path, "rb").read()
         machine, nsec, _, symoff, nsym, opt, _ = struct.unpack_from("<HHIIIHH", d, 0)
         if machine != 0x8664:

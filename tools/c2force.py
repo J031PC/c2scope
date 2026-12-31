@@ -8807,6 +8807,12 @@ def orig_rows64_py(path):
 
 
 def unwind64(coff, sym, extent):
+    """unwind64_py in Rust (lib.rs, unwind64)."""
+    got = _rs_unwind64(coff, sym, extent)
+    return unwind64_py(coff, sym, extent) if got is None else (set(got["saved"]), got["frame"], got["frags"])
+
+
+def unwind64_py(coff, sym, extent):
     """The non-volatile registers the function's unwind data saves (every .pdata fragment that starts inside it:
     UWOP_PUSH_NONVOL, SAVE_NONVOL(_FAR), SAVE_XMM128(_FAR)), the frame register (SET_FPREG) and the fragment count."""
     import struct
@@ -9215,7 +9221,28 @@ def parse_slot64(text):
     return m.group(1), o if o.startswith("p") else str(int(o, 0))
 
 
+def _rs_unwind64(coff, sym, extent):
+    """lib.rs's unwind64 for one function of an object file, or None (no engine, a Coff not read from a file)."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY") or not getattr(coff, "path", None):
+        return None
+    try:
+        return json.loads(m.c2force("unwind64", json.dumps({"path": coff.path, "section": sym["section"],
+                                                            "value": sym["value"], "extent": extent})))
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
 def frame_sig64(f):
+    """frame_sig64_py, its fragments read in Rust (lib.rs, unwind64)."""
+    got = _rs_unwind64(f[0], f[1], f[3])
+    if got is None:
+        return frame_sig64_py(f)
+    subs = [k for _, k in f[2] if re.match(r"^sub rsp, ", k)]
+    return [(a, b, bytes.fromhex(h)) for a, b, h in got["sig"]], subs[:1]
+
+
+def frame_sig64_py(f):
     """The function's frame as its object describes it: per .pdata fragment that starts inside it, (begin, end
     relative to the function, the UNWIND_INFO bytes: version / flags, prolog size, code count, frame register and
     every unwind code: pushes, saves with their offsets, the allocation), and the listing's `sub rsp, N`."""

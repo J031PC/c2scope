@@ -1805,6 +1805,44 @@ def unspill_votes_cases():
     return n, bad
 
 
+def unwind64_cases():
+    """unwind64 / frame_sig64 (lib.rs) against the Python readers, on every function of the AMD64 objects under work/."""
+    import glob, struct
+    if sys.modules.get("c2scope_py") is None:
+        return 0, 0
+    import x64check
+    root = os.path.join(C.c2trace.ROOT, "work")
+    objs = sorted(glob.glob(os.path.join(root, "toolchain", "c2-17.00*x64", "VC", "LIB", "*.obj")) +
+                  glob.glob(os.path.join(root, "fo4tickets", "**", "*.obj"), recursive=True) +
+                  glob.glob(os.path.join(root, "c2force64", "**", "*.obj"), recursive=True))[:400]
+    n = bad = 0
+    for p in objs:
+        try:
+            if struct.unpack("<H", open(p, "rb").read(2))[0] != 0x8664:
+                continue
+            coff = x64check.Coff(p)
+        except Exception:
+            continue
+        fns = coff.functions()
+        for s_ in fns[:60]:
+            nxt = [x["value"] for x in fns if x["section"] == s_["section"] and x["value"] > s_["value"]]
+            ext = (min(nxt) if nxt else len(coff.sections[s_["section"]]["data"])) - s_["value"]
+            for ex in (ext, max(ext // 2, 1)):
+                f = (coff, s_, [(0, "sub rsp, 40")], ex)
+                res = []
+                for fn in (lambda: (C.unwind64_py(coff, s_, ex), C.frame_sig64_py(f)), lambda: (C.unwind64(coff, s_, ex), C.frame_sig64(f))):
+                    try:
+                        res.append(fn())
+                    except Exception as e:
+                        res.append("raised %s" % type(e).__name__)
+                n += 1
+                if res[0] != res[1]:
+                    bad += 1
+                    if bad <= 3:
+                        print("DIFF unwind64 %s %s\n  py %r\n  rs %r" % (p, s_["name"], res[0], res[1]))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -2025,6 +2063,9 @@ def main():
         mn, mbad = hookmore_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = unspill_votes_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = unwind64_cases()
+        print("unwind64 cases: %d" % mn)
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

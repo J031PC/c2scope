@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "unwind64" => unwind64(&inp).map(|v| v.to_string()),
         "unspillvotes" => unspill_votes(&inp).map(|v| v.to_string()),
         "hookmore" => hookmore::answer(&inp).map(|v| v.to_string()),
         "branchscan" => branch_scan(&inp).map(|v| v.to_string()),
@@ -1044,4 +1045,93 @@ fn unspill_votes(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
         }
     }
     Ok(serde_json::json!(votes))
+}
+
+/// unwind64 and frame_sig64's fragments (tools/c2force.py), on an AMD64 COFF object read as x64check.Coff reads it.
+/// IN {path, section, value, extent} (the function's symbol) -> {saved: [register], frame, frags: count,
+/// sig: [[begin, end, UNWIND_INFO hex]]}. What the Python code would raise on is an Err (the Python code runs).
+fn unwind64(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let d = std::fs::read(inp["path"].as_str().ok_or("no path")?).map_err(|e| e.to_string())?;
+    let u16at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or("short object".to_string());
+    let u32at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or("short object".to_string());
+    if u16at(0)? != 0x8664 {
+        return Err("not an AMD64 object".to_string());
+    }
+    let (nsec, symoff, nsym, opt) = (u16at(2)?, u32at(8)?, u32at(12)?, u16at(16)?);
+    struct Sec {
+        pdata: bool,
+        data: Vec<u8>,
+        relocs: Vec<(usize, usize)>,
+    }
+    let mut secs: Vec<Sec> = vec![];
+    for k in 0..nsec {
+        let h = 20 + opt + 40 * k;
+        let nm = d.get(h..h + 8).ok_or("short object")?;
+        let (rawsize, rawptr, relptr, nrel) = (u32at(h + 16)?, u32at(h + 20)?, u32at(h + 24)?, u16at(h + 32)?);
+        u32at(h + 36)?;
+        let mut relocs = vec![];
+        for j in 0..nrel {
+            u16at(relptr + 10 * j + 8)?;
+            relocs.push((u32at(relptr + 10 * j)?, u32at(relptr + 10 * j + 4)?));
+        }
+        let data = if rawptr != 0 { d[rawptr.min(d.len())..(rawptr + rawsize).min(d.len())].to_vec() } else { vec![0; rawsize] };
+        secs.push(Sec { pdata: nm.starts_with(b".pdata"), data, relocs });
+    }
+    let mut syms: std::collections::HashMap<usize, (i64, i64)> = Default::default();   // index -> (value, section)
+    let mut k = 0;
+    while k < nsym {
+        let h = symoff + 18 * k;
+        let b = d.get(h + 8..h + 18).ok_or("short symbol table")?;
+        syms.insert(k, (u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64, i16::from_le_bytes([b[4], b[5]]) as i64));
+        k += 1 + b[9] as usize;
+    }
+    let (fsec, lo, ext) = (inp["section"].as_i64().ok_or("section")?, inp["value"].as_i64().ok_or("value")?, inp["extent"].as_i64().ok_or("extent")?);
+    let hi = lo + ext;
+    const GPR: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+    let mut saved: std::collections::BTreeSet<String> = Default::default();
+    let (mut frame, mut frags, mut sig): (Option<&str>, usize, Vec<(i64, i64, String)>) = (None, 0, vec![]);
+    for sec in &secs {
+        if !sec.pdata {
+            continue;
+        }
+        let rel: std::collections::HashMap<usize, usize> = sec.relocs.iter().cloned().collect();
+        let dd = &sec.data;
+        let w = |o: usize| dd.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as i64).ok_or("short .pdata".to_string());
+        let mut e = 0usize;
+        while e + 11 < dd.len() {
+            let here = e;
+            e += 12;
+            let (Some(b), Some(u)) = (rel.get(&here).and_then(|x| syms.get(x)), rel.get(&(here + 8)).and_then(|x| syms.get(x))) else { continue };
+            if b.1 != fsec {
+                continue;
+            }
+            let (b0, b1) = (b.0 + w(here)?, b.0 + w(here + 4)?);
+            if !(lo <= b0 && b0 < hi) {
+                continue;
+            }
+            frags += 1;
+            if u.1 < 1 || u.1 as usize > secs.len() {
+                return Err("the unwind symbol has no section".to_string());
+            }
+            let x = &secs[u.1 as usize - 1].data;
+            let p = (u.0 + w(here + 8)?) as usize;
+            let at = |o: usize| x.get(o).cloned().ok_or("short .xdata".to_string());
+            let (n, fr) = (at(p + 2)? as usize, at(p + 3)?);
+            sig.push((b0 - lo, b1 - lo, x[p.min(x.len())..(p + 4 + 2 * n).min(x.len())].iter().map(|c| format!("{:02x}", c)).collect()));
+            let mut k = 0;
+            while k < n {
+                let c = at(p + 4 + 2 * k + 1)?;
+                let (op, info) = (c & 15, (c >> 4) as usize);
+                match op {
+                    0 | 4 | 5 => { saved.insert(GPR[info].to_string()); }
+                    8 | 9 => { saved.insert(format!("xmm{}", info)); }
+                    3 => frame = Some(GPR[(fr & 15) as usize]),
+                    _ => {}
+                }
+                k += 1 + match op { 1 => if info == 0 { 1 } else { 2 }, 4 | 8 => 1, 5 | 9 => 2, _ => 0 };
+            }
+        }
+    }
+    sig.sort();
+    Ok(serde_json::json!({"saved": saved, "frame": frame, "frags": frags, "sig": sig}))
 }
