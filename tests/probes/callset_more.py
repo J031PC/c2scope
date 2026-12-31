@@ -17,7 +17,8 @@ def callset_more_tests():
         return r.stdout
     out = run()
     check("callset: two draft names aligned with one address of the original are one row with the calls summed",
-          (bool(re.search(r"\?one@@YAXH@Z / \?uno@@YAXH@Z = 0x500100\s+2\s+2\s+2 draft names at one address", out)),
+          (bool(re.search(r"\?one@@YAXH@Z / \?uno@@YAXH@Z = 0x500100\s+2\s+2\s+0x500100: \?one@@YAXH@Z 1 \+ "
+                          r"\?uno@@YAXH@Z 1 in the draft, 2 in the original; 2 draft names at one address", out)),
            "?uno@@YAXH@Z (never aligned)" in out), (True, False))
     hp = out.split("compiler-inserted helpers")[-1] if "compiler-inserted helpers" in out else ""
     check("callset: __security_check_cookie on the draft's side only is a flag / frame line in its own section, not `the "
