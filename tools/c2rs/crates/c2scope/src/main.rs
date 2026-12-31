@@ -6,6 +6,7 @@
 //!   c2scope slots what|search|wantsearch ..   the stack-slot packer of tools/c2slots.py (what-if, the search loops of
 //!                             c2slots.py search and slotwant.py; tools/c2rs/crates/slots)
 //!   c2scope trace regs LOG --export PATH   a regs trace's log -> the rasim snapshot (c2regs.py --log; crates/trace)
+//!   c2scope trace il|merges|loopheads LOG ..   the reports of c2trace.py's commands of these names on a kept trace log
 //!   c2scope ncolsim prio|replay|sim|ilin EXPORT.json..   the NColor model of tools/ncolsim.py (crates/ncolsim)
 //!   c2scope sched want|log ..  schedwant.py's perturbation replays of one region (x86 / x64), c2sched.py on a kept
 //!                             log (--log: the report, --verify); tools/c2rs/crates/sched

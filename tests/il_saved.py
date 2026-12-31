@@ -85,7 +85,9 @@ def originals(asm, d):
 
 
 def norm_event(r):
-    return [r["kind"], r["args"], r["ret"], [norm_event(x) for x in r["sub"]]]
+    """What icount.py reads of a merge event: the tuples it is about, its answer, the events inside it."""
+    n = 2 if r["kind"] in ("dotail", "match", "dohead") else 1
+    return [r["kind"], r["args"][:n], r["ret"], [norm_event(x) for x in r["sub"]]]
 
 
 def commands(c, d):

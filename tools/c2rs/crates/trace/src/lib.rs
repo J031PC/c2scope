@@ -5,12 +5,25 @@
 //! - `Val` / `sval` = c2regs.sval (a hex word, or the string forms `"..."`, `?`, `IL`, `FP`, `GV`);
 //! - `regs`: c2regs.parse + c2regs.export (the rasim snapshot), `c2scope trace regs LOG --export OUT`.
 //!
+//! - `il`: c2's IL as the tracer dumps it, typed; `eventlog`: the log's lines as records and the dumps in it;
+//! - `ilcmd` (with `symtab`), `merges`, `loops` (with `listing`, `respell`): the reports of `c2trace.py il`, `merges` and
+//!   `loopheads`; their commands: `flowcmd`.
+//!
 //! The Python side calls `split` in-process through the extension module (crates/pyext: c2scope_py.split /
 //! split_sval); tests/trace_saved.py holds saved answers.
 
 pub mod cmd;
+pub mod eventlog;
+pub mod flowcmd;
+pub mod il;
+pub mod ilcmd;
+pub mod listing;
+pub mod loops;
+pub mod merges;
 pub mod pyjson;
 pub mod regs;
+pub mod respell;
+pub mod symtab;
 
 pub use cmd::run;
 

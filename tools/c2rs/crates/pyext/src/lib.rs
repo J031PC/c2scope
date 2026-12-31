@@ -251,6 +251,50 @@ fn split_sval(py: Python<'_>, s: &str) -> PyResult<Vec<PyObject>> {
     Ok(out)
 }
 
+// The trace's IL side (crates/trace) for the Python tools that read dumps and merge events themselves (icount, lift,
+// loadcse, il2c ..): thin forms of c2il.parse, c2merges.parse and their hook lists. root: the c2scope checkout.
+
+fn trace_build(root: &str, build: &str) -> PyResult<c2core::Build> {
+    c2core::Build::load(build, std::path::Path::new(root)).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+fn json_text<T: serde::Serialize>(x: &T) -> PyResult<String> {
+    serde_json::to_string(x).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+}
+
+/// il_hooks(root, build) -> JSON of trace::ilcmd::IlHooks: the passes and dump specs of `c2trace.py il`.
+#[pyfunction]
+fn il_hooks(root: &str, build: &str) -> PyResult<String> {
+    json_text(&trace::ilcmd::IlHooks::of(&trace_build(root, build)?).map_err(pyo3::exceptions::PyValueError::new_err)?)
+}
+
+/// il_dumps(log, func) -> [(hook number, [IL line], function)] of the functions a --func value selects.
+#[pyfunction]
+fn il_dumps(log: &str, func: &str) -> PyResult<Vec<(usize, Vec<String>, String)>> {
+    let d = trace::eventlog::dumps(log, func).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+    Ok(d.into_iter().map(|d| (d.hook, d.lines.into_iter().map(String::from).collect(), d.func.to_string())).collect())
+}
+
+/// merges_sites() -> JSON {build: {hook: its text}}, without what `merges_hooks` adds to `once` and `final`.
+#[pyfunction]
+fn merges_sites() -> PyResult<String> {
+    use trace::merges::{Hook, HOOKS, SITES};
+    json_text(&SITES.iter().map(|s| (s.build, HOOKS.iter().zip(s.hooks).collect::<HashMap<&Hook, &str>>())).collect::<HashMap<_, _>>())
+}
+
+/// merges_hooks(root, build) -> the hook texts of a merges trace.
+#[pyfunction]
+fn merges_hooks(root: &str, build: &str) -> PyResult<Vec<String>> {
+    trace::merges::hook_texts(&trace_build(root, build)?).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
+/// merges_events(log, root, build) -> JSON [{name, mode, ev: [{kind, args, ret, sub}]}]: every FgDoLateFlowOpts run.
+#[pyfunction]
+fn merges_events(log: &str, root: &str, build: &str) -> PyResult<String> {
+    let runs = trace::merges::parse(log, trace::il::Arch::of(&trace_build(root, build)?));
+    json_text(&trace::merges::runs_out(&runs.map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?))
+}
+
 #[pymodule]
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(c2force_call, m)?)?;
@@ -271,5 +315,10 @@ fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(icount_events, m)?)?;
     m.add_function(wrap_pyfunction!(split, m)?)?;
     m.add_function(wrap_pyfunction!(split_sval, m)?)?;
+    m.add_function(wrap_pyfunction!(il_hooks, m)?)?;
+    m.add_function(wrap_pyfunction!(il_dumps, m)?)?;
+    m.add_function(wrap_pyfunction!(merges_sites, m)?)?;
+    m.add_function(wrap_pyfunction!(merges_hooks, m)?)?;
+    m.add_function(wrap_pyfunction!(merges_events, m)?)?;
     Ok(())
 }

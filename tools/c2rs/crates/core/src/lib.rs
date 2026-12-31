@@ -95,11 +95,19 @@ impl Build {
             return Build { name, table: None };
         }
         let root = repo_root().unwrap_or_else(|| die("c2scope: cannot find the repository (tools/c2builds); set C2_ROOT"));
-        let p = root.join("tools").join("c2builds").join(format!("{}.json", name));
-        if !p.exists() {
-            die(&format!("C2_BUILD={}: no build table tools/c2builds/{}.json", name, name));
+        Build::load(&name, &root).unwrap_or_else(|e| die(&e))
+    }
+
+    /// The build `name` of the checkout at `root` (the extension module: its process knows no root of its own).
+    pub fn load(name: &str, root: &Path) -> Result<Build, String> {
+        let name = build_name(name);
+        if name == DEFAULT_BUILD {
+            return Ok(Build { name, table: None });
         }
-        Build { name, table: Some(read_json(&p.to_string_lossy())) }
+        let p = root.join("tools").join("c2builds").join(format!("{}.json", name));
+        let text = std::fs::read(&p).map_err(|_| format!("C2_BUILD={}: no build table tools/c2builds/{}.json", name, name))?;
+        let table = serde_json::from_slice(&text).map_err(|e| format!("{}: {}", p.display(), e))?;
+        Ok(Build { name, table: Some(table) })
     }
 
     /// A key of the table (c2build.get).
@@ -145,13 +153,19 @@ pub fn anon_ns(s: &str) -> String {
     RX.get_or_init(|| Regex::new(r"\?A0x[0-9a-fA-F]+@").unwrap()).replace_all(s, "?A0x@").into_owned()
 }
 
-/// c2trace.func_match: is decorated `name` selected by the --func value `pat` ('' selects everything)?
+/// c2trace.func_match: is decorated `name` selected by the --func value `pat` ('' selects everything)? An EH funclet
+/// (`?dtor$14@?0??Parent@@..`) holds its parent's name: only a pattern that names a funclet selects one.
 pub fn func_match(pat: &str, name: &str) -> bool {
     if pat.is_empty() {
         return true;
     }
     let p = anon_ns(&func_pat(pat));
     let name = anon_ns(name.trim_matches('"'));
+    static FUNCLET: OnceLock<Regex> = OnceLock::new();
+    let funclet = FUNCLET.get_or_init(|| Regex::new(r"(?:dtor|catch|fin|filt|catchall|unwind)\$").unwrap());
+    if name.starts_with('?') && funclet.find(&name).is_some_and(|m| m.start() == 1) && !funclet.is_match(&p) {
+        return false;
+    }
     let (ln, lp) = (name.chars().count(), p.chars().count());
     name.contains(&p) || (ln >= 79 && lp > ln && p.starts_with(&name))
 }
@@ -166,6 +180,8 @@ mod tests {
         let got: Vec<bool> = ["?m@C@@QAEXXZ", "?m@C@N@@QAEXXZ", "?m@C@O@N@@QAEXXZ", "?m@CC@@QAEXXZ", "?m@D@C@@QAEXXZ"]
             .iter().map(|n| func_match("C::m", n)).collect();
         assert_eq!(got, [true, true, true, false, false]);
+        let let_ = "?dtor$14@?0??m@C@@QAEXXZ@4HA";
+        assert_eq!([func_match("C::m", let_), func_match("dtor$14", let_), func_match("", let_)], [false, true, true]);
     }
 
     #[test]

@@ -58,10 +58,12 @@ dependencies = [
 name = "c2scope-py"
 version = "0.1.0"
 dependencies = [
+ "c2core",
  "c2force",
  "metrics",
  "pyo3",
  "pyo3-build-config",
+ "serde",
  "serde_json",
  "trace",
 ]
@@ -488,8 +490,11 @@ name = "trace"
 version = "0.1.0"
 dependencies = [
  "c2core",
+ "c2force",
  "indexmap",
+ "metrics",
  "regex",
+ "serde",
  "serde_json",
 ]
 
