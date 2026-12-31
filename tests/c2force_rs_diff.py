@@ -124,6 +124,14 @@ def log_cases(paths):
                     k = next((i for i, (x, y) in enumerate(zip(a_, b_)) if x != y), min(len(a_), len(b_)))
                     print("DIFF %s %s_log\n  py ..%s\n  rs ..%s" % (p, name, a_[max(0, k - 200):k + 200],
                                                                   b_[max(0, k - 200):k + 200]))
+        for cnt in ((1, 0, 0, 0), (3, 2, 2, 1), (0, 4, 0, 3), (6, 0, 5, 0), (2, 3, 4, 5), (12, 6, 9, 8)):   # noops (lib.rs)
+            cur = dict(zip(C.KINDS, [[0] * c for c in cnt + (2, 1)]))
+            py, rs = sorted(C.noops_py(cur, text)), sorted(C.noops(cur, text))
+            n += 1
+            if py != rs:
+                bad += 1
+                if bad <= 3:
+                    print("DIFF %s noops %s\n  py %s\n  rs %s" % (p, cnt, py, rs))
         for name, py_, rs_ in (("force_log64", C.force_log64_py, C.force_log64), ("flow_sites", C.flow_sites_py, C.flow_sites),
                                ("inline_sites", C.inline_sites_py, C.inline_sites)):
             fns = [None] + sorted({x.split()[3] for x in text.splitlines() if x.startswith(("# c2force flow ", "# c2force inline-site "))
@@ -1242,6 +1250,69 @@ def grow64_cases():
     return n, bad
 
 
+def inline_cands_cases():
+    """inline_cands (the order from lib.rs) against inline_cands_py on made-up sites."""
+    import random
+    R = random.Random(77)
+    n = bad = 0
+    old = C.avoided
+    C.avoided = lambda ln: hash(ln) % 11 == 0
+    try:
+        for case in range(3000):
+            cal = ["_a", "_b", "_c", "_d", "_e", "_f"][:R.randint(1, 6)]
+            sites = [{"inlined": R.random() < 0.5, "cost": R.choice([False, False, True, None]), "callee": R.choice(cal),
+                      "depth": R.randint(1, 3), "seq": k, "path": "%s#%d" % (R.choice(cal), R.randint(1, 3)), "func": "_f"}
+                     for k in range(R.randint(0, 9))]
+            R.shuffle(sites)
+            size = {c: R.choice([None, 1, 2, 3, 5, 5, 9, 40]) for c in cal if R.random() < 0.9}
+            near = [(1, 2)] * R.choice([0, 0, 1, 2])
+            mine = [(k, R.choice(cal + ["_zz"])) for k in range(R.choice([0, 0, 1, 3]))]
+            more, less, net = R.random() < 0.3, R.random() < 0.3, R.choice([0, 0, 3, -4, 12, -1])
+            fit = lambda s_, blocks: (hash((s_["callee"], s_["seq"])) % 5, 0)  # noqa: E731
+            seen = {"inline _f %s %s" % (R.choice(cal), R.choice(["yes", "no"])) for _ in range(R.randint(0, 2))}
+            py = C.inline_cands_py("_f", sites, size, fit, near, mine, more, less, net, set(seen))
+            rs = C.inline_cands("_f", sites, size, fit, near, mine, more, less, net, set(seen))
+            n += 1
+            if repr(py) != repr(rs):
+                bad += 1
+                if bad <= 2:
+                    print("DIFF inline_cands case %d\n  py %s\n  rs %s" % (case, repr(py)[:1500], repr(rs)[:1500]))
+    finally:
+        C.avoided = old
+    return n, bad
+
+
+def resolve_pad_cases():
+    """resolve_pad (the colour chosen in lib.rs) against resolve_pad_py on made-up frames."""
+    import random
+    R = random.Random(5)
+    n = bad = 0
+    old = C.c2slots_ename
+    C.c2slots_ename = lambda s, m: "e%s" % m
+    try:
+        for case in range(3000):
+            ne = R.randint(0, 8)
+            elems = {(str(i) if R.random() < 0.5 else i): {"size": R.choice([1, 4, 4, 8, 12])} for i in range(ne)}
+            ids, cols = list(range(ne)), []
+            R.shuffle(ids)
+            while ids:
+                mem = [ids.pop() for _ in range(min(len(ids), R.randint(1, 3)))]
+                base = R.choice([None, -4, -8, -8, -12, -16, -24, 0, 4, 8])
+                cols.append({"c": len(cols), "base": base,
+                             "members": [] if R.random() < 0.1 else [[i, (base or 0) + R.choice([0, 0, 4])] if R.random() < 0.5 else i for i in mem]})
+            s_ = {"elems": elems, "obs": {"cols": cols}, "fn": {"nparams": R.choice([0, 0, 1, 2]), "ebp": R.random() < 0.5}}
+            for off in (R.choice([-24, -16, -12, -8, -4, 0, 4, 8, 16]), R.randint(-30, 20)):
+                py, rs = C.resolve_pad_py(s_, off, 4), C.resolve_pad(s_, off, 4)
+                n += 1
+                if py != rs:
+                    bad += 1
+                    if bad <= 2:
+                        print("DIFF resolve_pad case %d off %d %s\n  py %s\n  rs %s" % (case, off, s_, py, rs))
+    finally:
+        C.c2slots_ename = old
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -1388,6 +1459,10 @@ def main():
         mn, mbad = spec_scan_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = grow64_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = inline_cands_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = resolve_pad_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

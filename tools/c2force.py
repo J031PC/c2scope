@@ -2597,6 +2597,33 @@ def parse_pad(text):
 
 
 def resolve_pad(s, off, n):
+    """resolve_pad_py with the colour chosen in Rust (lib.rs, resolve_pad)."""
+    m_ = sys.modules.get("c2scope_py")
+    if s is None or m_ is None or not hasattr(m_, "c2force") or os.environ.get("C2SCOPE_PY") or type(off) is not int:
+        return resolve_pad_py(s, off, n)
+    els, npar = s["elems"], s["fn"].get("nparams") or 0
+    cols = []
+    try:
+        for c in s["obs"]["cols"]:
+            if c["c"] < npar or not c["members"] or c["base"] is None:
+                continue
+            mem = [(m[0], m[1]) if isinstance(m, (list, tuple)) else (m, c["base"]) for m in c["members"]]
+            cols.append((c, [[i, o, int((els.get(i) or els.get(str(i)))["size"])] for i, o in mem]))
+        if not all(type(o) is int for _c, mm in cols for _i, o, _z in mm):
+            return resolve_pad_py(s, off, n)
+        r = json.loads(m_.c2force("resolvepad", json.dumps({"cols": [{"members": mm} for _c, mm in cols],
+                                                            "ebp": bool(s["fn"].get("ebp")), "off": off})))
+    except (TypeError, ValueError):
+        return resolve_pad_py(s, off, n)
+    if r.get("none"):
+        return None, ("noboundary (no local colour at or above %d)" if s["fn"].get("ebp") else
+                      "noboundary (no local colour wholly below %d)") % off
+    c, mm = cols[r["col"]]
+    m = min((i for i, _o, _z in mm), key=int)
+    return "@%d" % int(m), "colour %d at %d..%d (%s), %d bytes" % (c["c"], r["b"], r["t"], c2slots_ename(s, m), n)
+
+
+def resolve_pad_py(s, off, n):
     """(element name for the DLL's `pad FUNC VAR N`, note) or (None, why): the colour whose growth by N bytes puts the
     hole right below frame offset OFF (listing coordinates). An ESP frame allocates from the top colour down with
     members at a colour's base, so the colour wholly below OFF with the highest top grows (its hole is at its top);
@@ -3354,6 +3381,19 @@ KINDS = ("reg", "slot", "scratch", "order", "colour", "swap")     # the order co
 
 
 def noops(cur, log):
+    """noops_py in Rust (lib.rs, noops): the log's tables read there."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY") or rs_exe() is None or \
+            not isinstance(log, str):
+        return noops_py(cur, log)
+    try:
+        r = json.loads(m.c2force("noops", json.dumps({"log": log, "kinds": [[k, len(cur[k])] for k in KINDS]})))
+    except ValueError:
+        return noops_py(cur, log)
+    return {(k, i) for k, i in r}
+
+
+def noops_py(cur, log):
     """{(kind, directive index)}: the directives of `cur` (forced_score's lists, numbered in KINDS order) that did
     nothing in the compile that logged `log`: a reg, slot or scratch line refused, not reached or already c2's choice,
     an order / hold chain that forced no pick and held nothing. Leaving such a line out gives the same code (the DLL
@@ -5000,6 +5040,45 @@ def call_stretches_py(a, b, srcl, targets, x64=False):
 
 
 def inline_cands(fname, sites, size, fit, near, mine, more, less, net, seen):
+    """inline_cands_py with the candidates' order from Rust (lib.rs, inline_cands); the lines, what was seen or
+    avoided, and the per-callee lines are made here."""
+    m = sys.modules.get("c2scope_py")
+    names = {t for _i, t in mine}
+    fits = [fit(s, near) if near and s["inlined"] else None for s in sites]
+    ok = m is not None and hasattr(m, "c2force") and not os.environ.get("C2SCOPE_PY") and \
+        all(f is None or (len(f) == 2 and all(type(x) is int for x in f)) for f in fits) and type(net) is int and \
+        all(type(s.get("depth")) is int and type(s.get("seq")) is int and type(s.get("callee")) is str for s in sites) and \
+        all(v is None or type(v) is int for v in size.values())
+    r = None
+    if ok:
+        try:
+            r = json.loads(m.c2force("inlinecands", json.dumps({
+                "sites": [{"inlined": bool(s["inlined"]), "costfalse": s["cost"] is False, "callee": s["callee"],
+                           "depth": s["depth"], "seq": s["seq"], "fit": f} for s, f in zip(sites, fits)],
+                "size": size, "near": bool(near), "names": sorted(names), "more": bool(more), "less": bool(less),
+                "net": net})))
+        except (TypeError, ValueError):
+            r = None
+    if r is None:
+        return inline_cands_py(fname, sites, size, fit, near, mine, more, less, net, seen)
+    inl = [s for s in sites if s["inlined"]]
+    kept = [s for s in sites if not s["inlined"] and s["cost"] is False]
+    cands = [(dict(sites[k], path=sites[k]["callee"]) if plain else sites[k], yn) for k, plain, yn in r]
+    lines, dup = [], set()
+    for s_, yn in cands:
+        ln = inline_line(fname, s_["path"], yn, "derived")
+        if ln not in seen and ln not in dup and not avoided(ln):
+            dup.add(ln)
+            lines.append((ln, s_))
+    per = collections.Counter((s_["callee"], ln.split()[-1]) for ln, s_ in lines)
+    for (c, yn), n in per.items():
+        ln = inline_line(fname, c, yn, "derived")
+        if n > 1 and ln not in seen and ln not in dup and not avoided(ln):
+            lines.append((ln, None))
+    return lines, names, inl, kept
+
+
+def inline_cands_py(fname, sites, size, fit, near, mine, more, less, net, seen):
     """One round's candidate lines of the inline derive (derive_inline, derive_inline64), best first: [(line, site
     or None for a plain line)], and (names, inlined sites, sites the cost model kept a call) for the message when
     there are none. `net`: how many instructions ours has more than the original."""
