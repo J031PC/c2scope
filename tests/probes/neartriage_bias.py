@@ -264,3 +264,17 @@ def neartriage_site_guard_tests():
 
 
 neartriage_site_guard_tests()
+
+
+def neartriage_frame_pointer_tests():
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "epi_orig.s"),
+                        os.path.join(D, "epi_draft.s")], capture_output=True, text=True, cwd=HERE).stdout
+    check("neartriage: another frame size is a first line that names the tools that list the original's slots",
+          ("frame: the frame is 444 bytes in the original and 328 in the draft" in r, "c2trace.py slots SRC --func F --orig"
+           in r, "framefields.py" in r), (True, True, True))
+
+
+neartriage_frame_pointer_tests()

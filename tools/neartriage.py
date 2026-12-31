@@ -2450,6 +2450,12 @@ def frame_lines(fa, fb):
         out[-1] += ". Fix this first: every later class is measured through it"
     out += [fl] if fl and "/arch" not in fl else []
     share = sharing_line(fa, fb)
+    if fa.get("frame") is not None and fb.get("frame") is not None and fa["frame"] != fb["frame"]:
+        d = fb["frame"] - fa["frame"]
+        out.append("the frame is %d bytes in the original and %d in the draft (sub esp; %d %s in the draft). The "
+                   "original's slots by offset and size beside ours: `c2trace.py slots SRC --func F --orig ORIG.s`; one "
+                   "aggregate's fields: `framefields.py SRC --func F --orig ORIG.s`; the edit that gives a layout: "
+                   "`slotwant.py`" % (fa["frame"], fb["frame"], abs(d), "more" if d > 0 else "fewer"))
     return out + ([share] if share else []) + count_lines(fa, fb)
 
 
