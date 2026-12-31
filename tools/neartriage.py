@@ -342,6 +342,60 @@ def align(A, B, coarse=False):
 
 # ---- one aligned pair ----
 
+def eh_states(S):
+    """[(index, value)] of the stores to the function's EH state field, in listing order; None when S has no EH frame
+    (no `push -1` registration in its prologue). An ebp frame: `[ebp-4]`. An esp frame: the state's displacement moves
+    with the pushes, so it is read off the stores themselves: c2 updates the state with a byte store where only the
+    low byte changes, and those are the only constant byte stores to the frame; the dword stores of a constant at
+    the same displacements (the first state, the closing -1) belong to it."""
+    if not any(x.mn == "push" and len(x.ops) == 1 and x.ops[0].text in ("-1", "0xffffffff") for x in S[:6]):
+        return None
+    fr = getattr(S, "frame_reg", None)
+
+    def st(x):
+        if x.mn != "mov" or len(x.ops) != 2 or x.ops[0].kind != "m" or x.ops[1].kind != "i" or \
+                len(x.ops[0].regs) != 1 or "*" in x.ops[0].regs[0]:
+            return None
+        v, d = _dnum(x.ops[1].text), _dnum(x.ops[0].disp)
+        if v is None or d is None:
+            return None
+        v = v - (1 << 32) if v >= 0x80000000 else v
+        return (fam(x.ops[0].regs[0]), d, x.ops[0].size.split()[0] if x.ops[0].size else "", v)
+    rows = [(k, st(x)) for k, x in enumerate(S)]
+    rows = [(k, r) for k, r in rows if r and -1 <= r[3] <= 0xffff]
+    if fr:                              # an ebp frame
+        return [(k, r[3]) for k, r in rows if r[0] == "bp" and r[1] == -4]
+    disps = {r[1] for _k, r in rows if r[0] == "sp" and r[2] == "byte"} or \
+        {r[1] for _k, r in rows if r[0] == "sp" and r[3] == -1}
+    return [(k, r[3]) for k, r in rows if r[0] == "sp" and r[1] in disps]
+
+
+def eh_line(A, B):
+    """The `frame (EH states)` detail line: the two sides' EH state stores in order, when they differ."""
+    sa, sb = eh_states(A), eh_states(B)
+    if sa is None or sb is None or [v for _k, v in sa] == [v for _k, v in sb]:
+        return None
+    va, vb = [v for _k, v in sa], [v for _k, v in sb]
+    p = next((q for q in range(min(len(va), len(vb))) if va[q] != vb[q]), min(len(va), len(vb)))
+    at = lambda S, s_, q: ("%d at 0x%x" % (s_[q][1], S[s_[q][0]].va) if S[s_[q][0]].va is not None else str(s_[q][1])) \
+        if q < len(s_) else "none (the sequence ends)"
+    show = lambda v: ", ".join(map(str, v[:24])) + (", .. (%d more)" % (len(v) - 24) if len(v) > 24 else "")
+    ma, mb = max(va + [-1]), max(vb + [-1])
+    hint = ""
+    if ma != mb:
+        more, n = ("original", ma - mb) if ma > mb else ("draft", mb - ma)
+        hint = " The %s has %d more state(s) (highest %d against %d): each state is one more object with a destructor " \
+               "alive at some point, so the %s constructs %d more such object(s) (a temporary, e.g. the argument of a " \
+               "call built as a temporary where the other side passes an existing object, or a helper expanded inline " \
+               "with its own local)." % (more, n, ma, mb, more, n)
+    else:
+        hint = " The same number of states in another order: objects constructed or destroyed in another order, or " \
+               "the blocks in another order."
+    return "frame (EH states): the stores to the EH state field, in listing order: original %d (%s); draft %d (%s). " \
+           "First difference at store %d: original %s, draft %s.%s" % (
+               len(va), show(va), len(vb), show(vb), p + 1, at(A, sa, p), at(B, sb, p), hint)
+
+
 def epilogue_follows(S, i):
     """True when S[i] (an `add esp, K`) is the frame's release: only the epilogue follows it (pops of saved registers,
     `mov esp, ebp`, the EH record's restore `mov ecx, [esp+N]; mov fs:[0], ecx`, then ret)."""
@@ -1363,6 +1417,12 @@ def classify(A, B):
     elif cls == "values" and bias_n and comp["values"] == bias_n:
         res["sub"] = "biased-pointer"
     res["detail"] = ["%s: %s" % (c, "; ".join(det[c][:4])) for c in ORDER if comp.get(c) and det.get(c)]
+    try:
+        eh_ = eh_line(A, B)
+    except Exception:
+        eh_ = None
+    if eh_:
+        res["detail"].insert(0, eh_)
     if argdiff:                         # another number of pushed argument bytes at a call: a calling convention
         num = lambda t: int(t, 0) if re.fullmatch(r"-?(?:0x[0-9a-f]+|\d+)", t) else 0
         h = lambda v: "0x%x" % v if v is not None else "?"

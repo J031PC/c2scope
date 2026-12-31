@@ -168,3 +168,33 @@ def neartriage_member_filter_tests():
 
 
 neartriage_member_filter_tests()
+
+
+def neartriage_eh_state_tests():
+    # tests/data/neartriage_counts/eh_orig.s / eh_draft.s: `two` and `one` of eh.cpp there (cl 15.00 /O2 /EHsc): the
+    # first passes a temporary to each push_back (two EH states per call), the second an existing object (one)
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    nt = os.path.join(HERE, "tools", "neartriage.py")
+    r = subprocess.run([sys.executable, nt, os.path.join(D, "eh_orig.s"), os.path.join(D, "eh_draft.s"), "-v"],
+                       capture_output=True, text=True, cwd=HERE).stdout
+    check("neartriage: the EH state stores of both sides in order (an esp frame: byte stores and the dword stores at "
+          "their displacements), the first difference, and what one more state means",
+          ("frame (EH states): the stores to the EH state field, in listing order: original 8 (0, 1, 0, 2, 3, 2, 0, "
+           "-1); draft 4 (0, 1, 0, -1). First difference at store 4: original 2 at 0x7c, draft -1 at" in r,
+           "The original has 2 more state(s) (highest 3 against 1)" in r), (True, True))
+    r = subprocess.run([sys.executable, nt, os.path.join(D, "eh_orig.s"), os.path.join(D, "eh_orig.s"), "-v"],
+                       capture_output=True, text=True, cwd=HERE).stdout
+    r2 = subprocess.run([sys.executable, nt, os.path.join(D, "epi_orig.s"), os.path.join(D, "epi_draft.s"), "-v"],
+                        capture_output=True, text=True, cwd=HERE).stdout
+    check("neartriage: no EH states line when the sequences are the same", ("EH states" in r, "EH states" in r2),
+          (False, False))
+    import neartriage as N
+    S = N.side(N.read_orig(os.path.join(D, "eh_orig.s")))
+    check("neartriage eh_states: None without an EH registration, the values in order with one",
+          (N.eh_states(N.side(N.read_orig(os.path.join(D, "member_orig.s")))), [v for _k, v in N.eh_states(S)]),
+          (None, [0, 1, 0, 2, 3, 2, 0, -1]))
+
+
+neartriage_eh_state_tests()

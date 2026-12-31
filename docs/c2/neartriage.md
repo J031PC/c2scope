@@ -276,6 +276,14 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   at least twice more often. That side's source reads the member at each use (`p->n` written out, an accessor, a
   store or call between two reads), the other's keeps a local: docs/c2/loadcse.md says which reads c2 reuses and
   which it reloads.
+- `frame (EH states): the stores to the EH state field, in listing order: original 8 (0, 1, 0, 2, 3, 2, 0, -1);
+  draft 4 (0, 1, 0, -1). First difference at store 4: ..` (x86, both sides with an EH registration, the sequences
+  different): each `mov [state], N` in listing order. The state field is `[ebp-4]` in an ebp frame; in an esp frame
+  its displacement moves with the pushes, so the constant byte stores to `[esp+K]` are taken (c2 updates the state
+  with a byte store) with the dword constant stores at the same displacements. One more state on one side is one
+  more object with a destructor alive there: a temporary the other side does not build (`v.push_back(T(x))` against
+  `v.push_back(t)`: two states per call against one), or a helper expanded inline with a local of its own. A dword
+  store made while other pushes are outstanding can be missed, and blocks in another order change the sequence too.
 - `calls (arguments): N call(s) pop another number of argument bytes ..: after the call at 0x..: add esp, 0x8 at ..
   / add esp, 0xc at ..` (a detail line of the row): an `add esp, K` directly after a call on both sides, with more
   than the epilogue after it, pops that call's arguments, so it is never `frame-size`. An `add esp, K` in front of
