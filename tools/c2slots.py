@@ -1979,6 +1979,12 @@ def side_by_side(s, om, res, out=sys.stdout, diff=False):
         sure = [i for i, (o, n, t) in om.items() if res["offs"].get(i) != o and n >= 2 and n == t]
         weak = [i for i, (o, n, t) in om.items() if res["offs"].get(i) != o and not (n >= 2 and n == t)]
         w("\n## differences from the original (confident rows: every vote for one offset, 2 or more)\n")
+        if not sure:
+            w("# nothing to list: no element is at another offset than the original's on agreeing votes (%d at the "
+              "original's offset, %d differ on weak votes, %d of our %d elements not paired). %s: `slots --orig` "
+              "without --diff\n" % (agree, len(weak), len(s["elems"]) - len(om), len(s["elems"]),
+                                    "The weak rows are in the full table" if weak else "The full table"))
+            return agree
         w("%-28s %5s %5s %7s %7s %s\n" % ("element", "size", "uses", "ours", "orig", "votes"))
         for i in sorted(sure, key=lambda i: (res["offs"].get(i) or 0)):
             o, n, t = om[i]

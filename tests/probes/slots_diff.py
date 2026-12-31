@@ -46,6 +46,17 @@ def slots_diff_tests():
            all(x[3] == x[4] and int(x[3]) >= 2 for x in rows),
            bool(re.search(r"^# \d+ element\(s\) at the original's offset, \d+ more differ on weak votes", out, re.M)),
            "## ours against the original" in out), (0, True, ["_a", "_b"], True, True, False))
+    same = os.path.join(d, "small_same.s")          # our own listing as the original: nothing differs
+    off0 = {k: v["off"] for k, v in syms.items()}
+    with open(same, "w") as f:
+        for o in sorted(lst):
+            f.write("%08x %s\n" % (0x401000 + o, re.sub(r"([_$A-Za-z0-9?@]+)\[(esp|ebp)([+-]\d+)?\]", lambda m: "[%s %s 0x%x]" % (
+                m.group(2), "+" if off0[m.group(1)] + int(m.group(3) or 0) >= 0 else "-",
+                abs(off0[m.group(1)] + int(m.group(3) or 0))), lst[o])))
+    out = run("--func", "_small", "--orig", same, "--diff", "--", "/GS").stdout
+    check(what + ": nothing confident to list: one line says so and points to the full table, no empty table",
+          (bool(re.search(r"^# nothing to list: no element is at another offset .* `slots --orig` without --diff$", out, re.M)),
+           "element                       size" in out.split("## differences")[-1]), (True, False))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "slotwant.py"), src, "--func", "_small", "--diag",
                         "--orig", fake, "--", "/GS"], capture_output=True, text=True, cwd=HERE)
     check("slotwant: --orig is read as --asm-vs", ("unrecognized arguments" in r.stderr, r.returncode in (0, 1)),
