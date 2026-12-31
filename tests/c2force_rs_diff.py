@@ -684,6 +684,53 @@ def regs64_cases():
     return n, bad
 
 
+def helper_cases():
+    """remap_orders and inherits (sched.rs, regs.rs) against the Python, on made-up regions and final-IL lines."""
+    import random
+    R = random.Random(31)
+    n = bad = 0
+    texts = ["mov", "add", "lea", "cmp", "fld"]
+    for _ in range(400):
+        def regs_():
+            return [(r, {lx: R.choice(texts) for lx in R.sample(range(1, 14), R.randint(2, 7))}) for r in R.sample(range(0, 6), R.randint(1, 4))]
+        before = regs_()
+        after = regs_() if R.random() < 0.4 else [(r + R.choice([0, 0, 1, 2]), dict(R.sample(sorted(t.items()), len(t))) if R.random() < 0.7 else
+                                                   {lx + 1: x for lx, x in t.items()}) for r, t in before]
+        odirs = []
+        for _k in range(R.randint(1, 4)):
+            r, t = R.choice(before)
+            ch = R.sample(sorted(t), min(len(t), R.randint(2, 3))) if R.random() < 0.85 else [1, 99]
+            odirs.append(("_f", r if R.random() < 0.9 else 77, C.Hold(ch) if R.random() < 0.3 else ch))
+        res = []
+        for py in (True, False):
+            said = []
+            o, g = (C.remap_orders_py if py else C.remap_orders)(odirs, before, after, say=said.append)
+            res.append(json.dumps([[(f, k, list(c), isinstance(c, C.Hold)) for f, k, c in o],
+                                   [(f, k, list(c), isinstance(c, C.Hold), w) for f, k, c, w in g], said]))
+        n += 1
+        if res[0] != res[1]:
+            bad += 1
+            if bad <= 3:
+                print("DIFF remap_orders %s %s %s\n  py %s\n  rs %s" % (odirs, before, after, res[0], res[1]))
+    regs = ["eax", "ecx", "esi", "al", "cx", "xmm1", "xmm1s", "ST(0)", "bp"]
+    names = ["t1", "t2", "t3", "_x", "s12", "t9"]
+    for _ in range(600):
+        op = lambda: "%s=%s:4" % (R.choice(regs), R.choice(names))
+        final = []
+        for _k in range(R.randint(1, 10)):
+            kind = R.random()
+            final.append("I 12 | add %s <- %s, %s" % (op(), op(), op()) if kind < 0.7 else "I 3 | call %s" % op() if kind < 0.8 else
+                         "B 4 | %s <- %s" % (op(), op()) if kind < 0.9 else "I 5 mov %s <- %s" % (op(), op()))
+        colour = set(R.sample(["t1", "t2", "t3", "x", "local12", "t9"], R.randint(0, 3)))
+        var, depth = R.choice(names), R.choice([6, 6, 1, 2])
+        n += 1
+        if C.inherits_py(final, var, colour, depth) != C.inherits(final, var, colour, depth):
+            bad += 1
+            if bad <= 3:
+                print("DIFF inherits %s %s %s\n  py %s\n  rs %s" % (final, var, colour, C.inherits_py(final, var, colour, depth), C.inherits(final, var, colour, depth)))
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -810,6 +857,8 @@ def main():
         mn, mbad = row_report_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = regs64_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = helper_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

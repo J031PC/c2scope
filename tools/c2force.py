@@ -897,6 +897,15 @@ def reg_cascade(src, cl, keep, func, fname, asm_vs, fn0, asm0, dirs, mine, other
 
 
 def inherits(final, var, colour, depth=6):
+    """inherits_py's chain from regs.rs."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return inherits_py(final, var, colour, depth)
+    return json.loads(m.c2force("regs", json.dumps(dict(op="inherits", final=list(final), var=var, colour=sorted(colour),
+                                                        depth=depth))))
+
+
+def inherits_py(final, var, colour, depth=6):
     """[IL names] of the chain a temp's register comes from: a destination that takes its source's register
     (RewriteAsReal / RegSimpleAssign with no RegAssign call: `add eax=t817 <- eax=t81 ...`) followed source by source
     to the first value in `colour` (a Color web, the one a `reg` line moves), at most `depth` steps. M&B 0x5284a0:
@@ -4185,6 +4194,20 @@ def flow_rank(cands, asm, fname, orig):
 
 
 def remap_orders(odirs, before, after, say=print):
+    """remap_orders_py's renaming from sched.rs."""
+    r = rs_sched("remap_orders", odirs=[[f, r_, list(ch), isinstance(ch, Hold)] for f, r_, ch in odirs],
+                 before=[[x[0], x[1]] for x in before], after=[[x[0], x[1]] for x in after]) \
+        if all(type(x[0]) is int and isinstance(x[1], dict) and all(type(k) is int and isinstance(v, str) for k, v in x[1].items())
+               for x in list(before) + list(after)) and all(type(r_) is int and _all_int(list(ch)) for _f, r_, ch in odirs) else None
+    if r is None:
+        return remap_orders_py(odirs, before, after, say)
+    for ln in r["say"]:
+        say(ln)
+    return ([(f, k, Hold(ch) if h else ch) for f, k, ch, h in r["out"]],
+            [(f, k, Hold(ch) if h else ch, why) for f, k, ch, h, why in r["gone"]])
+
+
+def remap_orders_py(odirs, before, after, say=print):
     """Order / hold lines named against one compile's scheduling regions (`before`: sched_regions), renamed to the
     regions of another compile (`after`) whose flow lines differ: a flow flip adds or removes regions, so region R and
     its lex numbers can name other instructions there (M&B 0x494e40: `headmerge L19 off` moved r46). A region is found

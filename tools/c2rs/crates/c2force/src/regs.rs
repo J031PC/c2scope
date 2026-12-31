@@ -717,8 +717,62 @@ fn report_regs(inp: &Value) -> Value {
     json!(out)
 }
 
+/// inherits (c2force.py): the chain of IL names a temp's register comes from (a destination that takes its source's
+/// register), source by source to the first value in `colour`. IN final [line], var, colour [regs name], depth.
+fn inherits(inp: &Value) -> Value {
+    static NONE: Vec<Value> = Vec::new();
+    let opreg = rx!(r"\b(e[abcd]x|e[sd]i|ebp|[abcd][lhx]|[sd]i|bp|xmm[0-7][sdl]?|mm[0-7]|ST\(\d\))=([^\s:\]]+):");
+    let wide = |r: &str| -> String {
+        let r = r.to_lowercase();
+        if r.starts_with("xmm") {
+            return r.chars().take(4).collect();
+        }
+        match r.as_str() {
+            "al" | "ah" | "ax" => "eax", "bl" | "bh" | "bx" => "ebx", "cl" | "ch" | "cx" => "ecx", "dl" | "dh" | "dx" => "edx",
+            "si" => "esi", "di" => "edi", "bp" => "ebp", o => return o.to_string(),
+        }.to_string()
+    };
+    let regs_name = |n: &str| -> String {
+        if let Some(t) = n.strip_prefix('_') {
+            return t.to_string();
+        }
+        match rx!(r"^s(\d+)$").captures(n) { Some(m) => format!("local{}", &m[1]), None => n.to_string() }
+    };
+    let colour: BTreeSet<&str> = inp["colour"].as_array().unwrap_or(&NONE).iter().map(s).collect();
+    let fin = inp["final"].as_array().unwrap_or(&NONE);
+    let mut chain: Vec<String> = vec![];
+    let mut cur = s(&inp["var"]).to_string();
+    for _ in 0..inp["depth"].as_i64().unwrap_or(6) {
+        let mut nxt = None;
+        for ln in fin.iter().map(s) {
+            if !ln.starts_with("I ") {
+                continue;
+            }
+            let Some((_, rest)) = ln.split_once('|') else { continue };
+            let Some((dst, src)) = rest.split_once("<-") else { continue };
+            let Some(d) = opreg.captures_iter(dst).find(|m| m[2] == cur) else { continue };
+            let dw = wide(&d[1]);
+            if let Some(m) = opreg.captures_iter(src).find(|m| wide(&m[1]) == dw && m[2] != cur) {
+                nxt = Some(m[2].to_string());
+                break;
+            }
+        }
+        let Some(n) = nxt else { break };
+        if chain.contains(&n) {
+            break;
+        }
+        chain.push(n.clone());
+        if colour.contains(regs_name(&n).as_str()) {
+            return json!(chain);
+        }
+        cur = n;
+    }
+    json!([])
+}
+
 pub fn answer(inp: &Value) -> Result<Value, String> {
     match s(&inp["op"]) {
+        "inherits" => return Ok(inherits(inp)),
         "report_regs" => return Ok(report_regs(inp)),
         "report_prio" => return Ok(report_prio(inp)),
         op @ ("report_riscify" | "report_dest" | "report_swap") => return Ok(report_plain(inp, op)),

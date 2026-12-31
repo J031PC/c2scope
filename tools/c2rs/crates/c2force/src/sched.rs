@@ -185,8 +185,64 @@ fn hold_pairs(inp: &Value) -> Value {
     json!(out.into_values().collect::<Vec<_>>())
 }
 
+/// remap_orders (c2force.py): order / hold lines named against one compile's scheduling regions, renamed to the
+/// regions of another compile. IN odirs [[func, region, [lex], hold]], before / after [[region, {lex: text}]].
+/// -> {"out": [[func, region, [lex], hold]], "gone": [[func, region, [lex], hold, why]], "say": [line]}
+fn remap_orders(inp: &Value) -> Value {
+    use std::collections::BTreeMap;
+    static NONE: Vec<Value> = Vec::new();
+    let regions = |v: &Value| -> Vec<(i64, BTreeMap<i64, String>)> {
+        v.as_array().unwrap_or(&NONE).iter().map(|x| (x[0].as_i64().unwrap_or(0), x[1].as_object().map(|o| o.iter().map(|(k, t)| (k.parse().unwrap_or(0), t.as_str().unwrap_or("").to_string())).collect()).unwrap_or_default())).collect()
+    };
+    let sig = |t: &BTreeMap<i64, String>| -> BTreeMap<String, usize> {
+        let mut c = BTreeMap::new();
+        for v in t.values() {
+            *c.entry(v.clone()).or_insert(0) += 1;
+        }
+        c
+    };
+    let mut old: BTreeMap<i64, BTreeMap<i64, String>> = BTreeMap::new();
+    for (r, t) in regions(&inp["before"]) {
+        old.insert(r, t);
+    }
+    let new = regions(&inp["after"]);
+    let (mut out, mut gone, mut say) = (vec![], vec![], vec![]);
+    let word = |h: bool| if h { "hold" } else { "order" };
+    let chain = |c: &[i64]| c.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" < ");
+    for d in inp["odirs"].as_array().unwrap_or(&NONE) {
+        let (f, r, ch, hold) = (&d[0], d[1].as_i64().unwrap_or(0), ints(&d[2]), d[3].as_bool().unwrap_or(false));
+        let tx = match old.get(&r) {
+            Some(tx) if ch.iter().all(|q| tx.contains_key(q)) => tx,
+            _ => {
+                gone.push(json!([f, r, ch, hold, "not in the compile the lines were named on"]));
+                continue;
+            }
+        };
+        let want = sig(tx);
+        let hit = new.iter().filter(|(_, t)| sig(t) == want).min_by_key(|(k, _)| ((k - r).abs(), *k));
+        let Some((k, t)) = hit else {
+            gone.push(json!([f, r, ch, hold, "no region of the flow lines' compile has its instructions"]));
+            continue;
+        };
+        let ch2: Vec<i64> = ch.iter().map(|q| {
+            let text = &tx[q];
+            let rank = tx.iter().filter(|(_, y)| *y == text).position(|(x, _)| x == q).unwrap_or(0);
+            t.iter().filter(|(_, y)| *y == text).map(|(x, _)| *x).nth(rank).unwrap_or(*q)
+        }).collect();
+        if (*k, &ch2) != (r, &ch) {
+            say.push(format!("#   {} {} {} -> {} {} {}   (the flow lines' regions)", word(hold), r, chain(&ch), word(hold), k, chain(&ch2)));
+        }
+        out.push(json!([f, k, ch2, hold]));
+    }
+    for g in &gone {
+        say.push(format!("#   {} {} {} dropped: {}", word(g[3].as_bool().unwrap_or(false)), g[1], chain(&ints(&g[2])), g[4].as_str().unwrap_or("")));
+    }
+    json!({"out": out, "gone": gone, "say": say})
+}
+
 pub fn answer(inp: &Value) -> Result<Value, String> {
     Ok(match inp["op"].as_str().unwrap_or("") {
+        "remap_orders" => remap_orders(inp),
         "chain_of" => json!(chain_of(&ints(&inp["want"]), &ints(&inp["lexo"]))),
         "chain_runs" => {
             let bad: HashSet<(i64, i64)> = inp["bad"].as_array().map(|a| a.iter().map(|x| (x[0].as_i64().unwrap_or(0), x[1].as_i64().unwrap_or(0))).collect()).unwrap_or_default();
