@@ -1362,6 +1362,69 @@ def name_map_cases():
     return n, bad
 
 
+def x64_helper_cases():
+    """derive64, holder64, frame_desc64, frame_cmp64 (report.rs) against their _py versions."""
+    import random
+    R = random.Random(65)
+    n = bad = 0
+    regs = ["rax", "rbx", "r8", "r12d", "esi", "xmm0", "xmm7", "dxmm3", "-", "al", "r9b"]
+
+    def same(tag, f, g, show):
+        nonlocal n, bad
+        res = []
+        for h in (f, g):
+            try:
+                res.append(repr(h()))
+            except Exception as e:                  # noqa: BLE001
+                res.append("raise " + type(e).__name__)
+        n += 1
+        if res[0] != res[1]:
+            bad += 1
+            if bad <= 4:
+                print("DIFF %s %r\n  py %s\n  rs %s" % (tag, show, res[0][:700], res[1][:700]))
+    for _ in range(3000):
+        rec = {"cands": [{"name": nm, "regions": [{"reg": R.choice(regs), "first": a_, "last": a_ + R.randint(0, 40)}
+                                                   for a_ in R.sample(range(0, 200), R.randint(0, 3))]}
+                         for nm in R.sample(["p$1", "p$2", "q", "tv64", "i$3", "x"], R.randint(0, 5))]}
+        pairs = {R.choice(["rax", "rbx", "r8", "r12", "rsi", "xmm0", "xmm7", "xmm3"]): R.choice(["rbx", "rdi", "r13", "xmm6", "xmm0", "rax", None])
+                 for _k in range(R.randint(0, 5))}
+        have = R.choice([None, {("q", 0): "rbx", ("zz", 2): "r15"}])
+        same("derive64", lambda: sorted(C.derive64_py(rec, pairs, "F", have).items()),
+             lambda: sorted(C.derive64(rec, pairs, "F", have).items()), (rec, pairs))
+        e = dict(var=R.choice(["p$1", "q", "tv64", "zz"]), want=R.choice(regs + ["weird", "xmm5", "xmm6", "r11"]),
+                 first=R.randint(0, 100), last=R.randint(100, 240))
+        rc = R.choice([rec, rec, None])
+        same("holder64", lambda: C.holder64_py(rc, e), lambda: C.holder64(rc, e), (rc, e))
+
+        def sig():
+            fr = []
+            for _f in range(R.randint(0, 2)):
+                codes = bytearray()
+                for _c in range(R.randint(0, 6)):
+                    op, info = R.choice([0, 1, 1, 2, 3, 4, 5, 8, 9, 10]), R.randint(0, 15)
+                    codes += bytes([R.randint(0, 40), op | info << 4])
+                    if op in (4, 8) or (op == 1 and info == 0):
+                        codes += bytes([R.randint(0, 255), R.randint(0, 3)])
+                    elif op in (5, 9) or op == 1:
+                        codes += bytes([R.randint(0, 255), R.randint(0, 255), R.randint(0, 3), 0])
+                x = bytes([1, R.randint(0, 30), len(codes) // 2, R.choice([0, 0, 5, 0x35])]) + bytes(codes)
+                if R.random() < 0.05:
+                    x = x[:-1]
+                fr.append((R.randint(0, 50), R.randint(50, 500), x))
+            return sorted(fr), R.choice([[], ["sub rsp, 40"], ["sub rsp, 56"]])
+        a_ = sig()
+        b_ = R.choice([a_, sig(), (a_[0], ["sub rsp, 72"])])
+        if a_[0] and R.random() < 0.4:              # the same frame, one save's offset moved
+            x = bytearray(a_[0][0][2])
+            if len(x) > 6:
+                x[6] ^= R.choice([0, 1, 2])
+            b_ = ([(a_[0][0][0], a_[0][0][1], bytes(x))] + a_[0][1:], a_[1])
+        nd = lambda r: (r[0], [sorted(d.items()) for d in r[1]])      # noqa: E731
+        same("frame_desc64", lambda: nd(C.frame_desc64_py(a_)), lambda: nd(C.frame_desc64(a_)), a_)
+        same("frame_cmp64", lambda: C.frame_cmp64_py(a_, b_), lambda: C.frame_cmp64(a_, b_), (a_, b_))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1564,6 +1627,8 @@ def main():
         mn, mbad = greedy_lines_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = name_map_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = x64_helper_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

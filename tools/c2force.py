@@ -8783,7 +8783,40 @@ def score64(rows, orig, coff=None, sym=None, image=None, va=None, size=None):
     return m
 
 
+def _rs64(op, **kw):
+    """report.rs's answer for one x64 helper op, or None (no engine, C2SCOPE_PY=1, data of another shape)."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return None
+    try:
+        return json.loads(m.c2force("report", json.dumps(dict(kw, op=op))))
+    except (TypeError, ValueError, KeyError):
+        return None
+
+
+def _rec_ok(rec):
+    try:
+        return all(type(c["name"]) is str and all(type(r["reg"]) is str and type(r.get("first", 0)) is int and
+                                                  type(r.get("last", 0)) is int for r in c["regions"]) for c in rec["cands"])
+    except (TypeError, KeyError, AttributeError):
+        return False
+
+
 def derive64(rec, pairs, fname, have=None):
+    """derive64_py in Rust (report.rs)."""
+    got = _rs64("derive64", rec={"cands": [{"name": c["name"], "regions": [{"reg": r["reg"]} for r in c["regions"]]}
+                                           for c in rec["cands"]]},
+                pairs={k: v for k, v in pairs.items() if type(k) is str and type(v) is str}) \
+        if _rec_ok(rec) and all(type(k) is str and (v is None or type(v) is str) for k, v in pairs.items()) else None
+    if got is None:
+        return derive64_py(rec, pairs, fname, have)
+    out = dict(have or {})
+    for nm, k, w in got:
+        out[(nm, k)] = w
+    return out
+
+
+def derive64_py(rec, pairs, fname, have=None):
     """Directives from x64metrics' regpairs {our register: the original's}: every candidate region whose register's
     master maps to another register. have: {(VAR, k): REG} directives so far (kept unless re-derived)."""
     out = dict(have or {})
@@ -8910,6 +8943,19 @@ def dirs_of(fname, d):
 
 
 def holder64(rec, e):
+    """holder64_py in Rust (report.rs)."""
+    if rec is None:
+        return ""
+    got = _rs64("holder64", rec={"cands": [{"name": c["name"], "regions": [
+        {"reg": r["reg"], "first": r["first"], "last": r["last"]} for r in c["regions"]]} for c in rec["cands"]]},
+        e={k: e[k] for k in ("var", "want", "first", "last")}) \
+        if _rec_ok(rec) and all(k in e for k in ("var", "want", "first", "last")) and type(e["want"]) is str and \
+        type(e["var"]) is str and type(e["first"]) is int and type(e["last"]) is int and e["first"] >= 0 and e["last"] >= 0 and \
+        master64(e["want"]) and all(r["first"] >= 0 and r["last"] >= 0 for c in rec["cands"] for r in c["regions"]) else None
+    return holder64_py(rec, e) if got is None else got
+
+
+def holder64_py(rec, e):
     """For an `interferes` refusal: the candidate allocated before whose region holds the register over the range."""
     if rec is None:
         return ""
@@ -9082,6 +9128,14 @@ def frame_sig64(f):
 
 
 def frame_desc64(sig):
+    """frame_desc64_py in Rust (report.rs)."""
+    got = _rs64("frame_desc64", frags=[[b0, b1, list(x)] for b0, b1, x in sig[0]])
+    if got is None:
+        return frame_desc64_py(sig)
+    return [(a, tuple(p), f, tuple(r)) for a, p, f, r in got[0]], got[1]
+
+
+def frame_desc64_py(sig):
     """frame_sig64 decoded: per fragment (allocation bytes, pushed registers in order, frame register) as the size
     part, and {register: offset} of the saves (SAVE_NONVOL / SAVE_XMM128, rsp-relative after the allocation)."""
     size, saves = [], []
@@ -9112,12 +9166,21 @@ def frame_desc64(sig):
 
 
 def frame_cmp64(want, got):
+    """frame_cmp64_py in Rust (report.rs)."""
+    if want == got:
+        return None
+    r = _rs64("frame_cmp64", want=[[a, b, list(x)] for a, b, x in want[0]], got=[[a, b, list(x)] for a, b, x in got[0]],
+              subs_differ=want[1] != got[1])
+    return frame_cmp64_py(want, got) if r is None else tuple(r)
+
+
+def frame_cmp64_py(want, got):
     """None when the frames are the same; ("size", text) when the allocation, the pushes, the frame register or the
     set of saved registers differ (a slot move must not change them); ("rehomed", text) when only where a save is
     stored moved (c2 puts a shrink-wrapped save into the lowest home the packing left free: slots.md 6.3)."""
     if want == got:
         return None
-    (ws, wv), (gs, gv) = frame_desc64(want), frame_desc64(got)
+    (ws, wv), (gs, gv) = frame_desc64_py(want), frame_desc64_py(got)
     show = lambda d: "; ".join("alloc %d push %s%s saves %s" % (a, ",".join(p) or "-", " fp " + f if f else "",
                                                                 ",".join(r) or "-") for a, p, f, r in d)
     if ws != gs or want[1] != got[1]:

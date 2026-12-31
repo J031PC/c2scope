@@ -8,6 +8,7 @@
 //! -> {"lines": [text], "counts": [[key, n]], "dead": [index into dirs]}
 
 use indexmap::IndexMap;
+use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 fn s(v: &Value) -> &str {
@@ -419,6 +420,10 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
     match s(&inp["op"]) {
         op @ ("scratch" | "colours" | "pads" | "slots" | "orders") => return Ok(rows(inp, op)),
         "regs64" => return Ok(regs64(inp)),
+        "derive64" => return Ok(derive64(inp)),
+        "holder64" => return Ok(json!(holder64(&inp["rec"], &inp["e"]))),
+        "frame_desc64" => return frame_desc64(&inp["frags"]),
+        "frame_cmp64" => return frame_cmp64(inp),
         _ => {}
     }
     match s(&inp["op"]) {
@@ -426,4 +431,105 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
         "inline" => Ok(inline(inp)),
         op => Err(format!("report: unknown op {}", op)),
     }
+}
+
+const GPR64: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
+
+/// derive64 (c2force.py): IN {rec, pairs: {our register: the original's}} -> [[name, k, register]] in order.
+fn derive64(inp: &Value) -> Value {
+    let mut out: Vec<Value> = vec![];
+    for c in arr(&inp["rec"]["cands"]) {
+        let regs: Vec<&str> = arr(&c["regions"]).iter().map(|r| s(&r["reg"])).collect();
+        for (k, r) in regs.iter().enumerate() {
+            let Some(m) = master64(r) else { continue };
+            let Some(w) = inp["pairs"][&m].as_str() else { continue };
+            if w.is_empty() || w == m || w.starts_with("xmm") != m.starts_with("xmm") {
+                continue;
+            }
+            out.push(json!([c["name"], if regs.len() > 1 { k + 1 } else { 0 }, w]));
+        }
+    }
+    json!(out)
+}
+
+/// holder64 (c2force.py): for an `interferes` refusal, the earlier candidate whose region holds the register.
+fn holder64(rec: &Value, e: &Value) -> String {
+    let want = master64(s(&e["want"]));
+    let cands = arr(&rec["cands"]);
+    let me = cands.iter().position(|c| c["name"] == e["var"]).unwrap_or(cands.len());
+    let (first, last) = (int(&e["first"]), int(&e["last"]));
+    for c in &cands[..me] {
+        for r in arr(&c["regions"]) {
+            if master64(s(&r["reg"])) == want && int(&r["first"]) <= last && first <= int(&r["last"]) {
+                return format!("{} holds {} over {:x}..{:x}", s(&c["name"]), s(&r["reg"]), int(&r["first"]), int(&r["last"]));
+            }
+        }
+    }
+    let w = want.clone().unwrap_or_default();
+    let xmm_lo = w.strip_prefix("xmm").and_then(|n| n.parse::<u32>().ok()).map_or(false, |n| n < 6);
+    if ["rax", "rcx", "rdx", "r8", "r9", "r10", "r11"].contains(&w.as_str()) || xmm_lo {
+        return format!("no candidate holds it: a call's clobber, an argument / return register or a fixed operand in {:x}..{:x}", first, last);
+    }
+    format!("no candidate holds it: a fixed use of {} in {:x}..{:x}", want.map_or("None".to_string(), |x| x), first, last)
+}
+
+type Desc = (Vec<(i64, Vec<String>, Option<String>, Vec<String>)>, Vec<BTreeMap<String, i64>>);
+
+fn desc64(frags: &Value) -> Result<Desc, String> {
+    let (mut size, mut saves) = (vec![], vec![]);
+    for f in arr(frags) {
+        let x: Vec<i64> = arr(&f[2]).iter().map(int).collect();
+        let at = |i: usize| x.get(i).cloned().ok_or("short unwind info".to_string());
+        let n = at(2)? as usize;
+        let (mut alloc, mut push, mut sv, mut k): (i64, Vec<String>, BTreeMap<String, i64>, usize) = (0, vec![], BTreeMap::new(), 0);
+        let fp = if at(3)? & 15 != 0 { Some(GPR64[(at(3)? & 15) as usize].to_string()) } else { None };
+        while k < n {
+            let b = at(4 + 2 * k + 1)?;
+            let (op, info) = (b & 15, b >> 4);
+            let nxt = |j: usize| -> Result<i64, String> { if k + j < n { Ok(at(4 + 2 * (k + j))? | at(4 + 2 * (k + j) + 1)? << 8) } else { Ok(0) } };
+            let gp = || GPR64.get(info as usize).map(|x| x.to_string()).ok_or("bad register".to_string());
+            match op {
+                0 => push.push(gp()?),
+                1 => alloc += if info == 0 { nxt(1)? * 8 } else { nxt(1)? | nxt(2)? << 16 },
+                2 => alloc += info * 8 + 8,
+                4 => { sv.insert(gp()?, nxt(1)? * 8); }
+                5 => { sv.insert(gp()?, nxt(1)? | nxt(2)? << 16); }
+                8 => { sv.insert(format!("xmm{}", info), nxt(1)? * 16); }
+                9 => { sv.insert(format!("xmm{}", info), nxt(1)? | nxt(2)? << 16); }
+                _ => {}
+            }
+            k += 1 + match op { 1 => if info == 0 { 1 } else { 2 }, 4 | 8 => 1, 5 | 9 => 2, _ => 0 };
+        }
+        size.push((alloc, push, fp, sv.keys().cloned().collect()));
+        saves.push(sv);
+    }
+    Ok((size, saves))
+}
+
+/// frame_desc64 (c2force.py): IN frags [[begin, end, [unwind bytes]]] -> [size rows, saves]
+fn frame_desc64(frags: &Value) -> Result<Value, String> {
+    let (size, saves) = desc64(frags)?;
+    Ok(json!([size, saves]))
+}
+
+/// frame_cmp64 (c2force.py) for two different frames: IN {want: frags, got: frags, subs_differ} -> [kind, text]
+fn frame_cmp64(inp: &Value) -> Result<Value, String> {
+    let ((ws, wv), (gs, gv)) = (desc64(&inp["want"])?, desc64(&inp["got"])?);
+    let show = |d: &Vec<(i64, Vec<String>, Option<String>, Vec<String>)>| d.iter().map(|(a, p, f, r)| format!("alloc {} push {}{} saves {}", a,
+        if p.is_empty() { "-".to_string() } else { p.join(",") }, f.as_ref().map_or(String::new(), |f| format!(" fp {}", f)),
+        if r.is_empty() { "-".to_string() } else { r.join(",") })).collect::<Vec<_>>().join("; ");
+    if ws != gs || inp["subs_differ"].as_bool().unwrap_or(false) {
+        return Ok(json!(["size", format!("{} -> {}", show(&ws), show(&gs))]));
+    }
+    let mut moved = vec![];
+    for (a, b) in wv.iter().zip(gv.iter()) {
+        for (r, va) in a {
+            match b.get(r) {
+                Some(vb) if vb == va => {}
+                Some(vb) => moved.push(format!("{} +{:#x} -> +{:#x}", r, va, vb)),
+                None => return Err("a save on one side only".to_string()),
+            }
+        }
+    }
+    Ok(json!(["rehomed", if moved.is_empty() { "unwind bytes differ".to_string() } else { moved.join(", ") }]))
 }
