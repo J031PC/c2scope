@@ -77,6 +77,45 @@ Address-taken locals: an address that leaves makes a local of the function's own
 shares with nothing there; a plain local shares as soon as the lives do not meet. Probe `tests/data/shared_slot.cpp`
 (13.10.3052: `a` and `e` in one slot in `plain`, two slots in `address`). **[C, 13.10.3052]**
 
+## 1a. When nothing shares: one slot per temporary (frame several times larger)
+
+There is no per-function "do not pack" switch in the optimised path. `_StkDontPack` (14.00 0x10d0fa88, 15.00
+0x51255ad4) is read by `EnumerateStackElements` and written once, with 0, by `StkStackAlloc`; nothing else in
+c2.dll refers to it [C: every reference in both images]. A frame in which no two address-taken objects share is
+made by the conflict sets (LiveOnDef) alone. Two causes are established; both are measured by
+`tests/data/rules/RX_slotshare.cpp` (probe `tests/probes/slotshare.py`: four 16-byte objects in four switch arms,
+frame 16 when they share and 64 when not) and seen in `c2trace.py slots` as `conf` on every colour tried.
+
+1. **A class temporary written in the function's own body has the function's scope.** `use(V(1));` in each of
+   four arms gives four slots, with or without braces around the arm, and also with a named local in the same
+   block (the named locals share, the temporaries do not). The same objects share when they are named block
+   locals (`{ V a(1); use(a); }`), temporaries bound to a named reference in the block (`{ const V& a = V(1); .. }`,
+   listing name `_$S1`), or temporaries of an inline function expanded in each arm. **[M]** 13.10.3077, 14.00,
+   15.00 alike. Why **[I]**: user blocks list their named locals only, so a `$T` temporary whose address goes to a
+   constructor stays reachable from every later call of the function; an inlined function's symbols get a scope of
+   their own (`OPBLKSTART` / `OPBLKEND` with the inlinee's new symbols, 14.00 src/c2/interf.c).
+   For a decomp: a frame with one slot per class temporary says the expressions that make the temporaries stood in
+   this function's body (or came from macros), not in inline helpers; a draft that moves them into `inline` /
+   `__forceinline` helpers shares their slots and gets a much smaller frame.
+2. **One access to a volatile object anywhere in the function (14.00, 15.00; not 13.10).** A read or write of a
+   volatile global, a volatile local that is written (`volatile char vc = 0;`, otherwise unused), a volatile member
+   touched in an inlined function (`++r->n` of a reference count), a read through a pointer to volatile in one arm
+   only: each gives every address-taken local, temporary and parameter of the function its own slot, wherever the
+   access stands. A volatile local that is declared and never accessed does nothing, nor does a plain global
+   write. **[M]** 14.00 and 15.00; 13.10.3077 keeps sharing in all five shapes.
+   Why **[C]**, 14.00 source: the alias pass appends a symbol-set operand for all of global memory to a tuple with a
+   volatile operand (`TupAppendDstSymSet(t, GlobMemSymIndex)`, src/c2/interf.c at `memDone:`; a volatile
+   destination also gets it as a source), and every address-taken symbol of the function is a member of that set
+   whatever its scope (`GlobMemSym->pasList`). In `ComputeLiveOnDef` (0x10be9ed0) a destination that is a symbol
+   set makes each stack element in it conflict with everything live there and with the members before it, so the
+   members all conflict with each other. Elements whose address is not taken (a spilled value) are not in the set
+   [C, not probed].
+
+Not causes, checked on 15.00 **[M]**: the number of temporaries, braces around the arms, a plain global store.
+`/EHsc` and `/EHa` change the conflict sets through `_BvCantPackInScope` (frame.md 4.3) but add an EH frame, so
+they are told apart by the prologue. `neartriage.py` prints both causes under `frame-size` when one side's frame
+is much larger and it has about as many address-taken slots as places that take a slot's address (neartriage.md).
+
 ## 2. Probe addresses per build (hooks key `slots`)
 
 `c2trace.py slots` uses 18 hooks, in the order of `c2slots.ROLES`; 14.00's are `c2slots.HOOKS`, the others are
