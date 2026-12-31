@@ -1,6 +1,5 @@
-//! One function's machine code as values: tools/codeflow.py's `analyse`. Every compare, store, call and result is an
+//! One function's machine code as values. Every compare, store, call and result is an
 //! expression over the function's inputs, whatever register or frame slot holds it (docs/c2/inlinefind.md section 2).
-//! The names follow the Python: a change there has to be made here (tests/inlinefind_rs_diff.py fails otherwise).
 use crate::code::{Ins, Insns, Mem, Op};
 use crate::expr::{cc_alias, cc_swap, float_repr, Arena, Arg, Id, Key, Node, M32};
 use crate::image::Img;
@@ -56,7 +55,7 @@ impl State {
             None => self.regs.push((r, v)),
         }
     }
-    /// What the block itself says about a place: codeflow's look at slots, kills and registers.
+    /// What the block itself says about a place: a look at slots, kills and registers.
     fn local(&self, ar: &mut Arena, p: Place) -> Option<Id> {
         match p {
             Place::Slot(f) => self.slots.get(&f).copied().or_else(|| {
@@ -188,7 +187,7 @@ pub fn pool(n: usize) -> Result<rayon::ThreadPool, String> {
     rayon::ThreadPoolBuilder::new().num_threads(n).stack_size(512 << 20).build().map_err(|e| e.to_string())
 }
 
-/// codeflow.analyse. `pops`: how many bytes a callee pops, None when unknown; `data`: an object's constants
+/// The analysis of one function. `pops`: how many bytes a callee pops, None when unknown; `data`: an object's constants
 /// (Obj.data). None when `entry` is no instruction or the function has more than LIMIT.
 pub fn analyse(
     ar: &mut Arena,
@@ -1518,7 +1517,7 @@ fn sse_arith(mn: &str) -> Option<Sym> {
     })
 }
 
-/// codeflow.import_name: the import a `__imp_` symbol of an object names, as the image's import table spells it.
+/// The import a `__imp_` symbol of an object names, as the image's import table spells it.
 fn import_name(sym: &str) -> &str {
     let n = &sym[6..];
     if n.starts_with('?') {

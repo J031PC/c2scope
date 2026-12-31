@@ -2,10 +2,14 @@
 name = "inlinefind"
 version.workspace = true
 edition.workspace = true
-description = "tools/inlinefind.py's engine: machine code as values (codeflow.py), the image index, the search for inlined functions"
+description = "tools/inlinefind.py: machine code as values, the image index, the search for inlined functions"
 
 [dependencies]
+serde.workspace = true
 serde_json.workspace = true
+regex.workspace = true
+c2core.workspace = true
+opsites.workspace = true
 rayon.workspace = true
 iced-x86 = { version = "1.22", default-features = false, features = ["std", "decoder", "instr_info"] }
 hashbrown = { version = "0.17", default-features = false }

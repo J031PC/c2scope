@@ -1,6 +1,6 @@
 //! The expressions of tools/judge.py as interned nodes: equal expressions of one `Arena` have equal `Id`s.
 //!
-//! judge.py / codeflow.py                      here
+//! judge.py                                    here
 //! ("c", k)                                    Node::C
 //! ("k", "0.5")                                Node::K        a float constant, by its Python repr
 //! ("a", kind, key)                            Node::A        an atom

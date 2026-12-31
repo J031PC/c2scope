@@ -1,5 +1,6 @@
-//! Decoding: tools/codeflow.py's `decode`, `image_insns`, `Obj` and `splice` (x86 and x64). The mnemonics and operands
-//! are spelled as capstone spells them, because the analysis and the Python go by those names.
+//! Decoding (x86 and x64): the instructions of bytes, of an image's function and of an object's, and `splice`, which puts
+//! callees' instructions at their calls. The mnemonics and operands are spelled as capstone spells them: the analysis goes
+//! by those names.
 use crate::expr::{Arena, Id, Key, Node};
 use crate::image::Img;
 use crate::slim::Arch;
@@ -482,10 +483,23 @@ fn tables64(ar: &Arena, ins: &Insns) -> Vec<(usize, u32)> {
     out
 }
 
+/// An x86 or AMD64 COFF object, or one of cl's anonymous objects (/GL, /bigobj), by its first bytes (coff.is_object).
+pub fn is_object(path: &str) -> Result<bool, String> {
+    let mut b = vec![];
+    let f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, 20), &mut b).map_err(|e| format!("{path}: {e}"))?;
+    if b.len() < 20 {
+        return Ok(false);
+    }
+    let u = |o: usize| u16::from_le_bytes([b[o], b[o + 1]]);
+    let (machine, sections, optional) = (u(0), u(2), u(16));
+    Ok(matches!(machine, 0x14c | 0x8664) && optional == 0 && sections > 0 || (machine, sections) == (0, 0xffff))
+}
+
 /// A COFF object's functions, the relocated fields as symbols, and the constants they name.
 pub struct Obj {
     pub arch: Arch,
-    /// (name, section, offset, size); of functions with one name the last one's place, as in the Python dict
+    /// (name, section, offset, size); of functions with one name the last one's place
     pub fns: Vec<(Sym, usize, u32, u32)>,
     /// symbol -> the bytes of its section from it on (constants)
     pub data: HashMap<Sym, Vec<u8>>,
@@ -597,6 +611,23 @@ impl Obj {
         self.fns.iter().find(|f| f.0 == name).copied()
     }
 
+    /// (name, how often) of the symbols a function's `call` / `jmp` rel32 are relocated to, in the order of the code.
+    pub fn called(&self, name: Sym) -> Vec<(Sym, usize)> {
+        let mut out: Vec<(Sym, usize)> = vec![];
+        let Some((_n, si, off, size)) = self.function(name) else { return out };
+        let Some(sc) = self.sections.get(si) else { return out };
+        for (at, k, _) in &sc.relocs {
+            if off < *at && *at < off + size && matches!(sc.data.get(*at as usize - 1), Some(0xe8 | 0xe9)) {
+                let sym = self.names.get(k).copied().unwrap_or_else(|| Sym::new("?"));
+                match out.iter_mut().find(|x| x.0 == sym) {
+                    Some(x) => x.1 += 1,
+                    None => out.push((sym, 1)),
+                }
+            }
+        }
+        out
+    }
+
     /// The instructions of a function at 0, its relocated fields as symbols, its jump tables read.
     pub fn insns(&self, ar: &mut Arena, name: Sym) -> Option<Insns> {
         let (_n, si, off, size) = self.function(name)?;
@@ -645,7 +676,7 @@ impl Obj {
 
 /// The instructions of `name` with each direct call of a function `inlinable(sym)` replaced by that function's own
 /// (machine level: the arguments are where the call put them, the return address keeps its slot), and the names of the
-/// functions put in. Addresses of copies are offset. (The Python's defaults: depth 5, most 3000.)
+/// functions put in. Addresses of copies are offset. (The callers use depth 5, most 3000.)
 pub fn splice<'a>(
     ar: &mut Arena,
     get: &dyn Fn(Sym) -> Option<&'a Insns>,

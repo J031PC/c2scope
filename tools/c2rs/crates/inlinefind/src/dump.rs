@@ -1,5 +1,4 @@
-//! `c2scope inlinefind-dump`: what the engine computes, as text, for tests/inlinefind_rs_diff.py to hold against the
-//! Python. Not a user's command.
+//! `c2scope inlinefind-dump`: what the engine computes, as text, for tests/inlinefind_saved.py. Not a user's command.
 //!
 //!   algebra FILE      a JSON list of constructor calls -> per line: the expression, its width, its order against the
 //!                     one before
@@ -25,7 +24,6 @@ pub fn run(args: Vec<String>) -> i32 {
     let a: Vec<&str> = args.iter().map(|x| x.as_str()).collect();
     let r = match a.as_slice() {
         ["algebra", f] => algebra(f),
-        ["find", f] => crate::replay::find(f),
         ["image", image, list, rest @ ..] => {
             let every = rest.iter().position(|x| *x == "--every").and_then(|n| rest.get(n + 1)).and_then(|n| n.parse().ok());
             image_dump(image, list, every.unwrap_or(1), rest.contains(&"--ins"))

@@ -392,14 +392,24 @@ fn step(d: u32) -> String {
     }
 }
 
-/// high / medium / low (measured: docs/c2/inlinefind.md section 5).
-pub fn confidence(evidence: f64, ratio: f64, clash: bool, twin: bool) -> &'static str {
-    if clash || ratio < 0.8 || evidence < 14.0 {
-        "low"
-    } else if evidence >= 20.0 && ratio >= 0.95 && !twin {
-        "high"
-    } else {
-        "medium"
+/// How far to believe a hit (measured: docs/c2/inlinefind.md section 5).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+impl Confidence {
+    pub fn of(evidence: f64, ratio: f64, clash: bool, twin: bool) -> Confidence {
+        if clash || ratio < 0.8 || evidence < 14.0 {
+            Confidence::Low
+        } else if evidence >= 20.0 && ratio >= 0.95 && !twin {
+            Confidence::High
+        } else {
+            Confidence::Medium
+        }
     }
 }
 

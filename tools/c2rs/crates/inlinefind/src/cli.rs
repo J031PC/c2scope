@@ -1,31 +1,27 @@
-//! `c2scope inlinefind`: the engine of tools/inlinefind.py, which is the program to call (it compiles the units and
-//! prints the hits as text). Everything here comes out as JSON lines.
+//! `c2scope inlinefind`: tools/inlinefind.py, which starts it (and compiles the units of `lib`, and runs neartriage's
+//! alignment for `leads`). The usage is HELP.
 //!
-//!   index --image EXE --functions LIST
-//!   lib OBJ.. | @LIST --out FILE [--max-size N]
-//!   scan --image EXE --functions LIST [--lib FILE ..] [--names FILE ..] [--va VA[:SIZE] .. | --vas FILE]
-//!        [--draft OBJ --func F | --drafts JSONL] [--df] [--out FILE] [--jobs N] [--max-size N] [--no-image-helpers]
-//!        [--min-evidence BITS] [--min-ratio R] [--only TEXT]
-//!
-//! A line of --drafts: {va, obj, func, ob0, unit}: the draft's object, its function, the unit's /Ob0 object (whose calls are what
-//! the source calls) and its source; {va, unit, error} for a draft that does not compile.
-//! A line of `scan`: {va, name, size, limited, cut_short, hits: [..], not_compared: why the draft was not}; the last line:
-//! {searched, generic, missing_units, not_compared: [{va, unit, why}]}. Exit status 3 when one of these lists is not empty,
-//! unless --allow-missing.
+//! A line of --drafts: {va, obj, func, ob0, unit}: the draft's object (or /FAsc listing), its function, the unit's /Ob0
+//! object (whose calls are what the source calls) and its source; {va, unit, error} for a draft that does not compile.
+//! A line of `scan`: {va, name, size, blocks, limited, cut_short, hits: [..], not_compared: why the draft was not}; the
+//! last line: {searched, generic, missing_units, not_compared: [{va, unit, why}]} (crates/inlinefind/src/out.rs). Exit
+//! status 3 when one of these lists is not empty, unless --allow-missing.
 use crate::candidates::{make, Collector, Raw};
-use crate::code::{Obj, Op};
+use crate::code::{is_object, Obj, Op};
 use crate::expr::{Arena, Key, Node};
 use crate::flow::{analyse, pool, Callee};
 use crate::image::Img;
 use crate::index::{features, Index};
 use crate::library::{self, Entry, Library};
+use crate::listing;
 use crate::pattern::{Alias, Names, Source};
-use crate::report::{confidence, missing, Caller};
+use crate::out::{self, CopyKind, DraftOf, Line, Skipped, Totals};
+use crate::report::{missing, Caller, Confidence};
 use crate::search::{round_to, Candidates, Hit, Image, Limits, Matcher, Stopped, Target, WORK_EACH};
-use crate::slim::{Event, Slim};
+use crate::slim::{Arch, Event, Slim};
 use crate::sym::{s, Sym};
+use crate::text;
 use rayon::prelude::*;
-use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
@@ -40,7 +36,21 @@ impl Image for Img {
     }
 }
 
-#[derive(Default)]
+const HELP: &str = "which small known functions are inlined in a function of an original binary, and where (docs/c2/inlinefind.md)
+
+usage: inlinefind.py --image EXE --functions LIST --va VA [--size N] [--lib LIB ..] [--draft OBJ|ASM --func F] [--json]
+       inlinefind.py lib UNIT.cpp|UNIT.obj .. --out LIB [--jobs N] -- FLAGS       the project's own inline functions
+       inlinefind.py scan --image EXE --functions LIST [--lib LIB ..] [--vas FILE] [--drafts FILE] [--df] --out HITS.jsonl
+       inlinefind.py leads HITS.jsonl --out LEADS.md [--against OLD.jsonl] [--title TEXT] [--note TEXT ..]
+                           [--image EXE --drafts FILE [--source DIR]]           a scan with --drafts as a list to read
+       inlinefind.py expanded --image EXE --functions LIST --drafts FILE --out FILE   helpers the original calls, the draft expands
+       inlinefind.py index --image EXE --functions LIST                           (made on the first use, cached)
+
+options of find and scan: --names FILE (`VA NAME` lines), --max-size BYTES (300), --no-image-helpers, --min-evidence BITS
+(14), --min-ratio R (0.95), --only TEXT, --skip TEXT (no LIB function whose name starts so), --jobs N, --allow-missing
+(--c2 BUILD picks the compiler `lib` uses)";
+
+#[derive(Default, Clone)]
 struct Opts {
     image: String,
     functions: String,
@@ -48,26 +58,39 @@ struct Opts {
     names: Vec<String>,
     vas: Vec<String>,
     vas_file: Option<String>,
-    draft: Option<(String, String)>,
+    size: Option<u32>,
+    draft: Option<String>,
+    func: Option<String>,
     drafts: Option<String>,
     df: bool,
+    json: bool,
     out: Option<String>,
     jobs: usize,
     max_size: u32,
     no_image: bool,
     lim: Limits,
     only: Option<String>,
+    skip: Option<String>,
     cache: Option<String>,
     missing: Vec<String>,
     allow_missing: bool,
+    against: Option<String>,
+    title: Option<String>,
+    notes: Vec<String>,
+    diffs: Option<String>,
+    source: Option<String>,
     rest: Vec<String>,
 }
 
 fn options(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts { max_size: 300, ..Opts::default() };
-    let mut it = args.iter();
+    let split = |a: &String| match a.split_once('=') {
+        Some((k, v)) if k.starts_with("--") => vec![k.to_string(), v.to_string()],
+        _ => vec![a.clone()],
+    };
+    let mut it = args.iter().flat_map(split);
     while let Some(a) = it.next() {
-        let mut v = || it.next().cloned().ok_or(format!("{a} wants a value"));
+        let mut v = || it.next().ok_or(format!("{a} wants a value"));
         let num = |t: String| t.parse::<f64>().map_err(|_| format!("{a}: {t} is not a number"));
         match a.as_str() {
             "--image" => o.image = v()?,
@@ -76,10 +99,16 @@ fn options(args: &[String]) -> Result<Opts, String> {
             "--names" => o.names.push(v()?),
             "--va" => o.vas.push(v()?),
             "--vas" => o.vas_file = Some(v()?),
-            "--draft" => o.draft = Some((v()?, o.draft.map_or(String::new(), |d| d.1))),
-            "--func" => o.draft = Some((o.draft.map_or(String::new(), |d| d.0), v()?)),
+            "--size" => {
+                let t = v()?;
+                let n = t.strip_prefix("0x").map_or_else(|| t.parse().ok(), |h| u32::from_str_radix(h, 16).ok());
+                o.size = Some(n.ok_or_else(|| format!("{a}: {t} is not a number"))?);
+            }
+            "--draft" => o.draft = Some(v()?),
+            "--func" => o.func = Some(v()?),
             "--drafts" => o.drafts = Some(v()?),
             "--df" => o.df = true,
+            "--json" => o.json = true,
             "--out" => o.out = Some(v()?),
             "--jobs" => o.jobs = num(v()?)? as usize,
             "--max-size" => o.max_size = num(v()?)? as u32,
@@ -87,9 +116,15 @@ fn options(args: &[String]) -> Result<Opts, String> {
             "--min-evidence" => o.lim.evidence = num(v()?)?,
             "--min-ratio" => o.lim.ratio = num(v()?)?,
             "--only" => o.only = Some(v()?),
+            "--skip" => o.skip = Some(v()?),
             "--cache" => o.cache = Some(v()?),
             "--missing" => o.missing.push(v()?),
             "--allow-missing" => o.allow_missing = true,
+            "--against" => o.against = Some(v()?),
+            "--title" => o.title = Some(v()?),
+            "--note" => o.notes.push(v()?),
+            "--diffs" => o.diffs = Some(v()?),
+            "--source" => o.source = Some(v()?),
             t if t.starts_with("--") => return Err(format!("unknown option {t}")),
             t => o.rest.push(t.to_string()),
         }
@@ -98,22 +133,31 @@ fn options(args: &[String]) -> Result<Opts, String> {
 }
 
 pub fn run(args: Vec<String>) -> i32 {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{HELP}");
+        return 0;
+    }
     let (cmd, rest) = match args.split_first() {
-        Some((c, r)) => (c.as_str(), r),
-        None => ("", &[][..]),
+        Some((c, r)) if matches!(c.as_str(), "index" | "lib" | "scan" | "find" | "leads" | "expanded") => (c.as_str(), r),
+        _ => ("find", &args[..]),
     };
     let r = options(rest).and_then(|o| {
         let p = pool(o.jobs)?;
         p.install(|| match cmd {
-            "index" => index(&o).map(|ix| println!("{}: {} functions", ix.path.display(), ix.len())).map(|_| true),
+            "index" => index(&o).map(|ix| println!("{}: {} functions", ix.path.display(), ix.len())).map(|_| 0),
             "lib" => lib(&o),
             "scan" => scan(&o),
-            _ => Err("usage: c2scope inlinefind index|lib|scan .. (tools/inlinefind.py --help)".into()),
+            "leads" => leads(&o),
+            "expanded" => {
+                let out = o.out.as_deref().ok_or("expanded wants --out FILE")?;
+                let drafts = o.drafts.as_deref().ok_or("expanded wants --drafts FILE")?;
+                crate::expanded::run(&o.image, &o.functions, drafts, out)
+            }
+            _ => find(&o),
         })
     });
     match r {
-        Ok(true) => 0,
-        Ok(false) => INCOMPLETE,
+        Ok(code) => code,
         Err(e) => {
             eprintln!("inlinefind: {e}");
             2
@@ -121,34 +165,57 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 }
 
+fn leads(o: &Opts) -> Result<i32, String> {
+    let [scan] = &o.rest[..] else { return Err("leads wants one HITS.jsonl".into()) };
+    if o.source.is_some() && o.drafts.is_none() {
+        return Err("--source needs --drafts".into());
+    }
+    if !o.image.is_empty() && o.drafts.is_some() && o.diffs.is_none() {
+        return Err("leads --image --drafts: run it through tools/inlinefind.py, which aligns the drafts (--diffs)".into());
+    }
+    crate::leads::run(&crate::leads::Options {
+        scan: scan.clone(),
+        out: o.out.clone().ok_or("leads wants --out FILE")?,
+        against: o.against.clone(),
+        title: o.title.clone(),
+        notes: o.notes.clone(),
+        drafts: o.drafts.clone(),
+        diffs: o.diffs.clone(),
+        source: o.source.clone(),
+    })
+}
+
 fn index(o: &Opts) -> Result<Index, String> {
     if o.image.is_empty() || o.functions.is_empty() {
         return Err("--image and --functions are needed".into());
     }
-    let dir = o.cache.clone().unwrap_or("work/inlinefind".into());
-    Index::open(&o.image, &o.functions, &PathBuf::from(dir), false)
+    let dir = o.cache.clone().map_or_else(|| c2core::repo_root().unwrap_or_default().join("work/inlinefind"), PathBuf::from);
+    Index::open(&o.image, &o.functions, &dir, false)
 }
 
 /// The exit status of a run that left something out (and was not told to).
 const INCOMPLETE: i32 = 3;
 
 /// Every unit and row left out, on stderr. Is the run complete, or was it allowed not to be?
-fn told(o: &Opts, units: &[String], rows: &[Value]) -> bool {
+fn told(o: &Opts, units: &[String], rows: &[Skipped]) -> i32 {
     for u in units {
         eprintln!("inlinefind: not in the library, it did not compile: {u}");
     }
     for r in rows {
-        let t = |k: &str| r[k].as_str().unwrap_or("").to_string();
-        eprintln!("inlinefind: {} not compared with its draft: {} {}", t("va"), t("why"), t("unit"));
+        eprintln!("inlinefind: {} not compared with its draft: {} {}", r.va, r.why, r.unit);
     }
     if !units.is_empty() || !rows.is_empty() {
         let end = if o.allow_missing { "" } else { " (--allow-missing accepts this)" };
         eprintln!("inlinefind: INCOMPLETE: {} units missing, {} rows not compared{end}", units.len(), rows.len());
     }
-    o.allow_missing || units.is_empty() && rows.is_empty()
+    if o.allow_missing || units.is_empty() && rows.is_empty() {
+        0
+    } else {
+        INCOMPLETE
+    }
 }
 
-fn lib(o: &Opts) -> Result<bool, String> {
+fn lib(o: &Opts) -> Result<i32, String> {
     let out = o.out.as_ref().ok_or("lib wants --out FILE")?;
     let mut objs = vec![];
     for x in &o.rest {
@@ -300,16 +367,6 @@ struct Unit {
     unit: HashSet<Sym>,
 }
 
-/// One line of --drafts.
-#[derive(Clone, Default)]
-struct DraftOf {
-    obj: String,
-    func: String,
-    ob0: String,
-    unit: String,
-    error: String,
-}
-
 /// `calls`: every function that `func` calls in an /Ob0 object, directly or through one with a body there.
 fn source_of(ar: &mut Arena, path: &str, func: Sym) -> Result<Unit, String> {
     let o = Obj::open(path)?;
@@ -351,26 +408,27 @@ fn pick_name(names: &[Sym], func: &str) -> Result<Sym, String> {
     }
 }
 
-fn load_draft(ar: &mut Arena, d: &DraftOf) -> Result<Draft, String> {
-    let (path, func) = (d.obj.as_str(), d.func.as_str());
-    if !d.error.is_empty() {
-        return Err(d.error.clone());
+/// The draft of a line of --drafts: an object's function, or a /FAsc listing's (of the image's machine).
+fn load_draft(ar: &mut Arena, d: &DraftOf, arch: Arch) -> Result<Draft, String> {
+    let set = |t: &Option<String>| t.clone().filter(|t| !t.is_empty());
+    if let Some(e) = set(&d.error) {
+        return Err(e);
     }
-    if path.ends_with(".slim.json") {
-        // a listing, read by inlinefind.py
-        let t = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        let v: Value = serde_json::from_str(&t).map_err(|e| format!("{path}: {e}"))?;
-        let slim = crate::replay::slim(ar, &v["slim"]).ok_or_else(|| format!("{path}: not a draft"))?;
-        let calls = v["calls"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(Sym::new).collect();
-        return Ok(Draft { name: None, slim, calls, source: None });
-    }
-    let o = Obj::open(path)?;
-    let names: Vec<Sym> = o.fns.iter().map(|f| f.0).collect();
-    let n = pick_name(&names, func)?;
+    let path = set(&d.obj).ok_or("no object")?;
+    let (path, func) = (path.as_str(), d.func.as_deref().unwrap_or(""));
     let bad = || format!("{path}: {func} could not be analysed");
-    let ins = o.insns(ar, n).ok_or_else(bad)?;
+    let (n, ins, arch, data) = if is_object(path)? {
+        let o = Obj::open(path)?;
+        let names: Vec<Sym> = o.fns.iter().map(|f| f.0).collect();
+        let n = pick_name(&names, func)?;
+        let ins = o.insns(ar, n).ok_or_else(bad)?;
+        (n, ins, o.arch, o.data)
+    } else {
+        let (ins, n) = listing::insns(ar, path, func, arch)?;
+        (n, ins, arch, HashMap::new())
+    };
     let entry = ins.iter().next().map(|i| i.addr).ok_or_else(bad)?;
-    let f = analyse(ar, &ins, entry, o.arch, None, &|_: Callee| None, &o.data).ok_or_else(bad)?;
+    let f = analyse(ar, &ins, entry, arch, None, &|_: Callee| None, &data).ok_or_else(bad)?;
     let calls = f
         .blocks
         .iter()
@@ -383,7 +441,10 @@ fn load_draft(ar: &mut Arena, d: &DraftOf) -> Result<Draft, String> {
             _ => None,
         })
         .collect();
-    let source = if d.ob0.is_empty() { None } else { Some(source_of(ar, &d.ob0, n)?) };
+    let source = match set(&d.ob0) {
+        Some(ob0) => Some(source_of(ar, &ob0, n)?),
+        None => None,
+    };
     Ok(Draft { name: Some(n), slim: f.slim(ins.len() as u32), calls, source })
 }
 
@@ -411,7 +472,8 @@ struct Job {
     draft: Option<DraftOf>,
 }
 
-fn scan(o: &Opts) -> Result<bool, String> {
+/// Every function asked for, each given to `sink` in order; the last line.
+fn search(o: &Opts, sink: &mut dyn FnMut(Line) -> Result<(), String>) -> Result<Totals, String> {
     let t0 = std::time::Instant::now();
     let ix = index(o)?;
     let known = read_names(&o.names)?;
@@ -459,7 +521,7 @@ fn scan(o: &Opts) -> Result<bool, String> {
         }
     };
     for l in &o.libs {
-        let own = |n: Sym, size: u32| fits(size) && !skipped(n.as_str());
+        let own = |n: Sym, size: u32| fits(size) && !skipped(n.as_str()) && !o.skip.as_ref().is_some_and(|p| n.as_str().starts_with(p.as_str()));
         if l.to_lowercase().ends_with(".obj") || l.to_lowercase().ends_with(".o") {
             let mut a = Arena::new();
             let l = library::make(&mut a, std::slice::from_ref(l), o.max_size);
@@ -510,26 +572,85 @@ fn scan(o: &Opts) -> Result<bool, String> {
         counted: Mutex::default(),
     };
     let jobs = jobs(o, &ix)?;
-    let mut out: Box<dyn Write> = match &o.out {
-        Some(f) if f != "-" => Box::new(std::io::BufWriter::new(std::fs::File::create(f).map_err(|e| format!("{f}: {e}"))?)),
-        _ => Box::new(std::io::stdout().lock()),
-    };
-    let mut skipped = vec![];
+    let mut not_compared = vec![];
     for part in jobs.chunks(256) {
-        let lines: Vec<Value> =
+        let lines: Vec<Line> =
             part.par_iter().with_max_len(1).map_init(|| Arena::over(sh.base.clone()), |ar, j| one(&sh, ar, j)).collect();
-        for (l, j) in lines.iter().zip(part) {
-            let why = l.get("error").or(l.get("not_compared")).and_then(|x| x.as_str());
-            if let Some(why) = why {
-                skipped.push(json!({"va": l["va"], "unit": j.draft.as_ref().map_or("", |d| &d.unit), "why": why}));
+        for (l, j) in lines.into_iter().zip(part) {
+            let why = match &l {
+                Line::Failed { va, error } => Some((va, error)),
+                Line::Row(r) => r.not_compared.as_ref().map(|e| (&r.va, e)),
+                Line::Totals(_) => None,
+            };
+            if let Some((va, why)) = why {
+                let unit = j.draft.as_ref().and_then(|d| d.unit.clone()).unwrap_or_default();
+                not_compared.push(Skipped { va: va.clone(), unit, why: why.clone() });
             }
-            writeln!(out, "{l}").map_err(|e| e.to_string())?;
+            sink(l)?;
         }
     }
-    let last = json!({"searched": seen - generic, "generic": generic, "missing_units": units, "not_compared": skipped});
-    writeln!(out, "{last}").map_err(|e| e.to_string())?;
+    Ok(Totals { searched: seen - generic, generic, missing_units: units, not_compared })
+}
+
+fn json(l: &Line) -> Result<String, String> {
+    serde_json::to_string(l).map_err(|e| e.to_string())
+}
+
+fn scan(o: &Opts) -> Result<i32, String> {
+    let path = o.out.as_deref().ok_or("scan wants --out FILE")?;
+    let mut out: Box<dyn Write> = match path {
+        "-" => Box::new(std::io::stdout().lock()),
+        f => Box::new(std::io::BufWriter::new(std::fs::File::create(f).map_err(|e| format!("{f}: {e}"))?)),
+    };
+    let (mut functions, mut hits) = (0, 0);
+    let totals = search(o, &mut |l| {
+        functions += 1;
+        if let Line::Row(r) = &l {
+            hits += r.hits.len();
+        }
+        writeln!(out, "{}", json(&l)?).map_err(|e| e.to_string())
+    })?;
+    let code = told(o, &totals.missing_units, &totals.not_compared);
+    let (searched, generic) = (totals.searched, totals.generic);
+    writeln!(out, "{}", json(&Line::Totals(totals))?).map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())?;
-    Ok(told(o, &units, &skipped))
+    if path != "-" {
+        println!("{path}: {hits} hits in {functions} functions; {searched} candidates searched, {generic} too generic");
+    }
+    Ok(code)
+}
+
+fn find(o: &Opts) -> Result<i32, String> {
+    let [va] = &o.vas[..] else { return Err("--va VA is needed (or a command: scan, lib, leads, expanded, index)".into()) };
+    if let Some(d) = &o.draft {
+        if !is_object(d)? && o.func.is_none() {
+            eprintln!("inlinefind: --draft LISTING needs --func");
+            return Ok(1);
+        }
+    }
+    let mut line = None;
+    let counted = Opts { df: true, ..o.clone() };
+    let totals = search(&counted, &mut |l| {
+        line = Some(l);
+        Ok(())
+    })?;
+    let row = match line {
+        Some(Line::Row(r)) => r,
+        Some(Line::Failed { error, .. }) => {
+            eprintln!("inlinefind: {error}");
+            return Ok(1);
+        }
+        _ => return Err(format!("{va}: not searched")),
+    };
+    // units missing from the library are named; `lib` has failed for them
+    let code = told(o, &totals.missing_units, &totals.not_compared);
+    let code = if row.not_compared.is_some() { code } else { 0 };
+    if o.json {
+        println!("{}", serde_json::to_string(&row).map_err(|e| e.to_string())?);
+    } else {
+        print!("{}", text::show(&row, hex(&row.va)?, &totals, undecorate));
+    }
+    Ok(code)
 }
 
 /// Functions no source calls by name: deleting destructors, dynamic initialisers, the entry points.
@@ -563,16 +684,14 @@ fn jobs(o: &Opts, ix: &Index) -> Result<Vec<Job>, String> {
     } else if vas.is_empty() {
         vas = ix.rows.iter().map(|r| (r.va, None)).collect();
     }
+    if let Some(size) = o.size {
+        vas.iter_mut().for_each(|v| v.1 = Some(size));
+    }
     let mut drafts: HashMap<u32, DraftOf> = HashMap::new();
     if let Some(f) = &o.drafts {
-        for l in std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?.lines() {
-            let v: Value = serde_json::from_str(l).map_err(|e| format!("{f}: {e}"))?;
-            let t = |k: &str| v[k].as_str().unwrap_or("").to_string();
-            let mut d = DraftOf { obj: t("obj"), func: t("func"), ob0: t("ob0"), unit: t("unit"), error: t("error") };
-            if d.obj.is_empty() && d.error.is_empty() {
-                d.error = "no object".into();
-            }
-            drafts.insert(hex(&t("va"))?, d);
+        for l in std::fs::read_to_string(f).map_err(|e| format!("{f}: {e}"))?.lines().filter(|l| !l.trim().is_empty()) {
+            let d: DraftOf = serde_json::from_str(l).map_err(|e| format!("{f}: {e}"))?;
+            drafts.insert(hex(&d.va)?, d);
         }
     }
     let mut out = vec![];
@@ -580,30 +699,30 @@ fn jobs(o: &Opts, ix: &Index) -> Result<Vec<Job>, String> {
         let row = ix.by_va.get(&va).map(|n| &ix.rows[*n]);
         let Some(size) = size.or(row.map(|r| r.size)) else {
             if o.vas_file.is_none() {
-                return Err(format!("{va:x} is not in --functions: give its size, VA:SIZE"));
+                return Err(format!("{va:x} is not in --functions: give its size, --size N or VA:SIZE"));
             }
             continue;
         };
         let name = row.map_or(String::new(), |r| r.name.clone());
-        let one = |(p, f): (String, String)| DraftOf { obj: p, func: if f.is_empty() { name.clone() } else { f }, ..DraftOf::default() };
-        let none = || o.drafts.is_some().then(|| DraftOf { error: "no draft given".into(), ..DraftOf::default() });
-        let draft = o.draft.clone().map(one).or(drafts.remove(&va)).or_else(none);
+        let one = |p: &String| DraftOf { obj: Some(p.clone()), func: Some(o.func.clone().unwrap_or(name.clone())), ..DraftOf::default() };
+        let none = || o.drafts.is_some().then(|| DraftOf { error: Some("no draft given".into()), ..DraftOf::default() });
+        let draft = o.draft.as_ref().map(one).or_else(|| drafts.remove(&va)).or_else(none);
         out.push(Job { va, size, name, draft });
     }
     Ok(out)
 }
 
-fn one(sh: &Shared, ar: &mut Arena, j: &Job) -> Value {
+fn one(sh: &Shared, ar: &mut Arena, j: &Job) -> Line {
     ar.reset();
     let va = format!("{:08x}", j.va);
     let mut m = Matcher::new(&sh.ix.tables.stats, Some(&sh.ix.img), &sh.names, &sh.data);
-    let (draft, not) = match j.draft.as_ref().map(|d| load_draft(ar, d)) {
+    let (draft, not) = match j.draft.as_ref().map(|d| load_draft(ar, d, sh.ix.img.arch)) {
         Some(Err(e)) => (None, Some(e)),
         Some(Ok(d)) => (Some(d), None),
         None => (None, None),
     };
     let (ins, f) = sh.ix.analyse(ar, j.va, j.size);
-    let Some(mut f) = f else { return json!({"va": va, "error": "could not be analysed"}) };
+    let Some(mut f) = f else { return Line::Failed { va, error: "could not be analysed".into() } };
     let slim = f.slim(j.size);
     let feats: HashSet<_> = slim.blocks.iter().flat_map(|b| features(ar, &b.events, &b.vals, &b.term)).collect();
     // a function the list has no name for has its draft's: it is no candidate for itself
@@ -613,13 +732,12 @@ fn one(sh: &Shared, ar: &mut Arena, j: &Job) -> Value {
     let (hits, stop) = sh.cand.find(ar, &mut m, &mut t, &feats, Some(j.va), name, sh.only.as_ref(), &sh.lim, |ar, w| c.result(ar, w).1);
     let state = draft.as_ref().map(|d| draft_state(sh, ar, &hits, d)).unwrap_or_default();
     let source = draft.as_ref().and_then(|d| d.source.as_ref());
-    let rows: Vec<Value> = hits.iter().map(|x| describe(sh, ar, &mut c, x, state.get(&x.h), draft.as_ref().zip(source))).collect();
+    let rows: Vec<out::Hit> = hits.iter().map(|x| describe(sh, ar, &mut c, x, state.get(&x.h), draft.as_ref().zip(source))).collect();
     let Stopped { limited, cut_short } = stop;
-    let mut r = json!({"va": va, "name": name.map_or("", |n| n.as_str()), "size": j.size, "blocks": slim.blocks.len(), "limited": limited.map(|x| [x.0, x.1]), "cut_short": cut_short, "hits": rows});
-    if let Some(e) = not {
-        r["not_compared"] = json!(e);
-    }
-    r
+    let limited = limited.map(|x| (x.0 as usize, x.1 as usize));
+    let name = name.map_or(String::new(), |n| n.as_str().to_string());
+    let (size, blocks) = (j.size, slim.blocks.len());
+    Line::Row(Box::new(out::Row { va, name, size, blocks, limited, cut_short: cut_short as u32, hits: rows, not_compared: not }))
 }
 
 fn others<'a>(sh: &'a Shared, x: &'a Hit) -> impl Iterator<Item = Alias> + 'a {
@@ -633,56 +751,58 @@ fn others<'a>(sh: &'a Shared, x: &'a Hit) -> impl Iterator<Item = Alias> + 'a {
 
 type DraftHas = (usize, usize, String);
 
-fn describe(sh: &Shared, ar: &mut Arena, c: &mut Caller, x: &Hit, draft: Option<&DraftHas>, own: Option<(&Draft, &Unit)>) -> Value {
+fn describe(sh: &Shared, ar: &mut Arena, c: &mut Caller, x: &Hit, draft: Option<&DraftHas>, own: Option<(&Draft, &Unit)>) -> out::Hit {
     let h = &sh.cand.list[x.h];
     let (result, clash) = c.result(ar, &x.w);
     let ranges = c.ranges(ar, &x.w);
     let twin = c.twin(&ranges);
-    let mut also: Vec<Value> = vec![];
+    let mut also = vec![];
     for a in others(sh, x) {
-        let v = json!([a.name.as_str(), a.va, a.src.name()]);
+        let v = (a.name.as_str().to_string(), a.va, a.src);
         if !also.contains(&v) {
             also.push(v);
         }
     }
-    let mut r = json!({
-        "helper": h.name.as_str(),
-        "va": h.va,
-        "size": h.size,
-        "source": h.src.name(),
-        "kind": if x.second { "second copy" } else { "first" },
-        "ranges": ranges.iter().map(|r| [r.0, r.1]).collect::<Vec<_>>(),
-        "args": c.args(ar, &x.w),
-        "result": result,
-        "bits": round_to(x.w.bits, 1),
-        "evidence": round_to(x.evidence, 1),
-        "ratio": round_to(x.w.ratio, 3),
-        "missing": missing(h, x),
-        "folded": x.w.folded.len(),
-        "confidence": confidence(x.evidence, x.w.ratio, clash, twin),
-        "twin": twin,
-        "also": also,
-        "spliced": h.spliced.iter().map(|n| n.as_str()).collect::<Vec<_>>(),
-    });
-    if sh.df {
-        r["others"] = json!(count(sh, x.h));
-    }
-    if let Some((inlined, calls, text)) = draft {
-        r["draft_inlined"] = json!(inlined);
-        r["draft_calls"] = json!(calls);
-        r["draft"] = json!(text);
-    }
+    let evidence = round_to(x.evidence, 1);
+    let mut r = out::Hit {
+        helper: h.name.as_str().to_string(),
+        va: h.va,
+        size: h.size,
+        source: h.src,
+        kind: if x.second { CopyKind::Second } else { CopyKind::First },
+        ranges,
+        args: c.args(ar, &x.w),
+        result,
+        bits: round_to(x.w.bits, 1),
+        evidence,
+        ratio: round_to(x.w.ratio, 3),
+        missing: missing(h, x),
+        folded: x.w.folded.len(),
+        confidence: Confidence::of(x.evidence, x.w.ratio, clash, twin),
+        twin,
+        also,
+        spliced: h.spliced.iter().map(|n| n.as_str().to_string()).collect(),
+        others: sh.df.then(|| count(sh, x.h)),
+        draft_inlined: draft.map(|d| d.0),
+        draft_calls: draft.map(|d| d.1),
+        draft: draft.map(|d| d.2.clone()),
+        source_has: None,
+        source_twin: None,
+        twin_calls: None,
+        original_calls: None,
+        shown: String::new(),
+    };
     let mut names: Vec<Sym> = std::iter::once(h.name).chain(others(sh, x).map(|a| a.name)).collect();
     if let Some((d, s)) = own {
         let has = names.iter().any(|n| s.calls.contains(n));
-        r["source_has"] = json!(has);
+        r.source_has = Some(has);
         let mut vas: HashSet<u32> = h.va.into_iter().chain(others(sh, x).filter_map(|a| a.va)).collect();
-        if !has && r["confidence"] == "high" {
+        if !has && r.confidence == Confidence::High {
             let twin = source_twin(sh, ar, c.slim, x, s, &names);
             if let Some((t, va)) = twin {
                 let n = d.calls.iter().filter(|c| **c == t || va.is_some() && sh.names.get(c).copied() == va).count();
-                r["source_twin"] = json!(t.as_str());
-                r["twin_calls"] = json!(n);
+                r.source_twin = Some(t.as_str().to_string());
+                r.twin_calls = Some(n);
                 names.insert(0, t);
                 vas.extend(va); // (the linker folds equal code: a call of any of these may be this one)
             }
@@ -691,9 +811,9 @@ fn describe(sh: &Shared, ar: &mut Arena, c: &mut Caller, x: &Hit, draft: Option<
             Event::Call { target, .. } => ar.as_c(*target).is_some_and(|t| vas.contains(&t)),
             _ => false,
         });
-        r["original_calls"] = json!(calls.count());
+        r.original_calls = Some(calls.count());
     }
-    r["shown"] = json!(shown_name(&names, own.map(|x| x.1)).as_str());
+    r.shown = shown_name(&names, own.map(|x| x.1)).as_str().to_string();
     r
 }
 
@@ -839,6 +959,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn families() {
+        let got = ["?push_back@?$vector@PAUa@@V?$x@H@@@std@@QAEXXZ", "??$copy@PAH@std@@YAXXZ", "??0?$vector@H@std@@QAE@XZ", "?f@C@@QAEXXZ"].map(family);
+        assert_eq!(got, [Some("?push_back@?$vector"), Some("??$copy"), Some("??0?$vector"), None]);
+    }
+
+    #[test]
     fn names() {
         for (n, want) in [
             ("?f@C@ns@@QAEHXZ", "ns::C::f"),
@@ -859,8 +985,8 @@ mod tests {
 
     #[test]
     fn options_and_addresses() {
-        let o = options(&["--va", "0x4b3910:688", "--func", "f", "--draft", "a.obj"].map(String::from)).unwrap();
-        assert_eq!((o.vas, o.draft), (vec!["0x4b3910:688".to_string()], Some(("a.obj".into(), "f".into()))));
+        let o = options(&["--va=0x4b3910:688", "--func", "f", "--draft", "a.obj"].map(String::from)).unwrap();
+        assert_eq!((o.vas, o.draft, o.func), (vec!["0x4b3910:688".to_string()], Some("a.obj".into()), Some("f".into())));
         assert!(options(&["--nope".to_string()]).is_err());
         assert_eq!((hex("0x4b3910").unwrap(), hex("14001f0c0").unwrap()), (0x4b3910, 0x4001f0c0));
     }
