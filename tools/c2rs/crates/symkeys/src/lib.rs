@@ -8,6 +8,7 @@
 pub mod cmd;
 pub mod engine;
 pub mod model;
+pub mod parse;
 pub mod show;
 pub mod text;
 
@@ -130,6 +131,9 @@ fn quiet_pipe() {
 
 pub fn run(argv: Vec<String>) -> i32 {
     quiet_pipe();
+    if argv.first().map(|x| x.as_str()) == Some("parse") {
+        return parse::run(&argv[1..]);
+    }
     let a = parse_args(argv);
     if !matches!(a.cmd.as_str(), "keys" | "whatif" | "levers" | "compare" | "sites" | "events" | "tmps") {
         eprintln!("c2scope symkeys: {} is not ported (run tools/symkeys.py)", a.cmd);

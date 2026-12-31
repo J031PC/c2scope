@@ -30,14 +30,30 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
 
 - `tools/symkeys.py keys (--imm) | sites | events | tmps | whatif | levers | compare` run `c2scope symkeys` with the parsed arguments when the binary
   exists (a traced source is exported to a temporary file first; stdin and stdout are inherited, so
-  `whatif --batch -` stays a persistent process that ends each answer with `## end`). `export`, the trace parser and
-  `name:` edits are Python only.
+  `whatif --batch -` stays a persistent process that ends each answer with `## end`). The trace parser runs in the
+  binary too: `symkeys.parse()` hands the log and the build's parameters (hook roles, the image's function table,
+  the build table's `symkeys_*` keys) to `c2scope symkeys parse CFG.json` (crates/symkeys/src/parse.rs) and reads the
+  export records back; `parse_py` is the same in Python (the fallback and the reference:
+  tests/symkeys_parse_diff.py compares the two on saved logs of ten builds, whole and per `--func`). `name:` edits
+  are Python only.
 - `tools/opsites.py` (`symkeys.py sites | levers --asm-vs`, c2force's swap derive): `opsites.analyse()` hands the
   function's export record, its bundle (listing, final / codegen / lowered IL) and the original's rows to
   `c2scope opsites -` (crates/opsites: a value graph over both listings, one typed record per site kind) and reads
   the records, `--site` specs, tally and report back; `analyse_py` is the same in Python (the fallback, and the
   reference: tests/opsites_rs_diff.py compares records with their value ids, specs, tally and report text on saved
   bundles of cl 13.10, 14.00, 15.00 and 17.00 x64; tests/run_tests.py runs it in `symkeys17_rs_tests`).
+- `tools/c2force.py`: the analyses that need no compile run in crates/c2force, in the Python process through the
+  extension module (`c2scope_py.c2force(cmd, text)`; no process per question) or as `c2scope c2force CMD IN|-`; the
+  compiles, searches and reports stay in Python. `review`: the return-value and the register-argument review of a
+  forced compile (review.rs). `log`: every `# c2force` line of a trace log in one pass, all eleven tables
+  (`force_log` .. `scratch_log`; log.rs), once per log. `frame`: the slot, colour and colour-membership derives from
+  a slots snapshot and the original's offsets (frame.rs). `regs`: what the derive reads off a regs report (rows of a
+  name, the DLL's ordinals, a prio line's number, the holder of a register, fpreg candidates; regs.rs). `sched`: the
+  order derive's chain arithmetic (sched.rs). `flow`: the flow derive's candidates (flow.rs). `text`: directive lines,
+  a --target's limits, the inline derive's call census (text.rs). The swap
+  derive's lines come with the opsites answer (`swaps`, `swap_counts`). The Python code is kept under `*_py` names
+  (the fallback and the reference): tests/c2force_rs_diff.py compares both on saved cases and their variants
+  (`--asm` on any listings, `--logs` on any logs; `C2FORCE_RS_RECORD=FILE` records a run's questions).
 - `tools/x64metrics.py` loads `target/release/libc2scope_py.{dylib,so}` (`c2scope_py.dll`) for `lev` and the
   difflib opcodes `metrics()` uses; sequences that are not lists of str take the Python code.
 - `tools/c2slots.py what` runs `c2scope slots what`; c2slots.search() (the `search` command and `--search`) runs

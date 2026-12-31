@@ -7085,6 +7085,19 @@ def symkeys17_rs_tests():
     m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
     check("opsites: c2scope opsites gives opsites.py's records, specs, tally and report (saved bundles: 13.10, 14.00, "
           "15.00 x86, 17.00 x64)", (m.group(1) == m.group(2) and int(m.group(2)) > 150) if m else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "symkeys_parse_diff.py")], capture_output=True, text=True,
+                       cwd=HERE)
+    m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
+    if m and m.group(2) == "0":
+        skip("symkeys: c2scope symkeys parse reads a trace log as symkeys.py's parser does", "no saved log of this build")
+    else:
+        check("symkeys: c2scope symkeys parse reads a trace log as symkeys.py's parser does (a saved log of this build, "
+              "whole and per function)", (m.group(1) == m.group(2)) if m else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "c2force_rs_diff.py")], capture_output=True, text=True,
+                       cwd=HERE)
+    m = re.search(r"^c2force_rs_diff: (\d+) of (\d+) the same", r.stdout, re.M)
+    check("c2force: the Rust engine answers as c2force.py's Python code (reviews, log tables, frame and regs derives, "
+          "order chains, flow candidates, text helpers: saved cases, their variants and generated ones)", (m.group(1) == m.group(2) and int(m.group(2)) > 100) if m else None, True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "x64metrics_rs_diff.py"), "--pairs", "20"],
                        capture_output=True, text=True, cwd=HERE)
     m = re.search(r"^(\d+) pairs .*: lev (\d+)/\d+, opcodes (\d+)/\d+, metrics\(\) (\d+)/\d+ equal", r.stdout, re.M)

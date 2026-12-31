@@ -207,6 +207,35 @@ fn rec_json(an: &Analysis, r: &Rec) -> Value {
     })
 }
 
+/// c2force's swap derive (tools/c2force.py derive_swaps): the `swap FUNC K` lines the records give, [K, note], and
+/// the verdict counts in first-seen order (a sum of three or more in another order is no `swap`: counted apart).
+pub fn swap_lines(m: &Model, an: &Analysis) -> (Vec<(usize, String)>, Vec<(String, i64)>) {
+    let f = m.f;
+    let ordk: HashMap<usize, usize> = ordinals(m).into_iter().enumerate().map(|(k, si)| (si, k)).collect();
+    let mut cnt: IndexMap<String, i64> = IndexMap::new();
+    for r in &an.recs {
+        *cnt.entry(r.status.name().to_string()).or_insert(0) += 1;
+    }
+    let mut out = vec![];
+    for r in &an.recs {
+        if r.status != Status::Swap {
+            continue;
+        }
+        let want = r.want.clone().unwrap_or_default();
+        let x87 = r.ours.map_or(false, |s| an.site(s).kind_name() == "x87");
+        let plain: Vec<usize> = [1usize, 0].into_iter().chain(2..want.len()).collect();
+        if want.len() > 2 && (x87 || r.loose.as_deref().map_or(false, |l| !l.is_empty()) || want != plain) {
+            *cnt.entry("swap".into()).or_insert(0) -= 1;
+            *cnt.entry("wrong sum of 3+ (symkeys levers)".into()).or_insert(0) += 1;
+            continue;
+        }
+        let e = &f.sorts[r.si];
+        let ops: Vec<String> = e.ops.iter().take(2).map(|o| m.opshort(o)).collect();
+        out.push((ordk.get(&r.si).copied().unwrap_or(0), format!("line {} {}: {}", e.line, e.opn, ops.join(", "))));
+    }
+    (out, cnt.into_iter().collect())
+}
+
 pub fn run(argv: Vec<String>) -> i32 {
     let Some(path) = argv.first() else {
         eprintln!("usage: c2scope opsites IN.json|-   (tools/opsites.py writes IN; see crates/opsites/src/lib.rs)");
@@ -252,6 +281,7 @@ pub fn run(argv: Vec<String>) -> i32 {
     let an = analyse::analyse(&inp);
     let specs = site_specs(&m, &an.recs);
     let (same, swap, fixed, nopen, text) = tally(&m, &an.recs);
+    let (swaps, swap_counts) = swap_lines(&m, &an);
     let out = json!({
         "name": f.name,
         "report": report(&m, &an, &inp, true),
@@ -259,6 +289,8 @@ pub fn run(argv: Vec<String>) -> i32 {
         "recs": an.recs.iter().map(|r| rec_json(&an, r)).collect::<Vec<_>>(),
         "specs": specs.iter().map(|(sp, rs)| json!([sp, rs.iter().map(|&i| an.recs[i].idx).collect::<Vec<_>>()])).collect::<Vec<_>>(),
         "tally": [json!(same), json!(swap), json!(fixed), json!(nopen), json!(text)],
+        "swaps": swaps.iter().map(|(k, t)| json!([k, t])).collect::<Vec<_>>(),
+        "swap_counts": swap_counts.iter().map(|(k, n)| json!([k, n])).collect::<Vec<_>>(),
     });
     println!("{}", out);
     0

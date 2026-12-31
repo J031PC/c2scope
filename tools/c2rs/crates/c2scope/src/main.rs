@@ -40,6 +40,7 @@ fn main() {
         "inlinefind-dump" => std::process::exit(inlinefind::dump::run(args)),
         "sched17" => std::process::exit(sched::run17(args)),
         "opsites" => std::process::exit(opsites::run(args)),
+        "c2force" => std::process::exit(c2force::run(args)),
         "-h" | "--help" | "help" => usage(),
         _ => {
             eprintln!("c2scope: unknown command {:?}", cmd);

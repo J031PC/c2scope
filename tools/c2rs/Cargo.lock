@@ -26,10 +26,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "c2force"
+version = "0.1.0"
+dependencies = [
+ "c2core",
+ "indexmap",
+ "metrics",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
 name = "c2scope"
 version = "0.1.0"
 dependencies = [
  "c2core",
+ "c2force",
  "inlinefind",
  "metrics",
  "ncolsim",
@@ -45,6 +57,7 @@ dependencies = [
 name = "c2scope-py"
 version = "0.1.0"
 dependencies = [
+ "c2force",
  "metrics",
  "pyo3",
  "pyo3-build-config",

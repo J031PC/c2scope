@@ -23,3 +23,4 @@ slots.workspace = true
 sched.workspace = true
 inlinefind.workspace = true
 opsites.workspace = true
+c2force.workspace = true

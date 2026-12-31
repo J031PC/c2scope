@@ -447,7 +447,7 @@ def read_directives(path):
     return out
 
 
-def force_log(log):
+def force_log_py(log):
     """{directive index: [event dict]} from the `# c2force` lines of a trace log, and the directive list echoed."""
     ev, echo = collections.defaultdict(list), {}
     for ln in log.splitlines():
@@ -533,7 +533,7 @@ def full_name(asm, fname):
     return hit[0] if len(hit) == 1 else None
 
 
-def holder(fn, e):
+def holder_py(fn, e):
     """For an `interferes` refusal: the coloured neighbour that took the register (an earlier colouring that listed
     this web among its uncoloured neighbours and got the register), else what else removes a register from a web."""
     if fn is None:
@@ -557,7 +557,7 @@ def named(r, name):
     return r["name"] == name or (name[:1] == "k" and c2regs.kname(r) == name)
 
 
-def not_reached(fn, var):
+def not_reached_py(fn, var):
     """Why a directive for var met no colouring in fn (the unforced compile's regs report)."""
     if fn is None:
         return "the function was not register-allocated (not compiled, inlined away, or another name)"
@@ -590,7 +590,7 @@ def not_reached(fn, var):
     return "not seen in the forced compile (an earlier forced choice changed the splits?)"
 
 
-def spilled_webs(fn, var):
+def spilled_webs_py(fn, var):
     """The number of VAR's webs (a whole name; 0 for VAR#k) that SpillObvious or SpillOrDefer kept out of
     ChoosePhysReg (regs rows `spill/defer`): a reg line names them but cannot reach them."""
     if fn is None or "#" in var:
@@ -657,6 +657,144 @@ VOTED = set()   # regs names regmap_wants had votes for (int and XMM)
 INHERIT = {}    # {Color web: Counter(register)}: the reg derive's temps that take their register from that web
 AGREE = {}      # {regs name: register}: regmap_wants' values whose every vote agrees with ours (stock = the original's)
 CALLEE_SAVED = ("ebx", "esi", "edi", "ebp")
+
+
+# What the derive reads off a regs report runs in the Rust engine (tools/c2rs/crates/c2force/src/regs.rs), in this
+# process: the functions below hand it the report's part it reads (_rs_fn, JSON text kept per report) and turn its
+# row numbers back into the report's rows. The *_py functions are the same in Python: the fallback (no extension
+# module, C2SCOPE_PY=1, a row that is not the report's own) and the reference of tests/c2force_rs_diff.py.
+_RS_FN = collections.OrderedDict()      # {id(fn): (fn, its fingerprint, JSON text)}
+_ROWKEYS = ("name", "gr", "id", "npass", "cls", "out", "pop", "prio", "imm")
+
+
+def _rs_fn(fn):
+    """The JSON text of a regs report's part regs.rs reads; "null" for no report."""
+    if fn is None:
+        return "null"
+    rows, dec = fn.get("rows") or [], fn.get("dec") or []
+    mark = (len(rows), len(dec), id(fn.get("_fields")), len(fn.get("_fields") or ()), id(fn.get("fp")),
+            len(fn.get("immof") or ()))
+    with _RS_LOCK:
+        got = _RS_FN.get(id(fn))
+        if got is not None and got[0] is fn and got[1] == mark:
+            return got[2]
+    d = {"name": fn.get("name"),
+         "rows": [dict({k: r.get(k) for k in _ROWKEYS if k in r},
+                       choice={"nbrs": [{"gr": n.get("gr")} for n in (r.get("choice") or {}).get("nbrs", [])]})
+                  for r in rows],
+         "dec": [{k: x.get(k) for k in ("t", "name", "npass", "gr", "num")} for x in dec if x.get("t") == "so"],
+         "fp": ({"ev": [{k: e.get(k) for k in ("t", "name", "gr")} for e in fn["fp"].get("ev", [])]}
+                if fn.get("fp") else None),
+         "immof": [[k[0], k[1], v] for k, v in (fn.get("immof") or {}).items()],
+         "_fields": fn.get("_fields") or {}}
+    text = json.dumps(d)
+    with _RS_LOCK:
+        _RS_FN[id(fn)] = (fn, mark, text)
+        while len(_RS_FN) > 8:
+            _RS_FN.popitem(last=False)
+    return text
+
+
+def rs_regs(op, fn, **kw):
+    """regs.rs's answer for one op on a regs report, or None without the extension module (a process per question
+    would cost more than the Python code)."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY") or \
+            (fn is not None and not isinstance(fn.get("rows"), list)):
+        return None
+    try:
+        text = '{"op": %s, "fn": %s, "args": 0%s}' % (json.dumps(op), _rs_fn(fn), "".join(
+            ", %s: %s" % (json.dumps(k), json.dumps(v)) for k, v in kw.items()))
+    except (TypeError, ValueError, AttributeError, IndexError):     # a report this code cannot write as JSON
+        return None
+    if os.environ.get("C2FORCE_RS_RECORD"):
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write('{"cmd": "regs", %s\n' % text[1:])
+    try:
+        return json.loads(m.c2force("regs", text))
+    except ValueError as e:
+        raise SystemExit("c2force: the Rust regs code failed (%s); C2SCOPE_PY=1 runs the Python code" % e)
+
+
+def _rowno(fn, r):
+    return next((k for k, x in enumerate((fn or {}).get("rows") or []) if x is r), None)
+
+
+def holder(fn, e):
+    got = rs_regs("holder", fn, e={k: e.get(k) for k in ("gr", "had", "want", "var")})
+    return holder_py(fn, e) if got is None else got
+
+
+def not_reached(fn, var):
+    miss = None
+    if fn is not None and not any(named(r, var.partition("#")[0]) for r in fn["rows"]):
+        miss = [list(m) for m in (c2regs.missing(fn) or [])]
+    got = rs_regs("not_reached", fn, var=var, missing=miss)
+    return not_reached_py(fn, var) if got is None else got
+
+
+def spilled_webs(fn, var):
+    got = rs_regs("spilled_webs", fn, var=var)
+    return spilled_webs_py(fn, var) if got is None else got
+
+
+def colourings(fn, name):
+    got = rs_regs("colourings", fn, name=name) if fn else []
+    return colourings_py(fn, name) if got is None else [fn["rows"][k] for k in got]
+
+
+def reg_targets(fn, name, fr):
+    got = rs_regs("reg_targets", fn, name=name, fr=fr) if fn else None
+    return reg_targets_py(fn, name, fr) if got is None else (got[0], got[1])
+
+
+def _ordinals(got):
+    out = {(a, b): j for a, b, j in got["k"]}
+    for nm, c in got["seen"]:
+        out[("_seen", nm)] = c
+    return out
+
+
+def spill_ordinals(fn, classes=(0, None)):
+    got = rs_regs("spill_ordinals", fn, classes=list(classes)) if fn else None
+    return spill_ordinals_py(fn, classes) if got is None else _ordinals(got)
+
+
+def fp_ordinals(fn):
+    got = rs_regs("fp_ordinals", fn) if fn else None
+    return fp_ordinals_py(fn) if got is None else _ordinals(got)
+
+
+def fp_rows(fn, var):
+    got = rs_regs("fp_rows", fn, var=var) if fn else None
+    return fp_rows_py(fn, var) if got is None else [fn["rows"][k] for k in got]
+
+
+def fp_candidates(fn):
+    got = rs_regs("fp_candidates", fn)
+    return fp_candidates_py(fn) if got is None else [(nm, w, fn["rows"][k]) for nm, w, k in got]
+
+
+def prio_resolve(fn, var, mode):
+    got = rs_regs("prio_resolve", fn, var=var, mode=mode) if fn else None
+    return prio_resolve_py(fn, var, mode) if got is None else (got[0], got[1])
+
+
+def prio_candidates(fn, regs, fname):
+    regs = list(regs)
+    got = rs_regs("prio_candidates", fn, regs=[list(d) for d in regs]) if fn else None
+    return prio_candidates_py(fn, regs, fname) if got is None else [(regs[k], line) for k, line in got]
+
+
+def prio_rows(fn, var):
+    got = rs_regs("prio_rows", fn, var=var) if fn else None
+    return prio_rows_py(fn, var) if got is None else [fn["rows"][k] for k in got]
+
+
+def _so_pass(fn, r):
+    k = _rowno(fn, r)
+    got = rs_regs("so_pass", fn, row=k) if k is not None else None
+    return _so_pass_py(fn, r) if got is None else got[0]
 
 
 def saved_regs(instrs):
@@ -864,7 +1002,7 @@ def derive_kwebs(src, cl, keep, func, fname, asm_vs, fn, given, var, say=print, 
     return kept + [tuple(x.split()[1:4]) for x in more]
 
 
-def colourings(fn, name):
+def colourings_py(fn, name):
     """The rows of fn's regs report that reach ChoosePhysReg for webs named `name`, in pop order: the k-th is what a
     directive `name#k` forces (the DLL counts every colouring of that name; spilled, deferred and uncolourable rows
     and x87 stack rows never reach it)."""
@@ -872,7 +1010,7 @@ def colourings(fn, name):
             r["out"] not in ("spill/defer", "uncolourable") and not r["out"].startswith("x87")]
 
 
-def reg_targets(fn, name, fr):
+def reg_targets_py(fn, name, fr):
     """The directive names for moving `name` off register `fr`: `name` when one web of that name is coloured, else
     `name#k` for each colouring k that got fr (M&B 0x4c25e0: two webs named `a`; `reg a edx` hit both and gave aligned
     21, `reg a#2 edx` 10). -> ([VAR or VAR#k], note)."""
@@ -1245,7 +1383,7 @@ def rows_x64(rows, func=None):
     return out
 
 
-def il_return(il_lines):
+def il_return_py(il_lines):
     """Our function's return kind from c2's IL at Lower: `void` when there is no OPRET (an OPEXIT only), else by the operand's
     type code (1004 int, 1008 / 2008 a 64-bit int, 4008 / 5008 x87, e004 / e008 SSE; tools/il2c.py CTYPE), or None
     when no OPRET was seen. -> (kind, text)."""
@@ -1322,7 +1460,7 @@ def line_targets(lines, regs):
     return out
 
 
-def return_review(arch, kind, how, forced, orig, unforced, lines):
+def return_review_py(arch, kind, how, forced, orig, unforced, lines):
     """The return-value review (see above): [(severity, register, line)] with severity REVIEW (not an equivalent) or
     NOTE. forced / orig / unforced: rows (rows_x86 / rows_x64; orig None without --asm-vs); lines: the directive
     lines of the forced compile."""
@@ -1437,7 +1575,7 @@ def callee_key(ops):
     return "indirect"
 
 
-def il_calls(il_lines, arch):
+def il_calls_py(il_lines, arch):
     """[(callee key, frozenset of argument slots our call passes in registers, register names)] for each call (and
     tail jump to a function) in c2's IL after lowering, in order. The call tuple's sources name every register
     argument (`ecx=t64:1004`); the callee is the `s0=NAME` note (a direct call), a named pointer (`mem:NAME`), or
@@ -1590,7 +1728,7 @@ def call_passed(calls, keys):
     return out
 
 
-def call_review(arch, calls, how, forced, orig, unforced, lines):
+def call_review_py(arch, calls, how, forced, orig, unforced, lines):
     """The register-argument review (see above): [(severity, register, line)], severity REVIEW (not an equivalent) or
     NOTE. calls: il_calls of our function; forced / orig / unforced: rows (rows_x86 / rows_x64, forced and unforced
     with `callee`; orig None without --asm-vs); lines: the forced compile's directive lines."""
@@ -1721,6 +1859,98 @@ def call_check(arch, src, fname, cl, keep, forced, orig, unforced, lines):
         print("# %s: %s" % (sev, text))
         res["review" if sev == "REVIEW" else "note"].append(text)
     return res
+
+
+# The two reviews run in the Rust engine (tools/c2rs/crates/c2force/src/review.rs: `c2scope c2force review`); the
+# functions named *_py below are the same in Python: the fallback without the binary (or under C2SCOPE_PY=1) and the
+# reference tests/c2force_rs_diff.py holds the Rust code against.
+def _rs_rows(rows):
+    if rows is None:
+        return None
+    text, callee = getattr(rows, "text", None), getattr(rows, "callee", None)
+    return {"rows": [[a, m, o] for a, m, o in rows],
+            "text": None if text is None else {str(a): t for a, t in text.items() if t},
+            "callee": None if callee is None else {str(a): t for a, t in callee.items() if t is not None}}
+
+
+def rs_exe():
+    """The c2scope binary, or None when it is not built or C2SCOPE_PY=1 asks for the Python code."""
+    exe = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release",
+                                           "c2scope"))
+    return None if os.environ.get("C2SCOPE_PY") or c2trace.c2build.rust_bin(exe) is None else exe
+
+
+def rs_call(cmd, payload):
+    """The answer of `c2scope c2force CMD -` for a JSON payload (frame.rs's head lists its ops), or None without the
+    binary. C2FORCE_RS_RECORD=FILE appends each payload, one per line with its command (tests/c2force_rs_diff.py)."""
+    exe = rs_exe()
+    if exe is None:
+        return None
+    text = payload if isinstance(payload, str) else json.dumps(payload)
+    if os.environ.get("C2FORCE_RS_RECORD") and cmd != "log":
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write('{"cmd": %s, %s\n' % (json.dumps(cmd), text.lstrip()[1:]))
+    return json.loads(rs_text(exe, cmd, text))
+
+
+def rs_text(exe, cmd, text):
+    """One question to the Rust code, answered as JSON text: in this process when the extension module is loaded
+    (c2scope_py's c2force(); tools/c2trace.py loads it), else `c2scope c2force CMD -`."""
+    m = sys.modules.get("c2scope_py")
+    if m is not None and hasattr(m, "c2force"):
+        try:
+            return m.c2force(cmd, text)
+        except ValueError as e:
+            raise SystemExit("c2force: the Rust %s code failed (%s); C2SCOPE_PY=1 runs the Python code" % (cmd, e))
+    r = subprocess.run([exe, "c2force", cmd, "-"], input=text.encode("utf-8", "replace"), capture_output=True)
+    if r.returncode:
+        sys.stderr.write(r.stderr.decode("utf-8", "replace"))
+        raise SystemExit("c2force: c2scope c2force %s failed (status %d); C2SCOPE_PY=1 runs the Python code"
+                         % (cmd, r.returncode))
+    return r.stdout.decode("utf-8")
+
+
+def rs_review(op, arch, **kw):
+    """The answer of `c2scope c2force review` for one op (review.rs's head lists them), or None without the binary."""
+    exe = rs_exe()
+    if exe is None:
+        return None
+    for k in ("forced", "orig", "unforced"):
+        if k in kw:
+            kw[k] = _rs_rows(kw[k])
+    if "lines" in kw:
+        kw["lines"] = [directive_text(x) for x in kw["lines"]]
+    payload = json.dumps(dict(kw, op=op, arch=arch))
+    if os.environ.get("C2FORCE_RS_RECORD"):         # tests/c2force_rs_diff.py: the cases of a run, one per line
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write(payload + "\n")
+    return json.loads(rs_text(exe, "review", payload))
+
+
+def il_return(il_lines):
+    got = rs_review("il_return", "x86", il=list(il_lines or []))
+    return il_return_py(il_lines) if got is None else tuple(got)
+
+
+def return_review(arch, kind, how, forced, orig, unforced, lines):
+    if kind is None or kind == "mixed" or forced is None:
+        return []
+    got = rs_review("ret", arch, kind=kind, how=how, forced=forced, orig=orig, unforced=unforced, lines=lines)
+    return return_review_py(arch, kind, how, forced, orig, unforced, lines) if got is None else [tuple(x) for x in got]
+
+
+def il_calls(il_lines, arch):
+    got = rs_review("il_calls", arch, il=list(il_lines or []))
+    return il_calls_py(il_lines, arch) if got is None else [(k, frozenset(s), n) for k, s, n in got]
+
+
+def call_review(arch, calls, how, forced, orig, unforced, lines):
+    if forced is None or calls is None:
+        return []
+    got = rs_review("call", arch, calls=[[k, sorted(s), list(n)] for k, s, n in calls], how=how, forced=forced,
+                    orig=orig, unforced=unforced, lines=lines)
+    return call_review_py(arch, calls, how, forced, orig, unforced, lines) if got is None else \
+        [tuple(x) for x in got["review"]]
 
 
 def review_what(rr, cr):
@@ -2066,7 +2296,7 @@ def read_more(path):
     return out
 
 
-def slot_log(log):
+def slot_log_py(log):
     """{directive index: [event]} from the slot `# c2force` lines."""
     ev = collections.defaultdict(list)
     for ln in log.splitlines():
@@ -2128,6 +2358,31 @@ def derive_slots(s, res, asm, asm_vs, model=True):
         oi["frames"] = (slotwant.our_frame(asm, s["func"]), slotwant.frame_alloc([(mn, ops) for _, mn, ops in ins]))
     except (KeyError, ValueError):
         oi["frames"] = (None, None)
+    got = rs_call("frame", dict(op="slots", s=_rs_snap(s), om=_rs_om(om), offs=res["offs"] if model else None,
+                                frame=oi["frames"][1]))
+    if got is not None:
+        import c2ffollow
+        for c in got["conflicts"]:
+            c2ffollow.note_conflict(*c)
+        oi["seen"], oi["agree"], oi["om"] = len(om), got["agree"], om
+        return [tuple(x) for x in got["out"]], oi
+    out, agree = derive_slots_py(s, res, om, oi, model)
+    oi["seen"], oi["agree"], oi["om"] = len(om), agree, om
+    return out, oi
+
+
+def _rs_snap(s):
+    """The part of a slots snapshot the frame derives read (frame.rs)."""
+    return {"fn": s["fn"], "elems": s["elems"], "listing": s["listing"], "obs": {"cols": s["obs"]["cols"]},
+            "params": s.get("params") or []}
+
+
+def _rs_om(om):
+    return [[i, o, n, t] for i, (o, n, t) in om.items()]
+
+
+def derive_slots_py(s, res, om, oi, model=True):
+    """derive_slots' votes and overlap groups in Python (the reference of frame.rs's `slots`): (out, agree)."""
     out, agree, moves = [], 0, []
     for i, (o, n, t) in sorted(om.items(), key=lambda kv: kv[1][0]):
         nm = c2slots_ename(s, i)
@@ -2186,8 +2441,7 @@ def derive_slots(s, res, asm, asm_vs, model=True):
             out[k] = (nm, o_, "%s; not derived: %s" % (note, why))
         else:
             kept.append((k, i, o, n))
-    oi["seen"], oi["agree"], oi["om"] = len(om), agree, om
-    return out, oi
+    return out, agree
 
 
 # ---------------------------------------------------------------------------------- colour order / width
@@ -2264,7 +2518,7 @@ def pad_lines(pdirs):
     return ["pad %s %d %d" % d[:3] for d in pdirs]
 
 
-def colour_log(log):
+def colour_log_py(log):
     ev = collections.defaultdict(list)
     for ln in log.splitlines():
         m = KLINE.match(ln) if ln.startswith("# c2force ") else None
@@ -2349,7 +2603,7 @@ def report_pads(pdirs, base, ev, echo, dead):
     return counts, any_
 
 
-def derive_colours(s, om, fname, widths=(2, 4, 8), name=None, up=False):
+def derive_colours_py(s, om, fname, widths=(2, 4, 8), name=None, up=False):
     """[(fname, kind, rest, note)]: colour directives that put our local colours where the original's are, from the
     original's offset per element (derive_slots' map): a colour's original base is its members' (majority of the
     well-voted ones; a member's place in its colour as ours). cwidth N where our base is the original's plus 1..N-1 and
@@ -2423,7 +2677,7 @@ def derive_colours(s, om, fname, widths=(2, 4, 8), name=None, up=False):
     return out
 
 
-def derive_members(s, om, fname):
+def derive_members_py(s, om, fname):
     """[(kind, rest, note)]: colour-membership candidates (csplit / cjoin) from the original's offset per element
     (derive_slots' map, well-voted members only): a member of one of our local colours that the original has at
     another offset than the colour's other members (the colour's majority) is a `csplit` candidate (the original has
@@ -2459,6 +2713,17 @@ def derive_members(s, om, fname):
             out.append(("cjoin", "%s %s" % (c2slots_ename(s, i1), c2slots_ename(s, i2)),
                         "colours %d and %d both at %d in the original" % (c1, c2, b)))
     return out
+
+
+def derive_colours(s, om, fname, widths=(2, 4, 8), name=None, up=False):
+    got = rs_call("frame", dict(op="colours", s=_rs_snap(s), om=_rs_om(om), fname=fname, widths=list(widths), up=up,
+                                names={i: name(s, i) for i in s["elems"]} if name else None))
+    return derive_colours_py(s, om, fname, widths, name, up) if got is None else [tuple(x) for x in got]
+
+
+def derive_members(s, om, fname):
+    got = rs_call("frame", dict(op="members", s=_rs_snap(s), om=_rs_om(om), fname=fname))
+    return derive_members_py(s, om, fname) if got is None else [tuple(x) for x in got]
 
 
 def derive_member_search(src, cl, keep, func, fname, asm_vs, cands, given, say=print, cap=6):
@@ -2961,7 +3226,7 @@ def dag_after(reg, x):
     return seen
 
 
-def hold_pairs(chains, refused, dags):
+def hold_pairs_py(chains, refused, dags):
     """The `hold R A < B` lines worth a trial for order chains with pairs refused not-ready: a pair whose waiting node
     A, and every unissued node P it waits on, is not a DAG successor of B. Holding B back then lets c2 issue P, and A
     after it; a P that waits on B can never come first (the DLL refuses such a hold: `it waits on this node through
@@ -3379,7 +3644,7 @@ def chain_bad(ch, got):
     return [(a_, b_) for a_, b_ in zip(ch, ch[1:]) if a_ not in pos or b_ not in pos or pos[a_] > pos[b_]]
 
 
-def chain_runs(ch, bad):
+def chain_runs_py(ch, bad):
     """An order chain cut at its refused pairs: the runs of applied pairs, each of two nodes or more."""
     runs, cur = [], [ch[0]]
     for a_, b_ in zip(ch, ch[1:]):
@@ -3392,12 +3657,88 @@ def chain_runs(ch, bad):
     return [x for x in runs if len(x) >= 2]
 
 
+# The order derive's chain arithmetic runs in the Rust engine (tools/c2rs/crates/c2force/src/sched.rs), in this
+# process; a DAG goes over as dag_preds' map, each predecessor set as a list in the set's own order (dag_close breaks
+# ties by it). The *_py functions are the Python reference (tests/c2force_rs_diff.py) and the fallback.
+def rs_sched(op, **kw):
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return None
+    try:
+        text = json.dumps(dict(kw, op=op))
+    except (TypeError, ValueError):
+        return None
+    if os.environ.get("C2FORCE_RS_RECORD"):
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write('{"cmd": "sched", %s\n' % text[1:])
+    try:
+        return json.loads(m.c2force("sched", text))
+    except ValueError as e:
+        raise SystemExit("c2force: the Rust sched code failed (%s); C2SCOPE_PY=1 runs the Python code" % e)
+
+
+def _rs_pred(pred):
+    return {int(k): [int(x) for x in v] for k, v in pred.items()}
+
+
+def _chain_of(want, lexo):
+    got = rs_sched("chain_of", want=list(want), lexo=list(lexo)) if _all_int(want) and _all_int(lexo) else None
+    return _chain_of_py(want, lexo) if got is None else got
+
+
+def _all_int(xs):
+    return isinstance(xs, list) and all(type(x) is int for x in xs)
+
+
+def chain_runs(ch, bad):
+    got = rs_sched("chain_runs", ch=list(ch), bad=[list(x) for x in bad]) if _all_int(ch) else None
+    return chain_runs_py(ch, bad) if got is None else got
+
+
+def chain_waits(ch, pred):
+    got = rs_sched("chain_waits", ch=list(ch), pred=_rs_pred(pred)) if _all_int(ch) else None
+    return chain_waits_py(ch, pred) if got is None else [(x, l) for x, l in got]
+
+
+def dag_close(want, pred):
+    got = rs_sched("dag_close", want=list(want), pred=_rs_pred(pred)) if _all_int(want) else None
+    return dag_close_py(want, pred) if got is None else got
+
+
+def derive_orders(regions, fname):
+    regions = list(regions)
+    try:
+        rows = [[k, list(lexo), list(want) if want else None, how,
+                 _rs_pred(dag_preds(dag[0])) if want and want != lexo and dag and dag[0] is not None else None]
+                for k, _texts, lexo, want, how, dag in regions]
+        ok = all(_all_int(r[1]) and _all_int(r[2] or []) for r in rows)
+    except (TypeError, ValueError):
+        ok = False
+    got = rs_sched("derive_orders", fname=fname, regions=rows) if ok else None
+    if got is None:
+        return derive_orders_py(regions, fname)
+    return [(f, k, ch, how, None if fix is None else (fix[0], [(x, l) for x, l in fix[1]])) for f, k, ch, how, fix in got]
+
+
+def hold_pairs(chains, refused, dags):
+    chains = list(chains)
+    try:
+        need = {r for k, (_f, r, ch) in enumerate(chains) if k in refused and not isinstance(ch, Hold)}
+        got = rs_sched("hold_pairs", chains=[[f, r, list(ch), isinstance(ch, Hold)] for f, r, ch in chains],
+                       refused=[[k, [[a_, b_, sorted(ps)] for a_, b_, ps in v]] for k, v in refused.items()],
+                       dags=[[r, _rs_pred(dag_preds(d[0])) if d is not None and d[0] is not None else None]
+                             for r, d in ((r, (dags or {}).get(r)) for r in sorted(need, key=repr))])
+    except (TypeError, ValueError):
+        got = None
+    return hold_pairs_py(chains, refused, dags) if got is None else [(f, r, Hold(ab)) for f, r, ab in got]
+
+
 def order_lines(odirs):
     return ["%s %s %d %s" % ("hold" if isinstance(ch, Hold) else "order", f, r, " < ".join(map(str, ch)))
             for f, r, ch in odirs]
 
 
-def order_log(log):
+def order_log_py(log):
     """({directive index: [event]}, {(func, region): [issued lex in order]}) from the `# c2force` schedule lines."""
     ev, picks = collections.defaultdict(list), collections.defaultdict(list)
     for ln in log.splitlines():
@@ -3475,7 +3816,7 @@ def sched_regions(src, cl, keep, fname, asm_vs=None, asm_func=None, lines=()):
     return out
 
 
-def _chain_of(want, lexo):
+def _chain_of_py(want, lexo):
     """The wanted order without its unchanged prefix and suffix (the nodes in place at either end need no
     constraint); one node of each kept as the chain's anchor."""
     i = 0
@@ -3502,7 +3843,7 @@ def dag_preds(reg):
     return pred
 
 
-def chain_waits(ch, pred):
+def chain_waits_py(ch, pred):
     """[(lex, [predecessor lex])]: each chain node with the predecessors (in our DAG, transitively) the chain puts
     after it, which it waits on: every pair from it to them is refused not-ready."""
     pos = {x: q for q, x in enumerate(ch)}
@@ -3522,7 +3863,7 @@ def chain_waits(ch, pred):
     return out
 
 
-def dag_close(want, pred):
+def dag_close_py(want, pred):
     """The wanted order closed over our DAG: each node is preceded by every predecessor it waits on (pulled up from
     later in the order, recursively, in the order's own sequence), so every pair of the chain can hold. A
     mislocated node (schedwant placed an instruction before the ones it reads: M&B 0x49ebd0's x87 fld 11 before the
@@ -3544,7 +3885,7 @@ def dag_close(want, pred):
     return out
 
 
-def derive_orders(regions, fname):
+def derive_orders_py(regions, fname):
     """[(fname, region, chain, how, fix)] for every region whose wanted order differs from the traced one; the chain
     is the wanted order without its unchanged prefix and suffix (the nodes in place at either end need no
     constraint). `fix`, when the chain puts a node before a predecessor it waits on in our DAG (a pair that is always
@@ -3554,16 +3895,16 @@ def derive_orders(regions, fname):
     for k, texts, lexo, want, how, dag in regions:
         if not want or want == lexo:
             continue
-        ch = _chain_of(want, lexo)
+        ch = _chain_of_py(want, lexo)
         if len(ch) < 2:
             continue
         fix = None
         reg = dag[0] if dag else None
         if reg is not None:
             pred = dag_preds(reg)
-            waits = chain_waits(ch, pred)
+            waits = chain_waits_py(ch, pred)
             if waits:
-                fch = _chain_of(dag_close(want, pred), lexo)
+                fch = _chain_of_py(dag_close_py(want, pred), lexo)
                 if len(fch) >= 2 and fch != ch:
                     fix = (fch, waits)
         out.append((fname, k, ch, how, fix))
@@ -3717,7 +4058,7 @@ def parse_flow(text, fname):
     return "%s %s %s %s" % (m.group(1), fname, m.group(2), m.group(3))
 
 
-def flow_sites(log, fname=None):
+def flow_sites_py(log, fname=None):
     """[(kind, site, info)] of the `# c2force flow` lines (every site c2 met in a function with flow lines or flowlog),
     in the order met; info: {walk: M} | {size: S, limit: L} | {ret: R} (a skippable call and its return value:
     nonzero when it merged, moved or removed something there)."""
@@ -4023,6 +4364,21 @@ def report_flow(ldirs, log, dead):
 
 
 def flow_candidates(sites):
+    sites = list(sites)
+    try:
+        text = json.dumps({"op": "candidates", "sites": [[k, st, info] for k, st, info in sites]})
+    except (TypeError, ValueError):
+        text = None
+    m = sys.modules.get("c2scope_py")
+    if text is None or m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return flow_candidates_py(sites)
+    if os.environ.get("C2FORCE_RS_RECORD"):
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write('{"cmd": "flow", %s\n' % text[1:])
+    return [(lines, why) for lines, why in json.loads(m.c2force("flow", text))]
+
+
+def flow_candidates_py(sites):
     """The flips worth one trial each, from the sites c2 met (flow_sites), cheapest first: a tail pair that matched
     the other way (merged: off; refused by the size rule: on, and on together with codemotion off at both jumps,
     since FgCodeMotion copies a merged tail of 20 bytes or less back over the jump), a copy test the other way, then
@@ -4099,7 +4455,7 @@ def is_inline(line):
     return line.split(None, 1)[0] in ("inline", "inlinelog")
 
 
-def inline_sites(log, fname=None):
+def inline_sites_py(log, fname=None):
     """The sites c2's inliner weighed (the `# c2force inline-site` lines of a compile with an inline or inlinelog line
     for the function), in the order it weighed them: [{func, seq, path, callee, depth, limit, line, cost (yes / no /
     None: decided before the cost model), sict (c2's own answer), inlined}]."""
@@ -4215,7 +4571,7 @@ def orig_call_lines(L, orig, srcl):
     return call_stretches(a, b, srcl, [(x[1].split()[-1] if x[1] else "") for x in L])
 
 
-def call_stretches(a, b, srcl, targets, x64=False):
+def call_stretches_py(a, b, srcl, targets, x64=False):
     """orig_call_lines on instruction texts: `a` ours, `b` the original's (`mnemonic operands`), `targets` our call
     targets per instruction (x64: the callee our relocation names)."""
     def sh(t):
@@ -4489,7 +4845,7 @@ def is_dest(d):
     return len(d) == 4 and d[2] == "dest"
 
 
-def dest_log(log):
+def dest_log_py(log):
     """({directive index: [event]}, {function: [candidate]}) from the dest `# c2force` lines."""
     ev, cand = collections.defaultdict(list), collections.defaultdict(list)
     for ln in log.splitlines():
@@ -4649,7 +5005,7 @@ def derive_dest(src, cl, keep, func, fname, asm_vs, given, fn0, prio=True, say=p
     return kept, pl, not best[1]
 
 
-def swap_log(log):
+def swap_log_py(log):
     """{directive index: [event]} from the swap `# c2force` lines."""
     ev = collections.defaultdict(list)
     for ln in log.splitlines():
@@ -4676,6 +5032,13 @@ def derive_swaps(src, cl, keep, fname, asm_vs, bundle=None):
     if not bf or not bf.get("listing"):
         return [], collections.Counter({"no listing": 1})
     recs = opsites.analyse(f, bf, tsweep.orig_instrs(asm_vs), symkeys)
+    if getattr(recs, "swaps", None) is not None:        # c2scope opsites (crates/opsites swap_lines: the loop below)
+        return [(fname, k, note) for k, note in recs.swaps], collections.Counter(dict(recs.swap_counts))
+    return swap_lines_py(fname, f, recs, symkeys)
+
+
+def swap_lines_py(fname, f, recs, symkeys):
+    """derive_swaps' lines and counts from opsites records (the Python reference of crates/opsites swap_lines)."""
     ordinal = symkeys.sort_ordinals(f)          # the K `symkeys.py sites` and opsites print
     out, cnt = [], collections.Counter(r["status"] for r in recs)
     for r in recs:
@@ -4719,7 +5082,7 @@ def parse_spill(text, kw="spill"):
     return m.group(1)
 
 
-def spill_log(log):
+def spill_log_py(log):
     ev = collections.defaultdict(list)
     for ln in log.splitlines():
         m = BLINE.match(ln)
@@ -5041,7 +5404,7 @@ FLINE = re.compile(r"^# c2force (\d+) applied (\S+) fpreg (\S+) gr ([0-9a-f]+) w
                    r"-> (st|mem)(?: #(\d+))?( color)?$")
 
 
-def fpreg_log(log):
+def fpreg_log_py(log):
     ev = collections.defaultdict(list)
     for ln in log.splitlines():
         m = FLINE.match(ln)
@@ -5065,7 +5428,7 @@ def _fp_fates(fn, var, grs=None):
             for r in rows]
 
 
-def _so_pass(fn, r):
+def _so_pass_py(fn, r):
     """The Spillcosts pass that costed a regs row's web (its SpillObvious look: the `so` event of its GLOBREG and web
     number, the last one up to the row's pass); above 1 the web is a split piece (14.00 / 15.00 x87 rows: a value cut
     before its pop has no row of its own, only its pieces). None when no such event was logged (13.10's FPColor)."""
@@ -5086,13 +5449,13 @@ def fp_row(fn, var):
     return next((k for k, v in ((fn or {}).get("_fields") or {}).items() if v == var), var)
 
 
-def fp_rows(fn, var):
+def fp_rows_py(fn, var):
     """The x87 rows of VAR (a regs name or a field name), in the regs report's order (pop order, as `reg VAR#k`)."""
     var = fp_row(fn, var)
     return [r for r in (fn or {}).get("rows", []) if r["name"] == var and r.get("cls") == 1]
 
 
-def fp_ordinals(fn):
+def fp_ordinals_py(fn):
     """{(regs name, k): j}: the k-th x87 row of a name (the regs report's order, the numbering `reg VAR#k` uses: pop
     order) is the j-th web of that name FPAddToPriorityList inserted, where the DLL's fpreg acts (it cannot know the
     pop order of a web it inserts). Read from FPColor's events in the regs report: each row's web is the latest insert
@@ -5124,7 +5487,7 @@ FPK = {}            # fp_ordinals of the unforced compile (and "_fn": it): compi
 SPK = {}            # spill_ordinals of the unforced compile: the same for `spill VAR#k`
 
 
-def spill_ordinals(fn, classes=(0, None)):
+def spill_ordinals_py(fn, classes=(0, None)):
     """{(regs name, k): j}: the k-th row of a name in the regs report (pop order, `reg VAR#k`'s numbering) is the web
     SpillObvious looked at j-th among the webs of that name (its `so` events), where the DLL's spill acts. Each row's
     web is the last `so` event of its GLOBREG and web number. As for fpreg, exact for one #k line of a name."""
@@ -5200,7 +5563,7 @@ def dll_line(x):
     return x
 
 
-def fp_candidates(fn):
+def fp_candidates_py(fn):
     """[(VAR, st|mem, regs row)] for the fpreg search, in the regs report's order: `st` for each x87 web c2 left off
     the stack, `mem` for each it kept there (the original may drop that value to memory: M&B 0x48a420). VAR is the
     name the DLL takes: an aggregate field's `t+4` for its local<key> row (c2regs.field_name); the plain name for the
@@ -5365,7 +5728,7 @@ def parse_prio(text):
     return m.group(1), "prio", m.group(2)
 
 
-def prio_log(log):
+def prio_log_py(log):
     ev = collections.defaultdict(list)
     for ln in log.splitlines():
         m = PRLINE.match(ln)
@@ -5389,7 +5752,7 @@ def set_prio_base(fn0):
     PRK["_fn"] = fn0
 
 
-def prio_rows(fn, var):
+def prio_rows_py(fn, var):
     """The rows of VAR (a regs name or k<value>; VAR#k the k-th) in the classes prio reaches, in pop order."""
     b, _, k = var.partition("#")
     cls = prio_classes(fn)
@@ -5397,7 +5760,7 @@ def prio_rows(fn, var):
     return rows[int(k) - 1:int(k)] if k else rows
 
 
-def prio_resolve(fn, var, mode):
+def prio_resolve_py(fn, var, mode):
     """The DLL's form of a prio line's MODE on the unforced compile fn: (first | last | same | N, None), or (None, why)
     when no list order puts VAR there. before:OTHER is OTHER's prio + 1 (VAR then pops right ahead of OTHER: above it
     and every web between them), after:OTHER its prio - 1; `same` when the unforced order already has it (the DLL
@@ -5517,7 +5880,7 @@ def report_prio(k, d, base, pev, echo, dead, fn0, fn1, counts):
     counts["refused"] += 1
 
 
-def prio_candidates(fn, regs, fname):
+def prio_candidates_py(fn, regs, fname):
     """[(reg line, prio line)]: for each derived reg line `reg FUNC V REG` whose web got another register unforced,
     the web that took REG first (holder: an earlier colouring that listed V as a neighbour) -> `prio FUNC V
     before:C`: V popped ahead of C picks REG itself if nothing else holds it (rasim's `need 'V>C'`). No candidate when
@@ -5637,7 +6000,7 @@ def is_riscify(d):
     return len(d) == 4 and d[2] == "riscify"
 
 
-def riscify_log(log):
+def riscify_log_py(log):
     ev = collections.defaultdict(list)
     for ln in log.splitlines():
         m = RGLINE.match(ln)
@@ -5849,7 +6212,7 @@ def parse_scratch(text):
     return m.group(1), m.group(2) + (" keep" if m.group(3) else "")
 
 
-def scratch_log(log):
+def scratch_log_py(log):
     ev = collections.defaultdict(list)
     for ln in log.splitlines():
         m = CLINE.match(ln) if ln.startswith("# c2force ") else None
@@ -5858,6 +6221,116 @@ def scratch_log(log):
             ev[int(k)].append(dict(what=what, func=fn, tmp=int(t), nth=int(nth), cur=cur, pref=pref, to=to or want,
                                    keep=bool(keep), why=why))
     return ev
+
+
+# The `# c2force` lines of a trace log are read in one pass by the Rust engine (tools/c2rs/crates/c2force/src/log.rs:
+# `c2scope c2force log`), once per log: every *_log table below comes from that answer. The *_log_py functions are
+# the same in Python, each its own scan of the log: the fallback without the binary (or under C2SCOPE_PY=1) and the
+# reference tests/c2force_rs_diff.py --logs holds the Rust code against.
+_RS_LOGS = collections.OrderedDict()        # {(len, hash) of a log: the tables}: the last few logs
+_RS_LOCK = threading.Lock()
+
+
+def _table(rows, fix=None):
+    ev = collections.defaultdict(list)
+    for k, es in rows:
+        if fix:
+            for e in es:
+                fix(e)
+        ev[k] = es
+    return ev
+
+
+def rs_log(log):
+    """The tables of `c2scope c2force log` for a log's text, or None without the binary. A log without a `# c2force`
+    line has none: the empty tables, without a run."""
+    exe = rs_exe()
+    if exe is None:
+        return None
+    key = (len(log), hash(log))
+    with _RS_LOCK:
+        got = _RS_LOGS.get(key)
+        if got is not None:
+            _RS_LOGS.move_to_end(key)
+            return got
+    if "# c2force " in log:
+        d = json.loads(rs_text(exe, "log", log))
+    else:
+        d = {}
+
+    def slot_fix(e):
+        e["slot"] = tuple(e["slot"]) if e["slot"] is not None else None
+
+    def cand_fix(e):
+        e["temp"] = tuple(e["temp"])
+    cand = collections.defaultdict(list)
+    for fn, cs in d.get("destcand", []):
+        for c in cs:
+            cand_fix(c)
+        cand[fn] = cs
+    picks = collections.defaultdict(list)
+    for fn, r_, lex in d.get("picks", []):
+        picks[(fn, r_)] = lex
+    got = {"force": (_table(d.get("force", [])), dict((k, v) for k, v in d.get("echo", []))),
+           "slot": _table(d.get("slot", []), slot_fix), "colour": _table(d.get("colour", [])),
+           "order": (_table(d.get("order", [])), picks), "dest": (_table(d.get("dest", [])), cand),
+           "swap": _table(d.get("swap", [])), "spill": _table(d.get("spill", [])), "fpreg": _table(d.get("fpreg", [])),
+           "prio": _table(d.get("prio", [])), "riscify": _table(d.get("riscify", [])),
+           "scratch": _table(d.get("scratch", [])),
+           "force64": (_table(d.get("force64", [])), dict((k, v) for k, v in d.get("echo", []))),
+           "flowsites": d.get("flowsites", []), "inlinesites": d.get("inlinesites", [])}
+    with _RS_LOCK:
+        _RS_LOGS[key] = got
+        while len(_RS_LOGS) > 6:
+            _RS_LOGS.popitem(last=False)
+    return got
+
+
+def _log_table(name, py):
+    def f(log):
+        got = rs_log(log)
+        if got is None:
+            return py(log)
+        t = got[name]           # a caller may add to a table (a defaultdict): each gets its own
+        return tuple(_copy_table(x) for x in t) if isinstance(t, tuple) else _copy_table(t)
+    f.__name__, f.__doc__ = name + "_log", py.__doc__
+    return f
+
+
+def _copy_table(t):
+    c = collections.defaultdict(list) if isinstance(t, collections.defaultdict) else {}
+    for k, v in t.items():
+        c[k] = list(v) if isinstance(v, list) else v
+    return c
+
+
+def flow_sites(log, fname=None):
+    got = rs_log(log)
+    if got is None:
+        return flow_sites_py(log, fname)
+    return [(k, st, dict(info)) for f, k, st, info in got["flowsites"] if not fname or f in (fname, "_" + fname)]
+
+
+def inline_sites(log, fname=None):
+    got = rs_log(log)
+    if got is None:
+        return inline_sites_py(log, fname)
+    out = [dict(x) for x in got["inlinesites"] if not fname or x["func"] in (fname, "_" + fname)]
+    out.sort(key=lambda x: (x["func"], x["seq"]))
+    return out
+
+
+force_log = _log_table('force', force_log_py)
+slot_log = _log_table('slot', slot_log_py)
+colour_log = _log_table('colour', colour_log_py)
+order_log = _log_table('order', order_log_py)
+dest_log = _log_table('dest', dest_log_py)
+swap_log = _log_table('swap', swap_log_py)
+spill_log = _log_table('spill', spill_log_py)
+fpreg_log = _log_table('fpreg', fpreg_log_py)
+prio_log = _log_table('prio', prio_log_py)
+riscify_log = _log_table('riscify', riscify_log_py)
+scratch_log = _log_table('scratch', scratch_log_py)
 
 
 def scratch_picks(src, cl, keep, fname, asm_vs, lines=()):
@@ -6922,7 +7395,7 @@ def parse_force64(text):
     return m.group(1), reg
 
 
-def force_log64(log):
+def force_log64_py(log):
     """{directive index: [event]} from the x64 `# c2force` lines, and the directive echo."""
     ev, echo = collections.defaultdict(list), {}
     for ln in log.splitlines():
@@ -6939,6 +7412,9 @@ def force_log64(log):
         if len(f) > 3 and f[3] in ("directive", "unsupported", "bad"):
             echo[int(f[2])] = f[3]
     return ev, echo
+
+
+force_log64 = _log_table('force64', force_log64_py)
 
 
 def write_force64(path, directives, slots=(), colours=(), more=()):
@@ -8101,7 +8577,7 @@ def main64(argv):
     return EXIT["REVIEW"] if review else 0
 
 
-def directive_text(line):
+def directive_text_py(line):
     """A directive file's line without its comment, as the DLLs read it (c2trace.c; upstream's strip_comment): a line
     whose first word starts with `#` is a comment, otherwise `#` starts one only after a blank (`x#1` stays); blanks
     collapsed. '' for a comment or a blank line."""
@@ -8113,9 +8589,60 @@ def directive_text(line):
     return " ".join((s_[:m.start()] if m else s_).split())
 
 
+# Text helpers in the Rust engine (tools/c2rs/crates/c2force/src/text.rs), in this process; *_py: the Python
+# reference and fallback.
+def rs_textop(op, **kw):
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return None
+    try:
+        text = json.dumps(dict(kw, op=op))
+    except (TypeError, ValueError):
+        return None
+    if os.environ.get("C2FORCE_RS_RECORD") and op != "directive_text":
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write('{"cmd": "text", %s\n' % text[1:])
+    try:
+        return json.loads(m.c2force("text", text))
+    except ValueError as e:
+        raise SystemExit("c2force: the Rust text code failed (%s); C2SCOPE_PY=1 runs the Python code" % e)
+
+
+def directive_text(line):
+    """A directive file's line without its comment, as the DLLs read it (directive_text_py). One line is cheaper in
+    Python than a question to the engine: file_lines asks for a whole file at once."""
+    return directive_text_py(line)
+
+
+def call_stretches(a, b, srcl, targets, x64=False):
+    got = rs_textop("call_stretches", a=list(a), b=list(b), srcl=list(srcl or []), targets=list(targets), x64=bool(x64))
+    if got is None:
+        return call_stretches_py(a, b, srcl, targets, x64)
+    return tuple([tuple(x) for x in part] for part in got)
+
+
+def target_problems(text, target):
+    t = TARGETS[target]
+    got = rs_textop("target_problems", text=text, target=target, kinds=list(t["kinds"]), lines=t["lines"],
+                    line_bytes=t["line_bytes"], func=t["func"])
+    return target_problems_py(text, target) if got is None else got
+
+
+def wrap_comments(text, width):
+    got = rs_textop("wrap_comments", text=text, width=width)
+    return wrap_comments_py(text, width) if got is None else got
+
+
+def lever_meaning(label):
+    got = rs_textop("lever_meaning", label=label)
+    return lever_meaning_py(label) if got is None else got
+
+
 def file_lines(path):
     """The directive lines of a C2FORCE file (directive_text), in order."""
-    return [x for x in map(directive_text, file_text_lines(path)) if x]
+    lines = file_text_lines(path)
+    got = rs_textop("directive_text", lines=lines)
+    return [x for x in (got if got is not None else map(directive_text_py, lines)) if x]
 
 
 # --target upstream4: what spore-decomp's replay reads (tools/c2force/c2force.py and its vendored c2trace.c). Under it
@@ -8131,7 +8658,7 @@ TARGETS = {"upstream4": {"kinds": UPSTREAM4_KINDS, "lines": UPSTREAM4_MAX_LINES,
                          "line_bytes": UPSTREAM4_MAX_LINE_BYTES, "func": UPSTREAM4_MAX_FUNC}}
 
 
-def target_problems(text, target):
+def target_problems_py(text, target):
     """What a directive file's text breaks of a --target (TARGETS): a kind the target's replay does not read, more
     directive lines than its DLL reads, a line (a comment too) longer than it reads at once, a FUNC longer than it
     compares. [] = none."""
@@ -8155,7 +8682,7 @@ def target_problems(text, target):
     return out
 
 
-def wrap_comments(text, width):
+def wrap_comments_py(text, width):
     """`text` with every comment line longer than `width` bytes split at blanks into `#   ` continuation lines (a
     --target's DLL would read the rest of a long line as another line, and that one is not a comment)."""
     out = []
@@ -8607,7 +9134,7 @@ LEVER_CUT = {"true": "lex %(b)s stops computing from lex %(a)s's value (another 
                     "both through one base register at disjoint offsets)"}
 
 
-def lever_meaning(label):
+def lever_meaning_py(label):
     """One line for a schedwant perturbation (`ns:1-1`, `cut:2>3(anti)`, `unalias:14`, `a + b`): the source change it
     stands for (schedwant's MEANING, shortened)."""
     out = []

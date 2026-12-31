@@ -1438,6 +1438,7 @@ def rust_run(payload):
 class Recs(list):
     """analyse()'s records when the Rust engine made them: with its specs, tally and report texts."""
     specs = tally = report = report_wrong = None
+    swaps = swap_counts = None      # c2force's swap derive: [(K, note)], [(verdict, count)]
 
 
 def _site(s):
@@ -1466,6 +1467,7 @@ def analyse(f, bundle_f, orig, symkeys):
     out.specs = [(sp, [by_idx[i] for i in idxs]) for sp, idxs in ans["specs"]]
     out.tally = tuple(ans["tally"])
     out.report, out.report_wrong = ans["report"], ans["report_wrong"]
+    out.swaps, out.swap_counts = [tuple(x) for x in ans["swaps"]], [tuple(x) for x in ans["swap_counts"]]
     return out
 
 
@@ -1641,7 +1643,7 @@ def trace_bundle(src, cl, keep=None, func=None, trim=False):
     if rc:
         sys.stdout.write(out)
     symkeys.progress("traced: log %.1f MB; parsing" % (len(text) / 1e6))
-    funcs = symkeys.parse(text, hooks, img, want=(lambda n: c2trace.func_match(func, n)) if func else None)
+    funcs = symkeys.parse(text, hooks, img, want=(lambda n: c2trace.func_match(func, n)) if func else None, func=func)
     symkeys.progress("parsed %d function%s" % (len(funcs), "" if len(funcs) == 1 else "s"))
     ptrs, ildump = _parse_extra(text, img, si, len(roles), [p for p in ils], symkeys)
     asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")

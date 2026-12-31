@@ -73,9 +73,12 @@ The analyses of tools/c2force.py that need no compile run in the Rust engine whe
 | part | what it answers | Python reference |
 |---|---|---|
 | `review` | the return-value and the register-argument review of a forced compile | `return_review_py`, `call_review_py`, `il_return_py`, `il_calls_py` |
-| `log` | every `# c2force` line of a trace log, read once into the tables each report and search asks for | `force_log_py` .. `scratch_log_py` |
+| `log` | every `# c2force` line of a trace log, read once into the tables each report and search asks for (x64's, the flow sites and the inliner's sites too) | `force_log_py` .. `scratch_log_py`, `force_log64_py`, `flow_sites_py`, `inline_sites_py` |
 | `frame` | the slot, colour and colour-membership derives from the packer's snapshot and the original's offsets | `derive_slots_py`, `derive_colours_py`, `derive_members_py` |
 | `regs` | what the derive reads off a regs report: the rows a VAR names, the DLL's ordinals for `spill` / `fpreg` / `prio`, a prio line's number, the web holding a register, fpreg candidates, why a line was not reached | `colourings_py`, `spill_ordinals_py`, `prio_resolve_py`, .. |
+| `sched` | the order derive's chains: the chain of a wanted order, what it waits on in our DAG, the order closed over those predecessors, the `hold` lines worth a trial | `derive_orders_py`, `hold_pairs_py`, `chain_waits_py`, `dag_close_py` |
+| `flow` | the flow derive's candidate flips from the sites c2 met | `flow_candidates_py` |
+| `text` | a directive file's lines as the DLLs read them, a `--target`'s limits, the call census of two listings (inline derive), a schedwant lever in words | `directive_text_py`, `target_problems_py`, `call_stretches_py`, `lever_meaning_py` |
 | `c2scope opsites` | the swap derive's reading of the original's operand orders | `opsites.analyse_py`, `swap_lines_py` |
 
 The results are the Python code's: that code stays in c2force.py under the `*_py` names, runs when the engine is

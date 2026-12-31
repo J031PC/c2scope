@@ -212,7 +212,58 @@ def _str(v):
     return v[1:-1] if v.startswith('"') else None
 
 
-def parse(text, hooks, img, want=None):
+def parse_params():
+    """The build's parser options as `c2scope symkeys parse` reads them (crates/symkeys/src/parse.rs)."""
+    return dict(kind_class=KIND_CLASS, inl_ret=INL_RET, sort_ret=SORT_RET, skip=SKIP, free_by=FREE_BY, free_map=FREE_MAP,
+                free_default=FREE_DEFAULT, kind_shift=KIND_SHIFT, mem_src=bool(MEM_SRC), sort_disp=bool(SORT_DISP),
+                equiv_rel=bool(EQUIV_REL), hash_op0=HASH_OP0, wt_op0=WT_OP0, wt_idx=WT_IDX, opnames=OPNAMES,
+                ppc=c2trace.c2build.get("arch") == "ppc", pass1=c2trace.c2build.get("symkeys_wt_op0") is not None,
+                float_class=FLOAT_CLASS, tycls=TYCLS)
+
+
+def parse_rust(text, img, func=None):
+    """The export records and the function names of a log, parsed by `c2scope symkeys parse`; None without the
+    binary (or with C2SCOPE_PY=1)."""
+    if not rust_engine():
+        return None
+    import subprocess, tempfile
+    d = tempfile.mkdtemp(prefix="symkeys_parse_")
+    try:
+        log, cfg, out = (os.path.join(d, n) for n in ("log", "cfg.json", "out.json"))
+        with open(log, "w", encoding="utf-8", errors="replace", newline="") as fp:
+            fp.write(text)
+        with open(cfg, "w") as fp:
+            json.dump(dict(log=log, out=out, want=func or None, roles=[ROLE[i] for i in range(len(ROLE))], base=img.base,
+                           text_vsize=c2trace.TEXT_HDR_VSIZE, has_table=bool(c2trace.c2build.table()),
+                           funcs=[[va, img.by_va[va]["size"], img.by_va[va]["symbol"]] for va in img.starts],
+                           build=c2trace.c2build.name(), params=parse_params()), fp)
+        r = subprocess.run([RUST_BIN, "symkeys", "parse", cfg], capture_output=True, text=True)
+        if r.returncode:
+            sys.stderr.write("symkeys: c2scope symkeys parse failed (%s): the Python parser runs\n" % r.stderr.strip()[-300:])
+            return None
+        with open(out) as fp:
+            return json.load(fp)
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def parse(text, hooks, img, want=None, func=None):
+    """-> [Func] in compile order. With `func` (the --func value `want` stands for) or no `want`, the Rust parser
+    runs when it is built: the functions are then from_json() of its export (each has export_rec); parse_py is the
+    Python parser, the fallback and the reference (tests/symkeys_parse_diff.py)."""
+    if want is None or func:
+        r = parse_rust(text, img, func if want is not None else None)
+        if r is not None:
+            SEEN_NAMES[:] = r["seen"]
+            funcs = from_json(r["funcs"])
+            for f, lno in zip(funcs, r["order"]):
+                f.order = lno
+            return funcs
+    return parse_py(text, hooks, img, want)
+
+
+def parse_py(text, hooks, img, want=None):
     """-> [Func] in compile order.  c2 17.00 compiles each function on one of its worker threads (SymInit and the
     symbol table are per thread): the log's `# thread N` lines say whose events follow, and each thread's events
     are parsed on their own; functions are ordered by their SymInit.
@@ -924,7 +975,7 @@ def _parse_order(f, nopt, v, bykey):
     the opcode of the leaf's single definition (the subtree a temporary stands for)."""
     def num(x):
         return int(x, 16) if x not in ("?", None) else None
-    vals = [num(x) for x in v] + [None] * 12
+    vals = [num(x) for x in v] + [None] * 16      # (16: a row of 11 fields still has the 2nd / 3rd sources' slots)
     op, line, ty = vals[0], vals[1], vals[2]
     ops = []
     for kind, w, key, dop in (vals[3:7], vals[7:11]):
@@ -3190,7 +3241,7 @@ def trace(src, cl, imm=False, func=None, trim=False):
     progress("traced%s: log %.1f MB; parsing" % (" (from the compile cache)" if hit else "", len(text) / 1e6))
     if rc:
         sys.stdout.write(out)
-    funcs = parse(text, hooks, img, want=(lambda n: c2trace.func_match(func, n)) if func else None)
+    funcs = parse(text, hooks, img, want=(lambda n: c2trace.func_match(func, n)) if func else None, func=func)
     progress("parsed %d function%s%s" % (len(funcs), "" if len(funcs) == 1 else "s",
                                          " (those matching --func; the others left out)" if func else ""))
     return funcs
@@ -3199,6 +3250,9 @@ def trace(src, cl, imm=False, func=None, trim=False):
 def to_json(funcs):
     out = []
     for f in funcs:
+        if getattr(f, "export_rec", None) is not None:      # loaded from an export (from_json, the Rust parser)
+            out.append(f.export_rec)
+            continue
         idx = {id(s): i for i, s in enumerate(f.syms)}
         wn, wix = [], {}
 

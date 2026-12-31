@@ -34,7 +34,7 @@ def rec(r):
 def one(path, extra):
     """Run inside the bundle's build: compare every function; prints `cases ok` and the differences."""
     import io
-    import opsites, symkeys, tsweep
+    import opsites, symkeys, tsweep, c2force
     b = opsites.load_json(path)
     funcs = symkeys.from_json(b["export"])
     others = [o for o in (opsites.load_json(p) for p in extra if p.endswith((".json", ".json.gz"))) if isinstance(o, dict) and "funcs" in o]
@@ -61,7 +61,9 @@ def one(path, extra):
                     out, out2 = io.StringIO(), io.StringIO()
                     opsites.report(f, recs, specs, bf["listing"], orig, symkeys, out=out, show_all=True)
                     opsites.report(f, recs, specs, bf["listing"], orig, symkeys, out=out2, show_all=False)
+                    sw, sc = c2force.swap_lines_py("F", f, recs, symkeys)
                     py = dict(name=f.name, report=out.getvalue(), report_wrong=out2.getvalue(), recs=[rec(r) for r in recs],
+                              swaps=[[k, t] for _f, k, t in sw], swap_counts=[[k, n] for k, n in sc.items()],
                               specs=[[sp, [r["idx"] for r in rs]] for sp, rs in specs], tally=list(opsites.tally(f, recs)))
                 except SystemExit as e:
                     py = dict(error=str(e))

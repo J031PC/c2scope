@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""The Rust c2force code (tools/c2rs/crates/c2force) against the Python reference in tools/c2force.py.
+
+    uv run python tests/c2force_rs_diff.py [CASES.json.gz ..] [-v]
+    uv run python tests/c2force_rs_diff.py --asm A.asm B.asm ..      (asm_cases)
+    uv run python tests/c2force_rs_diff.py --logs LOG|DIR ..         (log_cases)
+
+Log tables (log.rs): the saved logs tests/data/c2force/rs/*.log.gz (the `# c2force` lines of forced compiles), each
+table of force_log .. scratch_log from both.
+
+Frame derives (frame.rs): recorded `frame` payloads (a slots snapshot and the original's offsets) through derive_slots_py,
+derive_colours_py and derive_members_py and through the binary, with the votes moved (frame_variants).
+
+Regs helpers (regs.rs): recorded regs reports (the part c2force.py hands over), every op asked for each of the
+report's names, rows and registers (regs_cases).
+
+Reviews (review.rs): every call of il_return, return_review, il_calls and call_review is run in both and compared.
+Without arguments the cases are the fixtures tests/data/c2force/rs/*.json.gz, plus variants made from each: every
+of: no original, no unforced compile, the unforced compile as the forced one, the directive lines with and
+without a `slot` line, each return kind. A new fixture: run anything that reviews
+(the probes tests/probes/c2force_retval.py and c2force_regarg.py made probes.json.gz) with C2FORCE_RS_RECORD=FILE
+(one case per line), then gzip the lines as one JSON list.
+"""
+import glob
+import gzip
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "tools"))
+import c2force as C  # noqa: E402
+
+
+def rows(d):
+    if d is None:
+        return None
+    r = C.Rows(tuple(x) for x in d["rows"])
+    r.text = None if d.get("text") is None else {int(a): t for a, t in d["text"].items()}
+    r.callee = None if d.get("callee") is None else {int(a): t for a, t in d["callee"].items()}
+    return r
+
+
+def variants(c):
+    yield c
+    if c["op"] in ("ret", "call"):
+        for drop in (("orig",), ("unforced",), ("orig", "unforced")):
+            yield dict(c, **{k: None for k in drop})
+        yield dict(c, unforced=c["forced"])
+        yield dict(c, orig=c["unforced"])
+        fam = ("eax", "edx", "ecx") if c["arch"] == "x86" else ("rax", "rcx", "rdx", "r8", "xmm0")
+        for r in fam:
+            yield dict(c, lines=["reg F v %s" % r])
+            yield dict(c, lines=["scratch F t1 %s" % r, "slot F x -8"], unforced=c["forced"])
+    if c["op"] == "ret":
+        for k in ("void", "int", "int64", "x87", "xmm", "other", "mixed"):
+            yield dict(c, kind=k)
+    if c["op"] == "call":
+        for sl in ([], [0], [1], [0, 1], [2, 3]):
+            yield dict(c, calls=[[k, sl, n] for k, _s, n in c["calls"]])
+        yield dict(c, calls=[["indirect", s, n] for _k, s, n in c["calls"]])
+
+
+def asm_cases(paths):
+    """--asm A.asm B.asm ..: cases from our listings of one source by several compiles (other flags or builds): each
+    function of A as the forced code and the original, the same function of the next listing as the unforced compile;
+    its calls as the IL would name them, passing nothing."""
+    import re
+    import tsweep
+    out = []
+    for k, path in enumerate(paths):
+        other = paths[(k + 1) % len(paths)]
+        names = re.findall(r"^(\S+)\s+PROC\b", open(path, errors="replace").read(), re.M)
+        for fn in names:
+            try:
+                f = C.rows_x86(tsweep.listing_instrs(path, fn))
+                u = C.rows_x86(tsweep.listing_instrs(other, fn))
+            except (Exception, SystemExit):
+                continue
+            if not f:
+                continue
+            rw = lambda r: None if r is None else C._rs_rows(r)
+            calls = [[key, [], []] for key in dict.fromkeys((f.callee or {}).values()) if key]
+            base = {"arch": "x86", "how": "h", "forced": rw(f), "orig": rw(f), "unforced": rw(u), "lines": []}
+            out.append(dict(base, op="ret", kind="void"))
+            if calls:
+                out.append(dict(base, op="call", calls=calls))
+    return out
+
+
+LOGS = ("force", "slot", "colour", "order", "dest", "swap", "spill", "fpreg", "prio", "riscify", "scratch")
+
+
+def canon(x):
+    if isinstance(x, dict):
+        return {repr(k): canon(v) for k, v in x.items() if v != []}
+    if isinstance(x, (list, tuple)):
+        return [canon(v) for v in x]
+    return x
+
+
+def log_cases(paths):
+    """--logs LOG|DIR ..: each *_log table of c2force.py (force_log .. scratch_log) from the Rust reader (log.rs)
+    against its Python scan, on trace logs of forced compiles (a DIR: every c2trace.log under it; .gz is read).
+    -> (cases, differing)."""
+    n = bad = 0
+    logs = []
+    for p in paths:
+        if os.path.isdir(p):
+            logs += [os.path.join(d, f) for d, _s, fs in os.walk(p) for f in fs if f == "c2trace.log"]
+        else:
+            logs.append(p)
+    for p in sorted(logs):
+        text = (gzip.open(p, "rt", errors="replace") if p.endswith(".gz") else open(p, errors="replace")).read()
+        for name in LOGS:
+            py = canon(getattr(C, name + "_log_py")(text))
+            rs = canon(getattr(C, name + "_log")(text))
+            n += 1
+            if json.loads(json.dumps(py)) != json.loads(json.dumps(rs)):
+                bad += 1
+                if bad <= 3:
+                    a_, b_ = json.dumps(py, sort_keys=True), json.dumps(rs, sort_keys=True)
+                    k = next((i for i, (x, y) in enumerate(zip(a_, b_)) if x != y), min(len(a_), len(b_)))
+                    print("DIFF %s %s_log\n  py ..%s\n  rs ..%s" % (p, name, a_[max(0, k - 200):k + 200],
+                                                                  b_[max(0, k - 200):k + 200]))
+        for name, py_, rs_ in (("force_log64", C.force_log64_py, C.force_log64), ("flow_sites", C.flow_sites_py, C.flow_sites),
+                               ("inline_sites", C.inline_sites_py, C.inline_sites)):
+            fns = [None] + sorted({x.split()[3] for x in text.splitlines() if x.startswith(("# c2force flow ", "# c2force inline-site "))
+                                   and len(x.split()) > 3})[:3]
+            for fn in ([None] if name == "force_log64" else fns):
+                py, rs = (canon(py_(text)), canon(rs_(text))) if name == "force_log64" else (py_(text, fn), rs_(text, fn))
+                n += 1
+                if json.loads(json.dumps(py)) != json.loads(json.dumps(rs)):
+                    bad += 1
+                    if bad <= 3:
+                        print("DIFF %s %s(%s)\n  py %s\n  rs %s" % (p, name, fn, json.dumps(py)[:600], json.dumps(rs)[:600]))
+    return n, bad
+
+
+def frame_both(c):
+    """A recorded `frame` payload (frame.rs) through the Python derives and the binary."""
+    s = dict(c["s"], elems={int(k): v for k, v in c["s"]["elems"].items()},
+             listing={int(k): v for k, v in c["s"]["listing"].items()})
+    om = {i: (o, n, t) for i, o, n, t in c["om"]}
+    rs = C.rs_call("frame", {k: v for k, v in c.items() if k != "cmd"})
+    if c["op"] == "slots":
+        import c2ffollow
+        del c2ffollow.WANTS[:]
+        offs = None if c["offs"] is None else {int(k): v for k, v in c["offs"].items()}
+        out, agree = C.derive_slots_py(s, {"offs": offs or {}}, om, {"frames": (None, c["frame"])}, offs is not None)
+        py = {"out": [list(x) for x in out], "agree": agree,
+              "conflicts": [[w["a"], w["b"], w["offset"], w["wants"][1:]] for w in c2ffollow.WANTS]}
+        seen, cf = [], []                   # note_conflict keeps the first of a pair, either way round
+        for x in rs["conflicts"]:
+            if (x[0], x[1]) not in seen and (x[1], x[0]) not in seen:
+                seen.append((x[0], x[1]))
+                cf.append(x)
+        return py, dict(rs, conflicts=cf)
+    if c["op"] == "colours":
+        names = c.get("names")
+        name = (lambda s_, i: names[str(i)]) if names else None
+        return [list(x) for x in C.derive_colours_py(s, om, c["fname"], tuple(c["widths"]), name, c["up"])], rs
+    return [list(x) for x in C.derive_members_py(s, om, c["fname"])], rs
+
+
+def frame_variants(c):
+    """The case, and the same with the votes moved: every element's offset shifted, two elements' offsets traded,
+    one element's votes split, the model's offsets left out."""
+    yield c
+    om = c["om"]
+    for d in (4, -4, 1, 8):
+        yield dict(c, om=[[i, o + d, n, t] for i, o, n, t in om])
+    for k in range(len(om) - 1):
+        m = [list(x) for x in om]
+        m[k][1], m[k + 1][1] = m[k + 1][1], m[k][1]
+        yield dict(c, om=m)
+        m = [list(x) for x in om]
+        m[k][1] = m[k + 1][1]
+        yield dict(c, om=m)
+        m = [list(x) for x in om]
+        m[k][2], m[k][3] = 1, 2
+        yield dict(c, om=m)
+    if c["op"] == "slots":
+        yield dict(c, offs=None)
+        yield dict(c, frame=None)
+    if c["op"] == "colours":
+        yield dict(c, up=not c["up"], widths=[2, 4, 8, 16])
+
+
+REGS8 = ("eax", "ecx", "edx", "ebx", "esi", "edi", "ebp")
+
+
+def regs_cases(c):
+    """Every regs.rs op on a recorded report (the `fn` of a `regs` payload), for each of its names, rows and
+    registers: [(what, the Python answer, the Rust answer)]. The Python side runs under C2SCOPE_PY=1 (all Python)."""
+    d = c["fn"]
+    if d is None:
+        return []
+    fn = dict(d, immof={(a, b): v for a, b, v in d["immof"]})
+    if not fn["fp"]:
+        fn.pop("fp")
+    rows = fn["rows"]
+    rowno = lambda rs: [next(k for k, x in enumerate(rows) if x is r) for r in rs]
+    names = list(dict.fromkeys([r["name"] for r in rows] + [C.c2regs.kname(r) for r in rows if C.c2regs.kname(r)] +
+                               list(fn["_fields"].values()) + ["t99999", "nosuch"]))
+    vars_ = names + [n + "#1" for n in names[:12]] + [n + "#2" for n in names[:12]] + [n + "#9" for n in names[:3]]
+    miss = c.get("missing") or [["nosuch", "local", "optimised away"]]
+    asks = [("colourings", dict(name=n), lambda n=n: rowno(C.colourings_py(fn, n))) for n in names]
+    asks += [("prio_rows", dict(var=v), lambda v=v: rowno(C.prio_rows_py(fn, v))) for v in vars_]
+    asks += [("fp_rows", dict(var=v), lambda v=v: rowno(C.fp_rows_py(fn, v))) for v in names]
+    asks += [("so_pass", dict(row=k), lambda k=k: [C._so_pass_py(fn, rows[k])]) for k in range(len(rows))]
+    ords = lambda o: {"k": sorted([a, b, j] for (a, b), j in o.items() if a != "_seen"),
+                      "seen": sorted(([b, j] for (a, b), j in o.items() if a == "_seen"), key=repr)}
+    asks += [("spill_ordinals", dict(classes=list(cl)), lambda cl=cl: ords(C.spill_ordinals_py(fn, cl)))
+             for cl in ((0, None), (1,), (0, 1, None), (2,))]
+    asks += [("fp_ordinals", {}, lambda: ords(C.fp_ordinals_py(fn)))]
+    pairs = [(v, o) for v in vars_[:14] for o in vars_[:14] if v != o]
+    asks += [("prio_resolve", dict(var=v, mode="%s:%s" % (rel, o)), lambda v=v, o=o, rel=rel:
+              list(C.prio_resolve_py(fn, v, "%s:%s" % (rel, o)))) for v, o in pairs for rel in ("before", "after")]
+    asks += [("prio_resolve", dict(var=vars_[0], mode=m), lambda m=m: list(C.prio_resolve_py(fn, vars_[0], m)))
+             for m in ("first", "last", "7")]
+    for v in vars_[:40]:
+        regs = [["F", v, r] for r in REGS8]
+        asks += [("prio_candidates", dict(regs=regs), lambda regs=regs: [
+            [regs.index(list(d_)), ln] for d_, ln in C.prio_candidates_py(fn, [tuple(x) for x in regs], "F")])]
+    asks += [("holder", dict(e=dict(gr=r.get("gr"), had=r.get("out"), want=w, var=r["name"])), lambda r=r, w=w:
+              C.holder_py(fn, dict(gr=r.get("gr"), had=r.get("out"), want=w, var=r["name"])))
+             for r in rows[:60] for w in REGS8]
+    asks += [("spilled_webs", dict(var=v), lambda v=v: C.spilled_webs_py(fn, v)) for v in vars_]
+    asks += [("reg_targets", dict(name=n, fr=fr), lambda n=n, fr=fr: list(C.reg_targets_py(fn, n, fr)))
+             for n in names for fr in (None, "eax", "esi")]
+    asks += [("fp_candidates", {}, lambda: [[nm, w, rowno([r])[0]] for nm, w, r in C.fp_candidates_py(fn)])]
+    asks += [("not_reached", dict(var=v, missing=miss), lambda v=v: C.not_reached_py(fn, v)) for v in vars_]
+    out = []
+    old, old_missing = os.environ.get("C2SCOPE_PY"), C.c2regs.missing
+    C.c2regs.missing = lambda _fn: [tuple(m) for m in miss]
+    try:
+        for op, kw, py in asks:
+            os.environ["C2SCOPE_PY"] = "1"
+            try:
+                want = py()
+            except KeyError:                # a question the Python code cannot take (a row without a GLOBREG)
+                continue
+            finally:
+                os.environ.pop("C2SCOPE_PY")
+            got = C.rs_regs(op, fn, **kw)
+            if op.endswith("ordinals"):
+                got = {"k": sorted(got["k"]), "seen": sorted(got["seen"], key=repr)}
+            out.append(("%s %s" % (op, json.dumps(kw)[:200]), want, got))
+    finally:
+        C.c2regs.missing = old_missing
+        if old is not None:
+            os.environ["C2SCOPE_PY"] = old
+        else:
+            os.environ.pop("C2SCOPE_PY", None)
+    return out
+
+
+class FakeRegion:
+    """A schedwant Region as dag_preds reads it, from a predecessor map {lex: [predecessor lex]}."""
+
+    def __init__(self, pred):
+        self.pred = {int(k): [int(x) for x in v] for k, v in pred.items()}
+        lex = set(self.pred) | {x for v in self.pred.values() for x in v}
+        self.N = {x: {"lex": x, "unit": 0} for x in lex}
+
+    def holds(self):
+        return [(a, b) for b, ps in self.pred.items() for a in ps]
+
+
+def pure_both(c):
+    """(Python's answer, Rust's) for one recorded or generated question of the sched, flow and text parts."""
+    cmd, op = c["cmd"], c["op"]
+    rs = json.loads(sys.modules["c2scope_py"].c2force(cmd, json.dumps({k: v for k, v in c.items() if k != "cmd"})))
+    if cmd == "flow":
+        return [list(x) for x in C.flow_candidates_py([tuple(x) for x in c["sites"]])], rs
+    if cmd == "text":
+        if op == "directive_text":
+            return [C.directive_text_py(x) for x in c["lines"]], rs
+        if op == "target_problems":
+            C.TARGETS["_test"] = dict(kinds=tuple(c["kinds"]), lines=c["lines"], line_bytes=c["line_bytes"], func=c["func"])
+            name = c["target"]
+            C.TARGETS[name] = C.TARGETS.pop("_test")
+            return C.target_problems_py(c["text"], name), rs
+        if op == "wrap_comments":
+            return C.wrap_comments_py(c["text"], c["width"]), rs
+        if op == "lever_meaning":
+            return C.lever_meaning_py(c["label"]), rs
+        os.environ["C2SCOPE_PY"] = "1"
+        try:
+            return [list(x) for x in C.call_stretches_py(c["a"], c["b"], c["srcl"], c["targets"], c["x64"])], rs
+        finally:
+            os.environ.pop("C2SCOPE_PY")
+    pred = lambda d: {int(k): set(v) for k, v in d.items()}
+    if op == "chain_of":
+        return C._chain_of_py(c["want"], c["lexo"]), rs
+    if op == "chain_runs":
+        return C.chain_runs_py(c["ch"], {tuple(x) for x in c["bad"]}), rs
+    if op == "chain_waits":
+        return C.chain_waits_py(c["ch"], pred(c["pred"])), rs
+    if op == "dag_close":
+        return C.dag_close_py(c["want"], {int(k): v for k, v in c["pred"].items()}), rs
+    if op == "derive_orders":
+        regions = [(k, None, lexo, want, how, (FakeRegion(pr), want) if pr is not None else None)
+                   for k, lexo, want, how, pr in c["regions"]]
+        return C.derive_orders_py(regions, c["fname"]), rs
+    if op == "hold_pairs":
+        chains = [(f, r, C.Hold(ch) if h else ch) for f, r, ch, h in c["chains"]]
+        refused = {k: [(a, b, set(ps)) for a, b, ps in v] for k, v in c["refused"]}
+        dags = {r: (FakeRegion(pr) if pr is not None else None, None) for r, pr in c["dags"]}
+        return C.hold_pairs_py(chains, refused, dags), rs
+    raise ValueError(op)
+
+
+def generated():
+    """Questions made here (a fixed seed): chains and DAGs of every small shape, flow sites, directive texts."""
+    import random
+    R = random.Random(20261230)
+    out = []
+    for _ in range(400):
+        n = R.randint(2, 12)
+        lexo = [x + 1 for x in range(n)]
+        want = lexo[:]
+        for _k in range(R.randint(0, 4)):
+            i, j = R.randrange(n), R.randrange(n)
+            want[i], want[j] = want[j], want[i]
+        pred = {}
+        for b in lexo:
+            ps = [a for a in lexo if a < b and R.random() < 0.25]
+            if ps:
+                R.shuffle(ps)
+                pred[str(b)] = ps
+        ch = C._chain_of_py(want, lexo)
+        bad = [[a, b] for a, b in zip(ch, ch[1:]) if R.random() < 0.3]
+        out += [dict(cmd="sched", op="chain_of", want=want, lexo=lexo),
+                dict(cmd="sched", op="chain_waits", ch=want, pred=pred),
+                dict(cmd="sched", op="dag_close", want=want, pred=pred),
+                dict(cmd="sched", op="derive_orders", fname="_f", regions=[
+                    [7, lexo, want, "test", pred], [8, lexo, want, "asm", None], [9, lexo, None, "x", None]])]
+        if ch:
+            out.append(dict(cmd="sched", op="chain_runs", ch=ch, bad=bad))
+        refused = [[0, [[a, b, sorted(R.sample(lexo, R.randint(1, min(3, n))))] for a, b in bad]]] if bad else []
+        out.append(dict(cmd="sched", op="hold_pairs", chains=[["_f", 7, ch, False], ["_f", 7, ch, True], ["_f", 3, ch, False]],
+                        refused=refused + ([[2, refused[0][1]]] if refused else []), dags=[[7, pred], [3, None]]))
+    kinds = ["tailmerge", "codemotion", "cse", "blockmove", "headmerge", "ftail", "crossjump"]
+    for _ in range(300):
+        sites = []
+        for _k in range(R.randint(1, 9)):
+            k = R.choice(kinds)
+            site = "L%d%s%s" % (R.randint(1, 6), ",L%d" % R.randint(1, 6) if k == "tailmerge" else "",
+                                "#%d" % R.randint(1, 2) if R.random() < 0.4 else "")
+            if k == "tailmerge":
+                info = R.choice([{"walk": R.randint(-1, 5)}, {"size": R.randint(1, 40), "limit": 20},
+                                 {"walk": R.randint(1, 5), "size": R.randint(1, 40), "limit": 20}])
+            elif k == "codemotion":
+                info = {"size": R.randint(1, 40), "limit": R.choice([10, 20])}
+            else:
+                info = R.choice([{"ret": 0}, {"ret": 1}, {}, {"ret": 3}])
+            sites.append([k, site, info])
+        out.append(dict(cmd="flow", op="candidates", sites=sites))
+    words = ["reg", "_f", "t12#1", "esi", "#", "# note", "order", "0", "3 < 4", "x#1", "\t", "  ", "slot", "hold", "?f@@YAHXZ" * 30,
+             "a" * 600, "#   refused", "caf\u00e9", "prio"]
+    texts = []
+    for _ in range(200):
+        lines = [" ".join(R.choice(words) for _k in range(R.randint(0, 9))) for _l in range(R.randint(0, 80))]
+        texts.append("\n".join(lines) + R.choice(["", "\n", "\r\n"]))
+    for t in texts:
+        out += [dict(cmd="text", op="directive_text", lines=t.splitlines(True)),
+                dict(cmd="text", op="target_problems", text=t, target="upstream4", kinds=["reg", "scratch", "slot", "order"],
+                     lines=R.choice([5, 64]), line_bytes=R.choice([60, 511]), func=R.choice([8, 255])),
+                dict(cmd="text", op="wrap_comments", text=t, width=R.choice([40, 100, 511]))]
+    for lab in ["ns:1-1", "ns:12+1", "unalias:14", "alias:3", "cut:2>3(anti)", "cut:2>3(true)", "cut:4>9(mem+anti)", "cut:1>2(output)",
+                "cut:1>2(control)", "cut:1>2(volatile)", "cut:1>2(weird)", "lat0:3>5", "a + b", "ns:1-1 + cut:2>3(mem)", "x"]:
+        out.append(dict(cmd="text", op="lever_meaning", label=lab))
+    ins = ["mov eax, [esp+4]", "call _f", "add eax, 1", "push esi", "call _g", "ret", "mov ecx, 0x10", "lea edx, [eax+ecx*2]",
+           "call dword ptr [eax+8]", "xor eax, eax", "mov rax, r8", "movss xmm0, xmm1"]
+    for _ in range(300):
+        a = [R.choice(ins) for _k in range(R.randint(0, 40))]
+        b = a[:]
+        for _k in range(R.randint(0, 6)):
+            if b and R.random() < 0.5:
+                del b[R.randrange(len(b)):][:R.randint(1, 4)]
+            else:
+                q = R.randrange(len(b) + 1)
+                b[q:q] = [R.choice(ins) for _j in range(R.randint(1, 4))]
+        out.append(dict(cmd="text", op="call_stretches", a=a, b=b, srcl=[R.choice([None, k // 3]) for k in range(len(a))],
+                        targets=[x.split()[-1] if x.startswith("call") else None for x in a], x64=R.random() < 0.3))
+    return out
+
+
+def both(c):
+    if c.get("cmd") == "frame":
+        return frame_both(c)
+    a = c["arch"]
+    if c["op"] == "il_return":
+        return list(C.il_return_py(c["il"])), C.rs_review("il_return", a, il=c["il"])
+    if c["op"] == "il_calls":
+        return ([[k, sorted(s), n] for k, s, n in C.il_calls_py(c["il"], a)], C.rs_review("il_calls", a, il=c["il"]))
+    f, o, u = rows(c["forced"]), rows(c["orig"]), rows(c["unforced"])
+    if c["op"] == "ret":
+        return ([list(x) for x in C.return_review_py(a, c["kind"], c["how"], f, o, u, c["lines"])],
+                C.rs_review("ret", a, kind=c["kind"], how=c["how"], forced=f, orig=o, unforced=u, lines=c["lines"]))
+    calls = [(k, frozenset(s), n) for k, s, n in c["calls"]]
+    py = [list(x) for x in C.call_review_py(a, calls, c["how"], f, o, u, c["lines"])] if f is not None else []
+    kf = C._occurrences(f, C.call_sites(f)) if f is not None else {}
+    py = {"review": py, "helpers": sorted({kf[k][0] or "?" for k, v in C.call_passed(calls, kf).items() if v is None}),
+          "lost": C.unpaired_calls(calls, kf)}
+    return py, C.rs_review("call", a, calls=c["calls"], how=c["how"], forced=f, orig=o, unforced=u, lines=c["lines"])
+
+
+def main():
+    args = [x for x in sys.argv[1:] if not x.startswith("-")]
+    verbose = "-v" in sys.argv
+    if C.rs_review("il_return", "x86", il=[]) is None:
+        print("c2force_rs_diff: no c2scope binary (cargo build --release in tools/c2rs): nothing compared")
+        return 0
+    if "--logs" in sys.argv:
+        n, bad = log_cases(args)
+        print("c2force_rs_diff: %d of %d the same (log tables)" % (n - bad, n))
+        return 1 if bad else 0
+    files = args or sorted(glob.glob(os.path.join(HERE, "data", "c2force", "rs", "*.json.gz")))
+    ln, lbad = log_cases(sorted(glob.glob(os.path.join(HERE, "data", "c2force", "rs", "*.log.gz")))) if not args else (0, 0)
+    if "--asm" in sys.argv:
+        files = [None]
+    n = bad = 0
+    for path in files + ([] if args else ["generated"]):
+        if path is None:
+            cases, path = asm_cases(args), "--asm"
+        elif path == "generated":
+            cases = generated()
+        else:
+            with gzip.open(path, "rt") as f:
+                cases = json.load(f)
+        for c in cases:
+            if c.get("cmd") in ("sched", "flow", "text"):
+                py, rs = pure_both(c)
+                n += 1
+                if json.loads(json.dumps(py)) != rs:
+                    bad += 1
+                    if verbose or bad <= 3:
+                        print("DIFF %s %s %s\n  in %s\n  py %s\n  rs %s" % (os.path.basename(path), c["cmd"], c["op"],
+                              json.dumps(c)[:600], json.dumps(py)[:800], json.dumps(rs)[:800]))
+                continue
+            if c.get("cmd") == "regs":
+                for what, py, rs in regs_cases(c):
+                    n += 1
+                    if json.loads(json.dumps(py)) != rs:
+                        bad += 1
+                        if verbose or bad <= 3:
+                            print("DIFF %s regs %s\n  py %s\n  rs %s" % (os.path.basename(path), what,
+                                                                         json.dumps(py)[:800], json.dumps(rs)[:800]))
+                continue
+            seen = set()
+            for v in (frame_variants(c) if c.get("cmd") == "frame" else variants(c)):
+                key = json.dumps(v, sort_keys=True)
+                if key in seen:
+                    continue
+                seen.add(key)
+                py, rs = both(v)
+                n += 1
+                if json.loads(json.dumps(py)) != rs:
+                    bad += 1
+                    if verbose or bad <= 3:
+                        print("DIFF %s %s\n  py %s\n  rs %s" % (os.path.basename(path), v["op"], json.dumps(py)[:1500],
+                                                               json.dumps(rs)[:1500]))
+    n, bad = n + ln, bad + lbad
+    print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

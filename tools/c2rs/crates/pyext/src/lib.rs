@@ -7,6 +7,14 @@ use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
 use std::collections::HashMap;
 
+/// c2force(cmd, text) -> str: one question of tools/c2force.py's Rust parts (crates/c2force `call`: review, frame,
+/// log), answered as JSON text. The GIL is released while it runs (the derive asks from several threads).
+#[pyfunction]
+#[pyo3(name = "c2force")]
+fn c2force_call(py: Python<'_>, cmd: &str, text: &str) -> PyResult<String> {
+    py.allow_threads(|| ::c2force::call(cmd, text)).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
 /// lev(a, b) -> int: x64metrics.lev over two sequences of str.
 #[pyfunction]
 fn lev(a: Vec<String>, b: Vec<String>) -> usize {
@@ -101,6 +109,7 @@ fn split_sval(py: Python<'_>, s: &str) -> PyResult<Vec<PyObject>> {
 
 #[pymodule]
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(c2force_call, m)?)?;
     m.add_function(wrap_pyfunction!(lev, m)?)?;
     m.add_function(wrap_pyfunction!(opcodes, m)?)?;
     m.add_function(wrap_pyfunction!(icount_align, m)?)?;
