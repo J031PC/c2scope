@@ -254,6 +254,12 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   per opcode, how many instances take `[esp+..]` / `[ebp-..]` as their source against a register, where the two
   sides differ by 4 or more and a fifth. The side with more has those values in memory (objects on the frame) and the
   load folded into the one use; the other has them in registers.
+- `values: the original reads memory through a pointer 16 times and the draft 4 .. Displacements read more often in
+  the original (original vs draft): +0x4 5 vs 1, +0x0 5 vs 1`: reads `[reg + disp]` through one non-frame register,
+  counted per displacement; printed when one side has at least 6 more and a fifth more, on displacements it reads
+  at least twice more often. That side's source reads the member at each use (`p->n` written out, an accessor, a
+  store or call between two reads), the other's keeps a local: docs/c2/loadcse.md says which reads c2 reuses and
+  which it reloads.
 - `the draft has N more store(s) to frame slots and M more load(s) from them`: moves (`mov`, `movss`, `movaps`,
   `fstp`, `fld` ..) to and from `[esp+..]` / `[ebp-..]`. A value stored and read back is an object on that side (a
   class temporary, a by-value argument or result, a local whose address is taken) where the other side has a scalar

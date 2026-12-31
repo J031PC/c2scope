@@ -174,3 +174,29 @@ def neartriage_region_swap_tests():
 
 
 neartriage_region_swap_tests()
+
+
+def neartriage_member_tests():
+    # values: one side reads members through the pointer at each use, the other keeps locals (neartriage_counts/member.cpp)
+    if X64 or ARCH or lacking("rules"):
+        return
+    d = tempfile.mkdtemp(prefix="ntmem_")
+    nt, obj = os.path.join(HERE, "tools", "neartriage.py"), os.path.join(d, "m.obj")
+    subprocess.run([sys.executable, os.path.join(HERE, "tools", "msvc.py"), "cl", "/nologo", "/c", "/O2", "/TP", "/GS-",
+                    "/Fo" + obj, os.path.join(HERE, "tests", "data", "neartriage_counts", "member.cpp")],
+                   capture_output=True, cwd=HERE)
+    for fn in ("reread", "cached"):
+        subprocess.run([sys.executable, nt, "listing", obj, "--func", "?%s@@" % fn, "-o", os.path.join(d, fn + ".s")],
+                       capture_output=True, cwd=HERE)
+    run = lambda a, b: subprocess.run([sys.executable, nt, os.path.join(d, a + ".s"), os.path.join(d, b + ".s")],
+                                      capture_output=True, text=True, cwd=HERE).stdout
+    o1, o2, o3 = run("reread", "cached"), run("cached", "reread"), run("reread", "reread")
+    check("neartriage: many more reads [reg + disp] of the same displacements on one side is a `values:` line (the "
+          "members read again through the pointer against kept in locals), either way round, with loadcse.md named; "
+          "none for equal listings",
+          ("values: the original reads memory through a pointer" in o1 and "+0x4 " in o1 and "docs/c2/loadcse.md" in o1,
+           "values: the draft reads memory through a pointer" in o2, "reads memory through a pointer" in o3),
+          (True, True, False))
+
+
+neartriage_member_tests()

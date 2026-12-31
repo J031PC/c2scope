@@ -1957,7 +1957,32 @@ FRAME_SLOT = re.compile(r"\[(?:[er]sp(?: \+ [^\]]+)?|[er]bp - [^\]]+)\]")
 def first_tag(d):
     """A first line with its tag: `counts:` for the opcode counts, `frame:` for the rest."""
     return ("counts: " if d.startswith(("opcode counts", "operations that read a frame slot")) or
-            " more store(s) to frame slots" in d else "frame: ") + d
+            " more store(s) to frame slots" in d else
+            "values: " if " reads memory through a pointer " in d else "frame: ") + d
+
+
+MEMBER_READ = re.compile(r"\[(e[a-ds][xi]|e[sd]i|ebp|r[a-ds]x|r[sd]i|rbp|r\d+)(?: \+ (0x[0-9a-f]+|\d+))?\]")
+
+
+def member_line(fa, fb):
+    """One side reads members through the object pointer again and again where the other keeps them in locals: many
+    more reads `[reg + disp]` of the same displacements (at least 6 more and a fifth more in all, over displacements
+    read more often on that side)."""
+    ma, mb = fa["member"], fb["member"]
+    ta, tb = sum(ma.values()), sum(mb.values())
+    if abs(ta - tb) < 6 or 5 * abs(ta - tb) < max(ta, tb):
+        return None
+    more, less, M, L = ("the original", "the draft", ma, mb) if ta > tb else ("the draft", "the original", mb, ma)
+    d = sorted(((M[k] - L[k], k) for k in M if M[k] - L[k] >= 2), reverse=True)
+    if sum(n for n, _k in d) < 6:
+        return None
+    return ("%s reads memory through a pointer %d times and %s %d: it reads the same members again where %s keeps them "
+            "in registers. Displacements read more often in %s (original vs draft): %s. In the source of %s the member "
+            "is read at each use (`p->n` written out, an accessor called each time, or a store or call between two "
+            "reads that may change it), in %s's it is copied to a local once; write the draft the way the original "
+            "reads: docs/c2/loadcse.md (which reads c2 reuses and which it reloads; `loadcse.py SRC --func F`)" % (
+                more, max(ta, tb), less, min(ta, tb), less, more,
+                ", ".join("+0x%x %d vs %d" % (k, ma[k], mb[k]) for _n, k in d[:6]), more, less))
 
 
 def count_lines(fa, fb):
@@ -1980,6 +2005,8 @@ def count_lines(fa, fb):
                    ". The side with more keeps those values in memory (an object on the frame: a struct or array "
                    "local, a by-value argument, a temporary whose address is taken) and c2 folds each load into its "
                    "one use; the other side has them in registers (scalars or locals it could enregister)")
+    ml = member_line(fa, fb)
+    out += [ml] if ml else []
     ds, dl = fb["stores"] - fa["stores"], fb["loads"] - fa["loads"]
     if abs(ds) >= 3 and 10 * abs(ds) >= max(fa["stores"], fb["stores"]) and (ds > 0) == (dl >= 0) or \
             abs(dl) >= 3 and 10 * abs(dl) >= max(fa["loads"], fb["loads"]) and (dl > 0) == (ds >= 0):
@@ -1997,7 +2024,7 @@ def frame_facts(lst):
     align (N of `and esp, -N` in the prologue, 0 without), frame (sub esp, N), taken / sites (distinct local slots whose
     address is taken with lea, and the lea instructions that do it; x86, None when the depth walk fails)."""
     f = dict(gs=False, eh=False, align=0, frame=None, taken=None, sites=0, x87=0, sse=0, sse2=0, x87ops=0, sseops=0,
-             mn=collections.Counter(), memsrc=collections.Counter(), stores=0, loads=0)
+             mn=collections.Counter(), memsrc=collections.Counter(), member=collections.Counter(), stores=0, loads=0)
     try:
         ct = tsweep.cs_text(lst)
     except Exception:
@@ -2011,6 +2038,9 @@ def frame_facts(lst):
             o = ops.split(", ")
             f["stores"] += bool(FRAME_SLOT.search(o[0])) and (len(o) > 1 or mn.startswith("fst"))
             f["loads"] += bool(len(o) > 1 and FRAME_SLOT.search(o[1]) or mn == "fld" and FRAME_SLOT.search(o[0]))
+        mm = MEMBER_READ.search(ops.split(", ", 1)[1] if ", " in ops else ops if mn in ("push", "fld") else "")
+        if mm and mn not in ("lea",) and not FRAME_SLOT.search(mm.group(0)):
+            f["member"][int(mm.group(2) or "0", 0)] += 1    # a read through a pointer: [reg + disp], one register
         if X87_FLOAT.match(mn):
             f["x87"] += 1
             f["x87ops"] += bool(X87_ARITH.match(mn))
