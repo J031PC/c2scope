@@ -928,3 +928,80 @@ pub fn reg_cascade<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<V
     }
     Ok(json!({"dirs": js(&b.1), "dropped": dropped}))
 }
+
+/// spec_scan (c2force.py): a greedy search's loop with up to `jobs` trials compiled at once. The next `jobs` items
+/// are evaluated together against the state as it is, then taken in order; after one is kept the rest of that batch
+/// is evaluated again against the new state, so the result is the serial one. `call` asks Python: eval ([item] ->
+/// null: those items evaluated together, the results kept there) and take (item -> bool: kept).
+/// IN {n: the number of items, jobs}
+pub fn spec_scan<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    let n = inp["n"].as_u64().unwrap_or(0) as usize;
+    let jobs = std::cmp::max(1, inp["jobs"].as_i64().unwrap_or(1)) as usize;
+    let mut i = 0;
+    while i < n {
+        let batch: Vec<usize> = (i..std::cmp::min(n, i + jobs)).collect();
+        call("eval", json!(batch))?;
+        for it in batch {
+            i += 1;
+            if call("take", json!(it))?.as_bool().unwrap_or(false) {
+                break;
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// The greedy loop of the x64 slot and colour searches (search_slots64, search_colours64 in c2force.py): all the
+/// candidates not kept at once, then each alone, on top of the kept ones; the closest trial is kept while it gets
+/// closer. `call` asks Python: trial ([candidate index] -> null (no compile left, or its frame does not count) or
+/// {k: [edits, mapcost, errors], done: bool}), capped (-> bool: the compiles are spent; slots only), step ([index]:
+/// a step was kept; slots only).
+/// IN {n, k0: [..] | null, done0: bool, slots: bool} -> {cur: [index], moved: bool}
+pub fn grow64<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    let key = |v: &Value| -> Vec<f64> { v.as_array().map(|a| a.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect()).unwrap_or_default() };
+    let n = inp["n"].as_u64().unwrap_or(0) as usize;
+    let slots = inp["slots"].as_bool().unwrap_or(false);
+    let mut cm: Option<Vec<f64>> = if inp["k0"].is_null() { None } else { Some(key(&inp["k0"])) };
+    let mut done = inp["done0"].as_bool().unwrap_or(false);
+    let mut cur: Vec<usize> = vec![];
+    let mut moved = false;
+    while !(slots && done) {
+        let rest: Vec<usize> = (0..n).filter(|x| !cur.contains(x)).collect();
+        if rest.is_empty() {
+            break;
+        }
+        let mut trials: Vec<Vec<usize>> = vec![cur.iter().chain(rest.iter()).cloned().collect()];
+        trials.extend(rest.iter().map(|x| cur.iter().cloned().chain(std::iter::once(*x)).collect()));
+        let mut best: Option<(Vec<usize>, Vec<f64>, bool)> = None;
+        for t in trials {
+            let r = call("trial", json!(t))?;
+            if r.is_null() {
+                if slots && call("capped", Value::Null)?.as_bool().unwrap_or(false) {
+                    break;
+                }
+                continue;
+            }
+            let (k, d) = (key(&r["k"]), r["done"].as_bool().unwrap_or(false));
+            if best.as_ref().map_or(true, |b| k < b.1) {
+                best = Some((t, k, d));
+            }
+            if slots && d {
+                break;
+            }
+        }
+        let Some(b) = best else { break };
+        if cm.as_ref().map_or(false, |c| b.1 >= *c) {
+            break;
+        }
+        cur = b.0;
+        cm = Some(b.1);
+        done = b.2;
+        moved = true;
+        if slots {
+            call("step", json!(cur))?;
+        } else if done {
+            break;
+        }
+    }
+    Ok(json!({"cur": cur, "moved": moved}))
+}

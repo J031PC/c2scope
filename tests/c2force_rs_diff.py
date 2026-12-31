@@ -1171,6 +1171,77 @@ def reg_cascade_cases():
     return n, bad
 
 
+def spec_scan_cases():
+    """spec_scan (search.rs) against spec_scan_py: the same evaluations in the same order, the same items taken."""
+    import random
+    R = random.Random(3)
+    n = bad = 0
+    old_jobs, old_pmap = C.JOBS[0], C.pmap_trials
+    try:
+        C.pmap_trials = lambda fn, items: [fn(x) for x in items]
+        for case in range(1500):
+            items = [R.randint(0, 99) for _ in range(R.randint(0, 12))]
+            keep = {k for k in range(len(items)) if R.random() < 0.3}
+            C.JOBS[0] = R.choice([0, 1, 2, 3, 8])
+            res = []
+            for py in (True, False):
+                log, state = [], [0]
+
+                def ev(it):
+                    log.append(("ev", it, state[0]))
+                    return None if it % 7 == 0 else (it, state[0])
+
+                def take(it, r):
+                    log.append(("take", it, r))
+                    if r is not None and (it + state[0]) % 3 == 0:
+                        state[0] += 1
+                        return True
+                    return False
+                (C.spec_scan_py if py else C.spec_scan)(list(items), ev, take)
+                res.append(repr(log))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 2:
+                    print("DIFF spec_scan %s jobs %d\n  py %s\n  rs %s" % (items, C.JOBS[0], res[0][:1500], res[1][:1500]))
+    finally:
+        C.JOBS[0], C.pmap_trials = old_jobs, old_pmap
+    return n, bad
+
+
+def grow64_cases():
+    """_grow64 (search.rs) against _grow64_py: the same trials in the same order, the same set kept."""
+    import hashlib, random
+    R = random.Random(64)
+    n = bad = 0
+    h = lambda *x: int(hashlib.md5(repr(x).encode()).hexdigest()[:8], 16)  # noqa: E731
+    for case in range(2500):
+        seed, cnt, spread = R.randint(0, 10 ** 9), R.randint(0, 6), R.choice([2, 3, 6, 40])
+        slots, cap = R.random() < 0.5, R.choice([10 ** 9, 10 ** 9, R.randint(0, 12)])
+        k0 = None if not slots and R.random() < 0.7 else (R.randint(0, spread), R.choice([0.5, 1, 2.25]), R.randint(0, 2))
+        done0 = slots and R.random() < 0.1
+        res = []
+        for py in (True, False):
+            log, used = [], [0]
+
+            def trial(ix):
+                log.append(tuple(ix))
+                if used[0] >= cap or h(seed, "no", tuple(ix)) % 9 == 0:
+                    return None
+                used[0] += 1
+                e = h(seed, tuple(sorted(ix))) % spread
+                return (e, h(seed, 1, tuple(ix)) % 5 / 2.0, h(seed, 2, tuple(ix)) % 2), e == 0
+            out = (C._grow64_py if py else C._grow64)(cnt, trial, k0, done0, slots, lambda: used[0] >= cap,
+                                                      lambda ix: log.append(("step", tuple(ix))))
+            res.append(repr((list(out[0]), bool(out[1]), log)))
+        n += 1
+        if res[0] != res[1]:
+            bad += 1
+            if bad <= 2:
+                print("DIFF grow64 case %d\n  py %s\n  rs %s" % (case, res[0][:1500], res[1][:1500]))
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -1313,6 +1384,10 @@ def main():
         mn, mbad = trim_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = reg_cascade_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = spec_scan_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = grow64_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

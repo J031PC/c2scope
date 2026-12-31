@@ -184,6 +184,24 @@ def pmap_trials(fn, items):
 
 
 def spec_scan(items, evaluate, take):
+    """spec_scan_py's loop, run by search.rs (spec_scan): the batches and when one is redone; evaluate and take are
+    the caller's."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force_spec_scan") or os.environ.get("C2SCOPE_PY"):
+        return spec_scan_py(items, evaluate, take)
+    items, res = list(items), {}
+
+    def call(q, arg):
+        arg = json.loads(arg)
+        if q == "eval":
+            for k, r in zip(arg, pmap_trials(evaluate, [items[k] for k in arg])):
+                res[k] = r
+            return "null"
+        return json.dumps(bool(take(items[arg], res[arg])))
+    m.c2force_spec_scan(json.dumps({"n": len(items), "jobs": JOBS[0]}), call)
+
+
+def spec_scan_py(items, evaluate, take):
     """A greedy search's loop with up to --jobs trials compiled at once. Serially: for each item, r = evaluate(item),
     then take(item, r), which keeps the item (and says so: True) when it improves on what is kept. Here the next
     JOBS items are evaluated together, all against the state as it is; they are then taken in order, and after one is
@@ -8853,6 +8871,57 @@ def derive_slots64(s, res, asm, ins):
     return out, oi
 
 
+def _grow64(n, trial, k0, done0, slots, capped=None, step=None):
+    """_grow64_py's loop, run by search.rs (grow64); the trials, the cap and the step lines are asked back here."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force_grow64") or os.environ.get("C2SCOPE_PY"):
+        return _grow64_py(n, trial, k0, done0, slots, capped, step)
+
+    def call(q, arg):
+        arg = json.loads(arg)
+        if q == "trial":
+            r = trial(arg)
+            return json.dumps(None if r is None else {"k": list(r[0]), "done": bool(r[1])})
+        if q == "capped":
+            return json.dumps(bool(capped()))
+        step(arg)
+        return "null"
+    r = json.loads(m.c2force_grow64(json.dumps({"n": n, "k0": None if k0 is None else list(k0), "done0": bool(done0),
+                                                "slots": bool(slots)}), call))
+    return r["cur"], r["moved"]
+
+
+def _grow64_py(n, trial, k0, done0, slots, capped=None, step=None):
+    """The greedy loop of search_slots64 (slots) and search_colours64 over candidate indices: all the candidates not
+    kept at once, then each alone, on top of the kept ones; trial([index]) -> None or (key, done); the closest is kept
+    while it gets closer than k0 / the last kept. The slot search stops a round at a trial that is done or when the
+    compiles are spent (capped()) and reports each kept step (step([index])). -> ([index], whether a step was kept)."""
+    cur, cm, done, moved = [], k0, done0, False
+    while not (slots and done):
+        rest = [x for x in range(n) if x not in cur]
+        if not rest:
+            break
+        best = None
+        for t in [cur + rest] + [cur + [x] for x in rest]:
+            r = trial(t)
+            if r is None:
+                if slots and capped():
+                    break
+                continue
+            if best is None or r[0] < best[1]:
+                best = (t, r[0], r[1])
+            if slots and r[1]:
+                break
+        if best is None or (cm is not None and best[1] >= cm):
+            break
+        cur, cm, done, moved = best[0], best[1], best[2], True
+        if slots:
+            step(cur)
+        elif done:
+            break
+    return cur, moved
+
+
 def search_slots64(src, cl, keep, fname, regdirs, m0, score, ins, max_compiles, say=print, colours=()):
     """Slot directives from the original on the compile forced with regdirs (the registers first): c2slots' map of
     the original, then by trial as search64 does (all the moves at once, then each alone on top of the kept ones,
@@ -8885,25 +8954,19 @@ def search_slots64(src, cl, keep, fname, regdirs, m0, score, ins, max_compiles, 
 
     def k(m):
         return (m["edits"], m["mapcost"], len(m.get("errors") or []))
-    cur, cm = [], m0
-    while cm["edits"] or cm.get("errors"):
-        rest = [x for x in moves if x not in cur]
-        if not rest:
-            break
-        best = None
-        for sl in [cur + rest] + [cur + [x] for x in rest]:
-            r = trial(sl)
-            if r is None and n[0] >= max_compiles:
-                break
-            if r is not None and (best is None or k(r) < k(best[1])):
-                best = (sl, r)
-            if r is not None and not r["edits"] and not r.get("errors"):
-                break
-        if best is None or k(best[1]) >= k(cm):
-            break
-        cur, cm = best
-        say("# slot search: %s" % " ".join("%s=%s" % (v, o) for _, v, o in cur))
-        say(cm)
+    def fin(m):
+        return not m["edits"] and not m.get("errors")
+
+    def tr(ix):
+        r = trial([moves[i] for i in ix])
+        return None if r is None else (k(r), fin(r))
+
+    def step(ix):
+        say("# slot search: %s" % " ".join("%s=%s" % (v, o) for _, v, o in (moves[i] for i in ix)))
+        say(cache[tuple(moves[i] for i in ix)])
+    ix, moved = _grow64(len(moves), tr, k(m0), fin(m0), True, lambda: n[0] >= max_compiles, step)
+    cur = [moves[i] for i in ix]
+    cm = cache[tuple(cur)] if moved else m0
     if (cm["edits"] or cm.get("errors")) and PAIRS[0] > 0:
         # the pair trials: the moves no step kept, closest alone first, in pairs on top of cur (a frame that is not
         # the register-forced compile's does not count)
@@ -8978,21 +9041,12 @@ def search_colours64(src, cl, keep, fname, regdirs, sdirs, m0, score, ins, max_c
         return (m["edits"], m["mapcost"], len(m.get("errors") or []))
     best = (k(m0), [], list(sdirs), m0)
     for sl in ([list(sdirs), []] if sdirs else [[]]):
-        cur, cm = [], None
-        while True:
-            rest = [x for x in cand if x not in cur]
-            if not rest:
-                break
-            step = None
-            for kd in [cur + rest] + [cur + [x] for x in rest]:
-                r = trial(kd, sl)
-                if r is not None and (step is None or k(r) < k(step[1])):
-                    step = (kd, r)
-            if step is None or (cm is not None and k(step[1]) >= k(cm)):
-                break
-            cur, cm = step
-            if not cm["edits"] and not cm.get("errors"):
-                break
+        def tr(ix, sl=sl):
+            r = trial([cand[i] for i in ix], sl)
+            return None if r is None else (k(r), not r["edits"] and not r.get("errors"))
+        ix, moved = _grow64(len(cand), tr, None, False, False)
+        cur = [cand[i] for i in ix]
+        cm = cache[(tuple(cur), tuple(sl))] if moved else None
         if cm is not None and k(cm) < best[0]:
             best = (k(cm), cur, sl, cm)
     if (best[3]["edits"] or best[3].get("errors")) and PAIRS[0] > 0:
