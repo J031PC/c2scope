@@ -777,3 +777,73 @@ pub fn inline_search<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result
     }
     Ok(json!({"out": out}))
 }
+
+/// trim_partly's search (c2force.py): each directive applied in part is left out when the forced code is the same
+/// without it, else (an order chain) cut to the part that applied; the first candidate that holds is taken.
+/// `call` asks Python: same ([[index, [line]]] -> bool: the forced compile with these replacements gives the same
+/// code and every pair holds), same_many ([that] -> [bool], compiled together), out_of_time, skip, say.
+/// IN {items: [{k, x: the file's line, got: [lex] | null, forced: bool, bad: [[a, b]]}], jobs}
+/// -> {fix: [[index, [line]]], ok: bool}
+pub fn trim_partly<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    static CH: OnceLock<Regex> = OnceLock::new();
+    let re = CH.get_or_init(|| Regex::new(r"^(order|hold) (\S+) (\d+) (.*)").unwrap());
+    let jobs = inp["jobs"].as_u64().unwrap_or(1);
+    let mut fix: Vec<(Value, Vec<String>)> = vec![];
+    let with = |fix: &Vec<(Value, Vec<String>)>, k: &Value, t: &Vec<String>| -> Value {
+        let mut l: Vec<Value> = fix.iter().filter(|(q, _)| q != k).map(|(q, t)| json!([q, t])).collect();
+        l.push(json!([k, t]));
+        json!(l)
+    };
+    for it in inp["items"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        let (k, x) = (&it["k"], it["x"].as_str().unwrap_or(""));
+        let mut tries: Vec<Vec<String>> = if it["forced"].as_bool().unwrap_or(false) { vec![] } else { vec![vec![]] };
+        let bad: Vec<(i64, i64)> = it["bad"].as_array().map(|a| a.iter().map(|p| (p[0].as_i64().unwrap_or(0), p[1].as_i64().unwrap_or(0))).collect()).unwrap_or_default();
+        if let (Some(m), false) = (re.captures(x), bad.is_empty()) {
+            let ch: Vec<i64> = m[4].split('<').map(|y| y.trim().parse().unwrap_or(0)).collect();
+            let line = |c: &Vec<i64>| format!("{} {} {} {}", &m[1], &m[2], &m[3], c.iter().map(|y| y.to_string()).collect::<Vec<_>>().join(" < "));
+            let mut cands: Vec<Vec<Vec<i64>>> = vec![
+                crate::sched::chain_runs(&ch, &bad.iter().cloned().collect()),
+                vec![ch.iter().filter(|y| !bad.iter().any(|(a, _)| a == *y)).cloned().collect()],
+                vec![ch.iter().filter(|y| !bad.iter().any(|(_, b)| b == *y)).cloned().collect()],
+            ];
+            if let Some(got) = it["got"].as_array().filter(|g| !g.is_empty()) {
+                cands.push(vec![got.iter().filter_map(|y| y.as_i64()).filter(|y| ch.contains(y)).collect()]);
+            }
+            for c in cands {
+                let ls: Vec<String> = c.iter().filter(|r| r.len() >= 2).map(|r| line(r)).collect();
+                if !ls.is_empty() && !tries.contains(&ls) && ls != vec![x.to_string()] {
+                    tries.push(ls);
+                }
+            }
+        }
+        if call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) {
+            call("skip", json!(format!("trimming {} (kept as it is)", x)))?;
+            continue;
+        }
+        let res: Option<Vec<bool>> = if jobs > 1 {
+            Some(if tries.is_empty() { vec![] } else {
+                call("same_many", json!(tries.iter().map(|t| with(&fix, k, t)).collect::<Vec<_>>()))?.as_array().map(|a| a.iter().map(|b| b.as_bool().unwrap_or(false)).collect()).unwrap_or_default()
+            })
+        } else { None };
+        let mut done = false;
+        for (q, t) in tries.iter().enumerate() {
+            if res.is_none() && call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) {
+                call("skip", json!(format!("trimming {} (kept as it is)", x)))?;
+                done = true;
+                break;
+            }
+            let hit = match &res { Some(r) => r.get(q).copied().unwrap_or(false), None => call("same", with(&fix, k, t))?.as_bool().unwrap_or(false) };
+            if hit {
+                fix.retain(|(p, _)| p != k);
+                fix.push((k.clone(), t.clone()));
+                call("say", json!(format!("# trimmed a directive applied in part (the forced code holds {}): {}{}", if t.is_empty() { "without it" } else { "with the part that applied" }, x, t.iter().map(|y| format!(" -> {}", y)).collect::<String>())))?;
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            call("say", json!(format!("# WARNING: kept a directive applied in part: the forced code is not the same without it{}: {}", if tries.len() > 1 { " or with only the part that applied" } else { "" }, x)))?;
+        }
+    }
+    Ok(json!({"ok": !fix.is_empty(), "fix": fix.iter().map(|(k, t)| json!([k, t])).collect::<Vec<_>>()}))
+}

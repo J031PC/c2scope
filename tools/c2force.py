@@ -3101,6 +3101,56 @@ def rewrite_directives(path, lines, dead, fix=None, extra=()):
 
 
 def trim_partly(src, cl, keep, func, fname, lines, flines, dead, L1, say=print):
+    """trim_partly_py's search, run by search.rs (trim_partly): the candidates of each line and which is taken; the
+    forced compiles and their comparison with L1 are asked back here."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force_trim_partly") or os.environ.get("C2SCOPE_PY"):
+        return trim_partly_py(src, cl, keep, func, fname, lines, flines, dead, L1, say)
+    import itertools
+    num = itertools.count(1)
+
+    def same(cand):
+        ls = [y for k, x in enumerate(lines) if k not in dead for y in cand.get(k, [x])]
+        log, asm, _ = compile_one(src, cl, os.path.join(keep, "t%d" % next(num)), func,
+                                  [tuple(x.split()[1:4]) for x in ls if x.startswith("reg ")],
+                                  [x for x in ls if not x.startswith("reg ")])
+        L = tsweep.listing_instrs(asm, fname)
+        if list(L) != list(L1) or tsweep.bdiff(L, L1):
+            return False
+        _, picks = order_log(log)
+        for k, rep in cand.items():
+            for x in rep:
+                mm = re.match(r"(?:order|hold) (\S+) (\d+) (.*)", x)
+                if mm:
+                    got = next((v for (fn, rr), v in picks.items() if rr == int(mm.group(2)) and
+                                fn in (mm.group(1), "_" + mm.group(1))), None)
+                    if chain_bad([int(y) for y in mm.group(3).split("<")], got):
+                        return False
+        return True
+    items = []
+    for k in sorted(PARTLY):
+        if k in dead:
+            continue
+        got, forced = PARTGOT.get(k, (None, None))
+        chain = re.match(r"(order|hold) (\S+) (\d+) (.*)", flines[k]) and PARTLY[k]
+        items.append({"k": k, "x": flines[k], "got": list(got) if got else None, "forced": bool(forced),
+                      "bad": [list(p) for p in PARTLY[k]] if chain else []})
+
+    def call(q, arg):
+        arg = json.loads(arg)
+        if q == "same":
+            return json.dumps(bool(same({k: t for k, t in arg})))
+        if q == "same_many":
+            return json.dumps([bool(r) for r in pmap(same, [{k: t for k, t in c} for c in arg])])
+        if q == "out_of_time":
+            return json.dumps(bool(out_of_time()))
+        (skip_for_budget if q == "skip" else say)(arg)
+        return "null"
+    r = json.loads(m.c2force_trim_partly(json.dumps({"items": items, "jobs": JOBS[0]}), call))
+    return {k: t for k, t in r["fix"]}, r["ok"]
+
+
+def trim_partly_py(src, cl, keep, func, fname, lines, flines, dead, L1, say=print):
     """The directives the report called PARTLY (an order chain with refused pairs, an fpreg or spill that held for
     some pieces only), so the written file has none: each is left out if the forced code is the same without it,
     else (an order chain) cut to the part that applied (its runs of applied pairs; the chain without the nodes that

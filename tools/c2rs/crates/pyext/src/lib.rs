@@ -55,6 +55,19 @@ fn c2force_pair_stage(text: &str, call: Bound<'_, PyAny>) -> PyResult<String> {
     Ok(out.to_string())
 }
 
+/// c2force_trim_partly(text, call) -> text: the search of tools/c2force.py's trim_partly (crates/c2force search.rs); call as for
+/// c2force_drop_worse.
+#[pyfunction]
+fn c2force_trim_partly(text: &str, call: Bound<'_, PyAny>) -> PyResult<String> {
+    let bad = |e: serde_json::Error| pyo3::exceptions::PyValueError::new_err(e.to_string());
+    let inp: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
+    let out = ::c2force::search::trim_partly(&inp, &mut |what: &str, arg: serde_json::Value| {
+        let r: String = call.call1((what, arg.to_string()))?.extract()?;
+        serde_json::from_str(&r).map_err(bad)
+    })?;
+    Ok(out.to_string())
+}
+
 /// c2force_inline_search(text, call) -> text: the rounds of tools/c2force.py's derive_inline (crates/c2force search.rs inline_search); call as for
 /// c2force_drop_worse.
 #[pyfunction]
@@ -192,6 +205,7 @@ fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(c2force_minimize, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_drop_worse, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_pair_stage, m)?)?;
+    m.add_function(wrap_pyfunction!(c2force_trim_partly, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_inline_search, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_scratch_cascade, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_flow_search, m)?)?;

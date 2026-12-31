@@ -43,7 +43,7 @@ class AddrwhyAndRsParityTests(unittest.TestCase):
             ("17.00", True, True),
             ("19.16", False, False),
             ("19.29", False, False),
-            ("19.38", True, False),
+            ("19.38", True, True),          # c2force is ported there since PR #45
         )
         for ver, exp_symkeys, exp_force in cases:
             with self.subTest(ver=ver), mock.patch.dict(os.environ, {"C2_BUILD": ver}):

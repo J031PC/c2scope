@@ -1045,6 +1045,77 @@ def inline_search_cases():
     return n, bad
 
 
+def trim_cases():
+    """trim_partly (its search in search.rs) against trim_partly_py, with a made-up `same code` answer per trial."""
+    import hashlib, random
+    R = random.Random(19)
+    n = bad = 0
+    names = ("compile_one", "order_log", "chain_bad", "out_of_time", "skip_for_budget", "pmap")
+    saved = {k: getattr(C, k) for k in names}
+    old_ts, old_jobs = (C.tsweep.listing_instrs, C.tsweep.bdiff), C.JOBS[0]
+    h = lambda *x: int(hashlib.md5(repr(x).encode()).hexdigest()[:8], 16)  # noqa: E731
+    try:
+        C.pmap = lambda fn, items: [fn(x) for x in items]
+        C.tsweep.bdiff = lambda L, L1: 0
+        C.order_log = lambda lg: ({}, {})
+        for case in range(900):
+            seed = R.randint(0, 10 ** 9)
+            calls, clock = [], [0, R.choice([10 ** 9] * 4 + [R.randint(0, 5)])]
+
+            def compile_one(src, cl, keep, func, regs, more):
+                calls.append((os.path.basename(keep), tuple(regs), tuple(more)))
+                return "log", (tuple(regs), tuple(more)), None
+            C.compile_one = compile_one
+            C.tsweep.listing_instrs = lambda asm, f: ["same"] if h(seed, asm) % 3 else ["other"]
+            C.chain_bad = lambda ch, got: h(seed, "cb", ch) % 5 == 0
+
+            def out_of_time():
+                clock[0] += 1
+                return clock[0] > clock[1]
+            C.out_of_time = out_of_time
+            lines, partly, partgot = [], {}, {}
+            for k in range(R.randint(1, 6)):
+                kind = R.random()
+                if kind < 0.6:
+                    ch = R.sample(range(1, 12), R.randint(2, 6))
+                    lines.append("%s _f %d %s" % (R.choice(["order", "hold"]), R.randint(0, 3), R.choice([" < ", "<"]).join(map(str, ch))))
+                    if R.random() < 0.8:
+                        prs = [(a_, b_) for a_, b_ in zip(ch, ch[1:]) if R.random() < 0.5]
+                        partly[k] = prs
+                        if R.random() < 0.7:
+                            partgot[k] = (R.sample(ch + [77], R.randint(0, len(ch))), R.choice([0, 0, 2]))
+                elif kind < 0.8:
+                    lines.append("fpreg _f v%d st" % k)
+                    if R.random() < 0.6:
+                        partly[k] = R.choice([[], [("a", "b")]])
+                else:
+                    lines.append("reg _f a%d esi" % k)
+            dead = set(R.sample(range(len(lines)), R.randint(0, 1)))
+            res = []
+            for py in (True, False):
+                del calls[:]
+                clock[0] = 0
+                said, skipped = [], []
+                C.skip_for_budget = skipped.append
+                C.JOBS[0] = 1 + case % 2
+                C.PARTLY.clear(); C.PARTLY.update(partly)
+                C.PARTGOT.clear(); C.PARTGOT.update(partgot)
+                out = (C.trim_partly_py if py else C.trim_partly)("s.c", [], "keep", "f", "_f", list(lines), list(lines), set(dead), ["same"], say=said.append)
+                res.append(repr((sorted(out[0].items()), out[1], said, skipped, list(calls))))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 2:
+                    print("DIFF trim_partly case %d %s %s\n  py %s\n  rs %s" % (case, lines, partly, res[0][:2500], res[1][:2500]))
+    finally:
+        for k, v in saved.items():
+            setattr(C, k, v)
+        C.tsweep.listing_instrs, C.tsweep.bdiff = old_ts
+        C.JOBS[0] = old_jobs
+        C.PARTLY.clear(); C.PARTGOT.clear()
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -1183,6 +1254,8 @@ def main():
         mn, mbad = cascade_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = inline_search_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = trim_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0
