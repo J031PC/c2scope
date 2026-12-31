@@ -14,7 +14,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/metrics` | lib | tools/x64metrics.py's hot loops: Levenshtein distance, difflib `SequenceMatcher(autojunk=False)` opcodes |
 | `crates/slots` | lib | tools/c2slots.py's packer replay (Model, what-if edits): `what`, the `## search` loop of c2slots.py search, slotwant.py's model search (`wantsearch`) |
 | `crates/sched` | lib | the scheduler replays: c2sched_x64.py's `simulate` / `check` (K8, Atom), schedwant.py's `analyse` (x86 Region with the P6 / P5 / shortcut replay, x64 Region17 with replay17), c2sched.py on a kept log (parse, `--verify`, report) |
-| `crates/trace` | lib | reading c2trace.dll's logs: c2trace._split (the event-line tokenizer), c2regs.parse + export (`c2scope trace regs LOG --export PATH`), a JSON value with Python's key order and `json.dumps` text; c2's IL as types (`il.rs`: `Line`, `Instr`, `Operand`, `Mem`, `Reg`, `Opcode`, `Stream`; `eventlog.rs`: the log's lines and `dumps`), and on them the reports of `c2trace.py il` (`ilcmd.rs`, `symtab.rs`), `merges` (`merges.rs`) and `loopheads` (`loops.rs`, `listing.rs`, `respell.rs`): `c2scope trace il\|merges\|loopheads LOG ..` (options: `flowcmd.rs`) |
+| `crates/trace` | lib | reading c2trace.dll's logs as typed records, the register reports made from them: `c2scope trace regs`, `scratch`, `regmap`; c2's IL as types (il.rs) and the IL reports: `il`, `merges`, `loopheads` (docs/c2/tracer.md "Rust: the trace reader and the register reports") |
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
 | `crates/inlinefind` | lib | tools/inlinefind.py: machine code as values, the image index, the search for inlined functions, the project library, the lists: `c2scope inlinefind index`, `lib`, `scan`, `find`, `leads`, `expanded` |
 | `crates/neartriage` | lib | tools/neartriage.py and neartriage_cases.py, the whole tool: listing / object / image readers, the verdict, --regions, --by-case, batch, perturb, listing: `c2scope neartriage`; the Python files start it and give other tools its functions through `c2scope neartriage api` |
@@ -72,10 +72,10 @@ it, which runs when the engine is not built.
   `loopheads`. Tools that read dumps or merge events themselves call `c2il.parse`, `c2il.SPEC` / `DEFAULT`, `c2merges.parse`,
   `BUILDS` and `hooks_for`, thin forms of `il_dumps`, `il_hooks`, `merges_events`, `merges_sites` and `merges_hooks` in the
   extension module. tests/il_saved.py holds saved reports on the logs of twelve builds.
-- `tools/c2trace.py` loads the same module for `split` / `split_sval` (c2trace._split, every parser's tokenizer;
-  c2regs' values); `c2trace.py regs --log LOG --export PATH --export-only` runs `c2scope trace regs`.
+- `tools/c2trace.py` loads the same module for `split` (c2trace._split, the tokenizer); `c2trace.py regs`, `scratch` and
+  `regmap` start `c2scope trace`, and c2regs.py, c2scratch.py and regmap.py get their records from its `trace_call`.
   `tools/ncolsim.py prio | replay | sim | ilin` run `c2scope ncolsim` (whatif and the il* commands are Python only).
-  tests/trace_saved.py holds saved answers of the first, tests/ncolsim_rs_diff.py diffs the second with its Python; docs/c2/tracer.md "Rust: the trace reader", docs/c2/ncolor.md section 14.
+  tests/trace_saved.py and tests/regs_saved.py hold saved answers of the first, tests/ncolsim_rs_diff.py diffs the second with its Python; docs/c2/tracer.md "Rust: the trace reader and the register reports", docs/c2/ncolor.md section 14.
 - `tools/inlinefind.py` starts `c2scope inlinefind`; in Python are only the compile of `lib`'s units and, for
   `leads --image --drafts`, neartriage's alignment of each draft. `c2scope inlinefind-dump` prints what
   `crates/inlinefind` computes; tests/inlinefind_saved.py holds saved answers of it and of every command.

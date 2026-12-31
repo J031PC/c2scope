@@ -113,7 +113,7 @@ impl Args {
 /// A text file (or `-`: standard input) with its line ends as `\n`.
 fn read(path: &str) -> Result<String, String> {
     if path != "-" {
-        return if Path::new(path).is_file() { Ok(read_log(path)) } else { Err(format!("{}: no such file", path)) };
+        return if Path::new(path).is_file() { read_log(path) } else { Err(format!("{}: no such file", path)) };
     }
     let mut b = vec![];
     std::io::stdin().read_to_end(&mut b).map_err(|e| format!("standard input: {}", e))?;
@@ -183,7 +183,7 @@ fn loopheads(argv: &[String]) -> Answer {
         return Ok((to_json(&found.iter().map(|f| f.name.as_str()).collect::<Vec<_>>())?, 0));
     }
     if found.is_empty() {
-        return Err(format!("loopheads: no function {} traced", w.func.map_or("None".into(), crate::cmd::py_repr)));
+        return Err(format!("loopheads: no function {:?} traced", w.func.unwrap_or_default()));
     }
     if a.has("--loop") {
         let f = &found[0];

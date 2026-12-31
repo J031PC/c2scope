@@ -165,9 +165,9 @@ pub fn func_match(pat: &str, name: &str) -> bool {
     }
     let p = anon_ns(&func_pat(pat));
     let name = anon_ns(name.trim_matches('"'));
-    static FUNCLET: OnceLock<Regex> = OnceLock::new();
-    let funclet = FUNCLET.get_or_init(|| Regex::new(r"(?:dtor|catch|fin|filt|catchall|unwind)\$").unwrap());
-    if name.starts_with('?') && funclet.find(&name).is_some_and(|m| m.start() == 1) && !funclet.is_match(&p) {
+    // an EH funclet (?dtor$14@?0??Parent@@..) contains its parent's decorated name: only a pattern that names a funclet selects it
+    let funclets = ["dtor$", "catch$", "fin$", "filt$", "catchall$", "unwind$"];
+    if name.strip_prefix('?').is_some_and(|n| funclets.iter().any(|f| n.starts_with(f))) && !funclets.iter().any(|f| p.contains(f)) {
         return false;
     }
     let (ln, lp) = (name.chars().count(), p.chars().count());
@@ -184,8 +184,8 @@ mod tests {
         let got: Vec<bool> = ["?m@C@@QAEXXZ", "?m@C@N@@QAEXXZ", "?m@C@O@N@@QAEXXZ", "?m@CC@@QAEXXZ", "?m@D@C@@QAEXXZ"]
             .iter().map(|n| func_match("C::m", n)).collect();
         assert_eq!(got, [true, true, true, false, false]);
-        let let_ = "?dtor$14@?0??m@C@@QAEXXZ@4HA";
-        assert_eq!([func_match("C::m", let_), func_match("dtor$14", let_), func_match("", let_)], [false, true, true]);
+        let funclet = "?dtor$14@?0??f@C@@QAEXXZ@4HA";
+        assert_eq!([func_match("C::f", funclet), func_match("dtor$14", funclet), func_match("", funclet)], [false, true, true]);
     }
 
     #[test]

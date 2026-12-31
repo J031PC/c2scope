@@ -714,7 +714,7 @@ pub fn run_report(log: &str, func: &str, all: bool, o: &ReportOptions, b: &Build
     let runs = parse(log, Arch::of(b)).map_err(|e| e.to_string())?;
     let runs: Vec<&Run> = runs.iter().filter(|r| c2core::func_match(func, &r.func)).collect();
     if runs.is_empty() {
-        return Err(format!("function {} not seen at FgDoLateFlowOpts", crate::cmd::py_repr(func)));
+        return Err(format!("function {func:?} not seen at FgDoLateFlowOpts"));
     }
     let final_mode = SITES.iter().find(|s| s.build == b.name).map_or(2, |s| s.final_mode);
     let mut out = String::new();

@@ -195,7 +195,7 @@ pub fn report(log: &str, raw: Option<&str>, o: &IlOptions, b: &Build) -> Result<
         }
     }
     if passes.is_empty() {
-        return Err(format!("function {} not seen at any of the passes", crate::cmd::py_repr(&o.func)));
+        return Err(format!("function {:?} not seen at any of the passes", o.func));
     }
     if o.diff {
         return Ok(diff(&passes, &o.names, o.addr));

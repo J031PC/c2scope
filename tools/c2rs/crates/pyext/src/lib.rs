@@ -295,6 +295,12 @@ fn merges_events(log: &str, root: &str, build: &str) -> PyResult<String> {
     json_text(&trace::merges::runs_out(&runs.map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?))
 }
 
+/// One call of the trace reports (crates/trace, api.rs): a JSON request and the log's text in, JSON out.
+#[pyfunction]
+fn trace_call(py: Python<'_>, request: &str, log: &str) -> PyResult<String> {
+    py.allow_threads(|| trace::api::call(request, log)).map_err(pyo3::exceptions::PyValueError::new_err)
+}
+
 #[pymodule]
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(c2force_call, m)?)?;
@@ -314,6 +320,7 @@ fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(icount_align, m)?)?;
     m.add_function(wrap_pyfunction!(icount_events, m)?)?;
     m.add_function(wrap_pyfunction!(split, m)?)?;
+    m.add_function(wrap_pyfunction!(trace_call, m)?)?;
     m.add_function(wrap_pyfunction!(split_sval, m)?)?;
     m.add_function(wrap_pyfunction!(il_hooks, m)?)?;
     m.add_function(wrap_pyfunction!(il_dumps, m)?)?;

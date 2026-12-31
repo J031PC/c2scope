@@ -175,7 +175,7 @@ ChoosePhysReg tried and their weights, and the outcome (register, `spill/defer`,
 the live-through penalty. The terms must add up to the popped prio; the report flags a mismatch (a split or a
 recomputed range). Hooks used: `@Color@4+0x401` (10b0d341, gr in ebp just after the pop), ChoosePhysReg
 entry/exit and its candidate probe, SpillOrDefer, HandleCurrUncolorable, and four probes in Spillcosts'
-end-of-block update (10b11487, 10b11495, 10b114c4, 10b114d2). Code: `tools/c2regs.py`.
+end-of-block update (10b11487, 10b11495, 10b114c4, 10b114d2). Code: `tools/c2rs/crates/trace/src/regs*.rs`.
 
 On the default c2 build `regs` also records what the register choice is made from (regalloc.md §4), for
 `--export` only; the report is unchanged. Hooks 13..26 (`CHOICE_HOOKS`):
@@ -256,7 +256,7 @@ whose end forced the split and its source line:
       not colourable: coloured web b ends at src +2 while c is on the x87 stack above it (InsertColoredLifetimeEndSplit: split there)
 ```
 
-The events come from 19 hooks of the build table's `hooks.regs_fp` (after `regs_dec`; `FPEVN` in c2regs.py):
+The events come from 19 hooks of the build table's `hooks.regs_fp` (after `regs_dec`; `FpHook` in regs_hooks.rs):
 FPSpillcosts' block start, edge pop, use, enterload and def sites, FPAddToPriorityList's insert, FPRemoveSplitGlobregs
 (entry and each member), FPSpillWorthless' initial-set exception, the entries / exits of FPSpillcosts,
 FPCheckColorability and its sub-tests, FPUpdateRegisterPressure and FPInitialRegPressure, and ColMakeSplitPoint /
@@ -320,7 +320,7 @@ the same offsets on 13.10, 14.00 and 15.00) and shows it wherever the name is sh
   header and to the `--block` lines. The export gets `pops[].imm` and `passes[].grs[gr].imm` =
   `{text, kind, size, value | sym}`; rasim and the other readers ignore them.
 - How: two specs are appended to the pop event and five to each end-of-block event (after the existing ones;
-  `c2regs._imm_specs`, positions in `IMMPOS`), derived from each build's own hook strings, so the build tables
+  `add_imm` in regs_hooks.rs, positions in `Layout::imm_at`), derived from each build's own hook strings, so the build tables
   did not change. A table can switch it off with `"regs_imm": false`, or give the leaf's layout (`{"pay": "0x14", "name": "0x18"}`: the VC6 back ends). The IL dump (`--blocks`, `il`) still prints
   `k0`: that text comes from c2trace.dll and was left alone; the load `OPENTERLOAD k0 <- 1000` names the constant.
 
@@ -1507,7 +1507,7 @@ leaves the fourth `check` line out):
 - `c2` (another build only): `build` and `ops`, the opcode numbers the rules test (`enterload`, `last` = the first
   pseudo-opcode); absent means 14.00's.
 
-Hooks (`DEC_HOOKS` in tools/c2regs.py, 28 of them, after the choice hooks; another build's are its table's
+Hooks (`decisions14` in tools/c2rs/crates/trace/src/regs_hooks.rs, 28 of them, after the choice hooks; another build's are its table's
 `hooks.regs_dec`, the same 28 events at its addresses, port-1310.md section 15 and port-1500.md section 12): a probe in SpillObvious' loop
 (10b115b2), `@Spill@8`, `@CmdSubstDef@12`, `@ColRemoveGlobregFromHashTable@8`, `@RestrictToReg@4`,
 `@ForceSingleBlockLives@4`, `@ForceNoAirlocks@4`, `@BetterToDefer@4`, `@FoldAwaySplitGlobreg@4`, the three
@@ -2151,29 +2151,32 @@ syntax. Differences from the Python they replaced (2026-12-31): `merges` finds a
 prints it as the operand (before: `nothing but a label before the jmp's target LNone`); two destinations at other displacements
 of one base are different ones; `loopheads --search` does not respell the function itself as a helper of its own line.
 
-With tools/c2rs built (tools/c2rs/README.md), two pieces of the log reading run in Rust (crate `trace`);
-`C2SCOPE_PY=1`, or a checkout without the build, keeps the Python code. The output is the same.
+## Rust: the trace reader and the register reports (`c2scope trace regs | scratch | regmap`)
 
-- `c2trace._split`, the tokenizer of an event line's values that every parser calls once per event (c2regs, c2ncol,
-  c2sched, c2sched_x64, c2slots, c2x87, c2merges, c2scratch, symkeys, schedwant), is `c2scope_py.split` from the
-  extension module; c2regs.parse takes its values from `split_sval` (= `[sval(x) for x in _split(rest)]`). On the
-  188 MB 13.10 helpersweep regs log (589,262 event lines): `_split` 1.19 s -> 0.34 s, split + sval 1.94 s -> 0.48 s,
-  c2regs.parse as a whole 9.0 s -> 5.2 s (its own loop is the rest).
+The log's lines, and the register reports made from them, are read by tools/c2rs (crate `trace`); there is no Python
+version beside it.
+
+- `c2trace._split`, the tokenizer of an event line's values that the parsers still in Python call once per event, is
+  `c2scope_py.split` from the extension module. Rust readers start from `events::lines` (events.rs): an event, a dump
+  line or a note, and an event's values by position, where an error names the log's line.
+- `c2trace.py regs`, `scratch` and `regmap` compile with the trace DLL and start `c2scope trace regs LOG`, `scratch LOG`
+  or `regmap LOG` on the kept log (`c2scope trace` alone prints their options). regs_hooks.rs holds 14.00's hook lists,
+  reads another build's from its table, and says what each hook is for; the Python side asks it for the lists.
+- regs.rs and regs_fp.rs read Color's and FPColor's events, regs_missing.rs the variables without a row, regs_report.rs
+  prints, regs_snapshot.rs writes what `rasim` reads. scratch.rs reads RegAssign's picks, scratch_origin.rs the
+  registers that are no picks (Color, Riscify, untraced phases), scratch_report.rs prints and writes `rasim scratch`'s
+  snapshot, scratch_phase.rs compares with the original per switch case. regmap.rs aligns and votes, regmap_report.rs
+  prints. The disassembly of both sides comes from tsweep.py.
+- The functions of c2regs.py, c2scratch.py and regmap.py that other tools import (`parse`, `export`, `parse_segments`,
+  `origins`, `orig_regs`, `analyse`, ..) hand over the engine's records (`c2regs.rust(CALL, LOG, ..)`; api.rs lists the calls).
 - `c2trace.py regs --log KEEP/c2trace.log [--func F] [--pieces] --export PATH [--export-only]` reads a kept log (an
   earlier `regs --keep DIR` with the same build and `--pieces`) instead of compiling: the report and the snapshots as
   before, without the x87 key (that needs a second compile). A log another tool kept (c2force's `regmap/`,
   `scratch/`: c2scratch's hooks first, regs' after them) is read through the c2trace.cfg beside it: each of its
   hooks that sits where a regs hook does, with the same specs, is renumbered to that hook, the other hooks' events
-  are left out (before, such a log crashed parse: a TypeError in `_bits`, a ValueError on unpack). The Rust path
-  (`--export-only` with c2scope built) reads the log as it is. With `--export-only` and the build, it runs
-  `c2scope trace regs LOG --export PATH --c2 BUILD [--func F] [--pieces]`: c2regs.parse and c2regs.export in Rust,
-  the same files byte for byte (`json.dump(indent=0)` text, key order and all) and the same `# exported` lines.
-- Before the Python tokenizer was removed (2026-12-31) the two were compared on every kept log: 4,936 logs, 82,444,760
-  event lines with equal tokens and values, and 1,732 regs logs with 40,720 identical snapshot files. Now
-  `tests/trace_saved.py` holds saved answers: the tokens and the snapshots of the five logs in tests/data/trace_rs, and
-  the symkeys exports of nine builds' logs. End to end per log: 188 MB, 1,343 snapshots, 19.2 s -> 4.4 s.
-- `c2trace.py regs` without `--export-only` prints its report from c2regs.parse, in Python; the snapshot of
-  `--export-only` comes from tools/c2rs/crates/trace/src/regs.rs. A change to what a snapshot holds goes into both.
+  are left out.
+- `tests/regs_saved.py` holds the saved answers of the three reports, their snapshots and the functions above on nine
+  builds; `tests/trace_saved.py` the tokens and snapshots of five more logs and the symkeys exports of nine builds.
 
 ## Things learned while building it (useful for the specs)
 

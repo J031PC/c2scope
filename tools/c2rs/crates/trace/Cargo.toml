@@ -2,7 +2,7 @@
 name = "trace"
 version.workspace = true
 edition.workspace = true
-description = "Reading c2trace.dll's logs (tools/c2trace.py _split, c2regs.py parse / export): `c2scope trace`"
+description = "Reading c2trace.dll's logs and the register reports made from them: `c2scope trace`"
 
 [dependencies]
 c2core.workspace = true
@@ -11,4 +11,4 @@ metrics.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 regex.workspace = true
-indexmap.workspace = true
+indexmap = { workspace = true, features = ["serde"] }
