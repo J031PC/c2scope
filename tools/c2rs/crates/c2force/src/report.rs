@@ -527,7 +527,7 @@ fn frame_cmp64(inp: &Value) -> Result<Value, String> {
             match b.get(r) {
                 Some(vb) if vb == va => {}
                 Some(vb) => moved.push(format!("{} +{:#x} -> +{:#x}", r, va, vb)),
-                None => return Err("a save on one side only".to_string()),
+                None => moved.push(format!("{} saved on one side only", r)),
             }
         }
     }

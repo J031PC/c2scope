@@ -1,7 +1,7 @@
 //! tools/tsweep.py's scores of two listings: bdiff and its parts (_bparts, with the addend check), rdiff and its
 //! parts (_rparts / _rscore) and regdiff. Python reads the listings (capstone text of each instruction, which
 //! fields hold a relocation, the addresses) and hands them over; the keys, the alignment and the counts are made
-//! here. tsweep.py keeps each function as `*_py`: the fallback and the reference (tests/tsweep_rs_diff.py).
+//! here.
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};

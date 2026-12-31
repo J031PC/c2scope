@@ -8,7 +8,7 @@
 //!               "codegen": [..], "lowered": [..], "ptrs": [tuple pointer per sort]},
 //!    "orig": {"rows": [[mnemonic, operands]], "addrs": [..] | null}}
 //! It prints one JSON object: the report's text, every sort's record (one complete shape per record and per site
-//! kind), the --site specs and the tally (`report`: every sort; `report_wrong`: without the right, constant and either rows). tests/opsites_rs_diff.py holds it against the Python code.
+//! kind), the --site specs and the tally (`report`: every sort; `report_wrong`: without the right, constant and either rows). tests/opsites_saved.py holds its answers.
 
 pub mod analyse;
 pub mod column;

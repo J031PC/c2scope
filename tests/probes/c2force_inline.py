@@ -92,20 +92,16 @@ def c2force_inline_offline_tests():
     os.environ.pop("C2FORCE_MORE", None)
     check("c2force inline: the inline lines reach every compile through C2FORCE_MORE, before the flow lines (offline)",
           more, ["inline _f g no", "tailmerge _f L1,L2 off"])
-    import capstone as _cs, pefile as _pe
     old_b = os.environ.get("C2_BUILD")
     os.environ["C2_BUILD"] = "13.10.3052"
     try:
         ip = C.c2trace.force_point("inline")
-        pe = _pe.PE(C.c2trace.c2build.orig_c2(), fast_load=True)
-        base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
-        md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
-        ok = C.inline_shape("inline_sict", {"inline": ip, "sym": "@ShouldInlineCallTuple@28", "want": "ShouldInlineCallTuple"},
-                            int(ip["sict"], 16), md, img, base)
-        wrong = C.inline_shape("inline_sict", {"inline": dict(ip, cand="ecx"), "sym": "@ShouldInlineCallTuple@28",
-                                               "want": "ShouldInlineCallTuple"}, int(ip["sict"], 16), md, img, base)
-        name = C.inline_shape("inline_cc", {"inline": ip, "sym": "@GetInlinee@28", "want": "ConsiderCandidate"},
-                              int(ip["cc"], 16), md, img, base)
+        shp = lambda nm, ipx, sym, want: C.rs_call("hookmore", {
+            "path": C.c2trace.c2build.orig_c2(), "flow_entry": C.FLOW_ENTRY, "q": None,
+            "pts": [["inline_" + nm, {"at": ipx[nm], "inline": ipx, "sym": sym, "want": want}]]})["probs"]
+        ok = shp("sict", ip, "@ShouldInlineCallTuple@28", "ShouldInlineCallTuple")
+        wrong = shp("sict", dict(ip, cand="ecx"), "@ShouldInlineCallTuple@28", "ShouldInlineCallTuple")
+        name = shp("cc", ip, "@GetInlinee@28", "ConsiderCandidate")
     finally:
         if old_b is None:
             os.environ.pop("C2_BUILD", None)

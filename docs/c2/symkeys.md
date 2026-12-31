@@ -1228,7 +1228,7 @@ C2SCOPE_PY=1 uv run tools/symkeys.py levers --from a.json ...     # the Python c
   as well (`c2scope symkeys parse`, since 2026-12-30: `symkeys.parse()` reads its export records; `parse_py` is the
   Python parser it is held against, tests/symkeys_parse_diff.py, on saved logs of 12.00, 13.00, 13.10, 14.00, 15.00,
   17.00 x64 and both Xbox 360 builds). `name:` edits are Python only. The `--asm-vs` analysis (section 13, tools/opsites.py) runs in `c2scope opsites`
-  the same way: `opsites.analyse_py` is the Python code it is held against (tests/opsites_rs_diff.py).
+  the same way: tests/opsites_saved.py holds its answers on saved bundles.
 - The output is Python's, byte for byte except the timing figures. `tests/symkeys_rs_diff.py` diffs the two per
   command (stdout, stderr, exit code): 351 of 351 cases on the symkeys17, symkeys17_intrin and symkeys17_subtree
   fixtures (17.00; run_tests runs the 249 `--quick` ones), 79 of 79 on each tests/data/symkeys_subtree_x86 base

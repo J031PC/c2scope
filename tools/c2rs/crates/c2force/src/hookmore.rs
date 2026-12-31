@@ -1,8 +1,6 @@
-//! hookchk_more (tools/c2force.py): the per-point shape checks of the installer's offline check, on the pristine
-//! c2.dll decoded with iced-x86 and printed as capstone prints it. Python builds the points (the table and the
-//! function index) and filters the byte scan's hits; anything the Python code would raise on is an Err here, and
-//! the Python code runs instead.
-use crate::{decode32, pe_image, CsFmt};
+//! The per-point shape checks of the installer's offline check (c2force.py --hookchk), on the pristine c2.dll
+//! decoded with iced-x86. Python builds the points (the table and the function index).
+use crate::{decode32, pe_image, Fmt};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 
@@ -19,7 +17,7 @@ struct D {
     img: Vec<u8>,
     lo: usize,
     hi: usize,
-    fmt: CsFmt,
+    fmt: Fmt,
 }
 
 impl D {
@@ -353,7 +351,7 @@ fn inline_shape(d: &mut D, kind: &str, fp: &Value, at: u64) -> Result<Vec<String
 /// -> {probs: [text], spans: [[kind, at, n]]}
 pub fn answer(inp: &Value) -> Result<Value, String> {
     let (base, img, lo, hi) = pe_image(inp["path"].as_str().unwrap_or(""))?;
-    let mut d = D { base, img, lo, hi, fmt: CsFmt::new() };
+    let mut d = D { base, img, lo, hi, fmt: Fmt::new() };
     let q = &inp["q"];
     let pts: Vec<(String, &Value)> = inp["pts"].as_array().into_iter().flatten().map(|p| (st(&p[0]), &p[1])).collect();
     let spill = pts.iter().find(|p| p.0 == "spill").map(|p| p.1.clone()).unwrap_or(Value::Null);
@@ -451,7 +449,14 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
             }
         }
         if kind == "dest" {
-            return Err("dest: checked in Python".to_string());
+            // LoLegalizeTuple: LoLegalTuple's call, then the action word's read and its test
+            let act = fp["act"].as_str().and_then(|a| a.get(1..)).and_then(|a| a.parse::<u64>().ok()).ok_or("dest: act")?;
+            let slot = act * 4;
+            let called = d.dis(at - 5, at).iter().any(|i| i.mn == "call");
+            let read = ins.len() > 1 && ins[0].mn == "mov" && ins[0].ops == format!("ebx, dword ptr [esp + 0x{:x}]", slot) && ins[1].mn == "cmp" && ins[1].ops == "ebx, ebp";
+            if !(called && read) {
+                probs.push(format!("dest: {:x} is not LoLegalizeTuple's read of the action word (`call LoLegalTuple; mov ebx, [esp+0x{:x}]; cmp ebx, ebp`)", at, slot));
+            }
         }
         if kind == "spill" && has("pre_insert") {
             let re = full(r"byte ptr \[e\w\w \+ 5\], 0x80");

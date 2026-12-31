@@ -6373,10 +6373,9 @@ def opsites_sse_nary_tests():
                         "--func", "?f@@YAMPBMMM@Z", "--asm-vs", o, "--"] + fl, capture_output=True, text=True, cwd=HERE)
     if VERBOSE:
         print(r.stdout[-1200:], r.stderr[-600:])
-    import opsites
-    check("opsites: an n-ary sum with an SSE step is reported, not a KeyError; every optional site field is declared",
+    check("opsites: an n-ary sum with an SSE step is reported, not a KeyError",
           ("Traceback" in r.stderr, bool(re.search(r"OPADD\s+n-ary", r.stdout)),
-           "has no result we can follow" in r.stdout, "res" in opsites.SITE_OPTIONAL), (False, True, True, True))
+           "has no result we can follow" in r.stdout), (False, True, True))
 
 
 opsites_sse_nary_tests()
@@ -6819,7 +6818,7 @@ def opsites17_tests():
                                                      # (4: the final IL's `_imul2` is an imul of the listing)
                                                      ("iacc", (4, 0), "2/2", "swap:v,u"))),
                               # 14.00: one more verdict each since an OPADD folded into an address is read off its
-                              # SIB pair (opsites.fold_addresses, c2force.md "Address-folded adds")
+                              # SIB pair (c2force.md "Address-folded adds")
                               ("14.00", "probe14", (("acc2", (12, 0), "1/1", "swap:_t,_s"),
                                                      # (1/1: the flip is named by its K, not together with
                                                      # the unread product of the same names on that line)
@@ -6846,10 +6845,9 @@ def opsites17_tests():
 
     # every function of a bundle against a variant's listings (NAME_var.json.gz: export, listing per function):
     # (right, wrong, real flips read, hidden, memory) over all functions, sorts paired by `compare`'s truth
-    def vs_var(name, drop=None, nowb=False):
+    def vs_var(name, drop=None):
         code = ("import sys, os, re, tempfile, collections; sys.path.insert(0, 'tools'); import symkeys as S, opsites as O, tsweep\n"
                 "b = O.load_json(%r); v = O.load_json(%r)\n"
-                "if %r: O.WRITEBACK.clear(); O.analyse = O.analyse_py     # (the rule switched off: the Python code only)\n"
                 "stem = lambda n: n.split('@')[0]\n"
                 "gs = {stem(g.name): g for g in S.from_json(v['export']) if g.name}\n"
                 "ls = {stem(n): l for n, l in v['listings'].items()}\n"
@@ -6862,7 +6860,7 @@ def opsites17_tests():
                 "    recs = O.analyse(f, bf, tsweep.orig_instrs(tmp), S); os.unlink(tmp)\n"
                 "    c.update(O.truth(f, recs, gs[stem(f.name)], S))\n"
                 "print(' '.join('%%s=%%d' %% kv for kv in sorted(c.items())))") % (
-            os.path.join(O, name + ".bundle.json.gz"), os.path.join(O, name + "_var.json.gz"), nowb, drop)
+            os.path.join(O, name + ".bundle.json.gz"), os.path.join(O, name + "_var.json.gz"), drop)
         r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE,
                            env=dict(os.environ, C2_BUILD="17.00"))
         c = dict((k, int(n)) for k, n in (x.split("=") for x in r.stdout.split()))
@@ -6880,7 +6878,7 @@ def opsites17_tests():
     # mulpd / andps / orps / xorps keep x in the destination (hidden: 7 wrong `same` without the rule); the other 17
     # loops (cmpeqps among them) and the 3 z_ controls follow the sort
     check("opsites17 #5: write-back x = y OP x: 20 flips read right, the 7 that keep x in the destination hidden",
-          (vs_var("writeback17"), vs_var("writeback17", nowb=True)[:2]), ((20, 0, 20, 7, 0), (20, 7)))
+          vs_var("writeback17"), (20, 0, 20, 7, 0))
     # p + *q against 7 unused parameters (every OPADD (p, *q) flips, the code is the same): the 4 adds whose
     # operand is the load are `memory` (before: 4 wrong `same`); the address sums are folded (gone)
     check("opsites17 #5: p + *q, the adds with a load operand are not read (4 memory, 0 wrong)",
@@ -7081,9 +7079,9 @@ def symkeys17_rs_tests():
     m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
     check("symkeys: c2scope symkeys prints what symkeys.py prints (fixture cases)",
           (m.group(1) == m.group(2) and int(m.group(2)) > 100) if m else None, True)
-    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "opsites_rs_diff.py")], capture_output=True, text=True, cwd=HERE)
-    m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
-    check("opsites: c2scope opsites gives opsites.py's records, specs, tally and report (saved bundles: 13.10, 14.00, "
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "opsites_saved.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^opsites_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    check("opsites: the saved records, specs, tally and report (tests/opsites_saved.py: bundles of 13.10, 14.00, "
           "15.00 x86, 17.00 x64)", (m.group(1) == m.group(2) and int(m.group(2)) > 150) if m else None, True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "symkeys_parse_diff.py")], capture_output=True, text=True,
                        cwd=HERE)
@@ -7093,11 +7091,11 @@ def symkeys17_rs_tests():
     else:
         check("symkeys: c2scope symkeys parse reads a trace log as symkeys.py's parser does (a saved log of this build, "
               "whole and per function)", (m.group(1) == m.group(2)) if m else None, True)
-    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "c2force_rs_diff.py")], capture_output=True, text=True,
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "c2force_saved.py")], capture_output=True, text=True,
                        cwd=HERE)
-    m = re.search(r"^c2force_rs_diff: (\d+) of (\d+) the same", r.stdout, re.M)
-    check("c2force: the Rust engine answers as c2force.py's Python code (reviews, log tables, frame and regs derives, "
-          "order chains, flow candidates, text helpers: saved cases, their variants and generated ones)", (m.group(1) == m.group(2) and int(m.group(2)) > 100) if m else None, True)
+    m = re.search(r"^c2force_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    check("c2force: the Rust engine gives the saved answers (tests/c2force_saved.py)",
+          (m.group(1) == m.group(2) and int(m.group(2)) > 100) if m else r.stderr[-300:], True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "x64metrics_rs_diff.py"), "--pairs", "20"],
                        capture_output=True, text=True, cwd=HERE)
     m = re.search(r"^(\d+) pairs .*: lev (\d+)/\d+, opcodes (\d+)/\d+, metrics\(\) (\d+)/\d+ equal", r.stdout, re.M)

@@ -6,7 +6,9 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 ## Ground rules
 
 - Run everything with `uv run` from this directory. Setup once: `uv sync && uv run python setup.py --vs2005 DIR`;
-  for the other compilers also `uv run tools/c2build.py setup --c2 13.10` (or `--c2 15.00`). Nothing else is needed:
+  for the other compilers also `uv run tools/c2build.py setup --c2 13.10` (or `--c2 15.00`). Setup builds the Rust
+  engine too (`c2scope`; Rust from https://rustup.rs is required); after an update that changed it, build it again with
+  `uv run cargo build --release --manifest-path tools/c2rs/Cargo.toml`. Nothing else is needed:
   the build tables carry every c2 function the tools hook (setup checks this at its end), so no
   `work/index/<build>/c2.dll.csv` function index is required for any build. It would only add names for functions no
   tool hooks (hooking one of those by name, `il --at` on it, or a caller printed as its name instead of an address).

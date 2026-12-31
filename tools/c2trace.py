@@ -8368,13 +8368,19 @@ def decode(log, hooks, raw):
 
 
 def _load_rs():
-    """The Rust fast path (tools/c2rs, crate pyext: module c2scope_py), or None: not built, or C2SCOPE_PY=1. Its
-    split / split_sval are _split / [c2regs.sval(x) for x in _split(s)] (tests/trace_rs_diff.py; tracer.md "Rust")."""
+    """The Rust engine (tools/c2rs, crate pyext: module c2scope_py), or None: not built, or C2SCOPE_PY=1 for the tools
+    that still have Python code beside it. Its split / split_sval are _split / [c2regs.sval(x) for x in _split(s)]
+    (tests/trace_rs_diff.py; tracer.md "Rust")."""
     if os.environ.get("C2SCOPE_PY", "") not in ("", "0"):
         return None
+    m, _why = _open_engine()
+    return m if hasattr(m, "split_sval") else None      # an older build without the tokenizer
+
+
+def _open_engine():
+    """(module c2scope_py, "") or (None, why it did not load)."""
     if "c2scope_py" in sys.modules:
-        m = sys.modules["c2scope_py"]
-        return m if hasattr(m, "split_sval") else None
+        return sys.modules["c2scope_py"], ""
     d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release")
     for n in ("libc2scope_py.dylib", "libc2scope_py.so", "c2scope_py.dll"):
         p = os.path.join(d, n)
@@ -8385,10 +8391,34 @@ def _load_rs():
                 m = importlib.util.module_from_spec(importlib.util.spec_from_file_location("c2scope_py", p, loader=ld))
                 ld.exec_module(m)
                 sys.modules["c2scope_py"] = m
-                return m if hasattr(m, "split_sval") else None    # an older build without the tokenizer
-            except (ImportError, OSError):
-                return None
-    return None
+                return m, ""
+            except (ImportError, OSError) as e:
+                return None, "%s does not load here (%s)" % (os.path.relpath(p, ROOT), e)
+    return None, "it is not built"
+
+
+BUILD_ENGINE = "uv run cargo build --release --manifest-path tools/c2rs/Cargo.toml"
+
+
+def engine():
+    """The Rust engine for a tool that has no other code: exits with how to build it when it is missing or older than
+    the tools (a build from before the last update)."""
+    m, why = _open_engine()
+    if m is not None and not hasattr(m, "c2force"):
+        m, why = None, "the build in tools/c2rs/target is older than these tools"
+    if m is None:
+        sys.exit("c2scope: this tool needs c2scope's Rust engine, and %s. Build it from the c2scope checkout (Rust: "
+                 "https://rustup.rs):\n    %s" % (why, BUILD_ENGINE))
+    return m
+
+
+def engine_exe():
+    """The c2scope binary of the same build, for a tool that runs one of its commands; exits as engine() does."""
+    exe = c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
+    if not os.path.isfile(exe):
+        sys.exit("c2scope: this tool needs c2scope's Rust engine, and %s is not built. Build it from the c2scope checkout "
+                 "(Rust: https://rustup.rs):\n    %s" % (os.path.relpath(exe, ROOT), BUILD_ENGINE))
+    return exe
 
 
 _RS = _load_rs()

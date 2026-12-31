@@ -1,6 +1,5 @@
 //! c2force: the parts of tools/c2force.py that run in Rust (docs/c2/c2force.md "What runs in Rust"). Python drives
-//! the compiles and hands each analysis its inputs; the Python code stays as `*_py` (the fallback without the binary
-//! and the reference tests/c2force_rs_diff.py holds this against).
+//! the compiles and hands each analysis its inputs. tests/c2force_saved.py holds its answers.
 //!
 //!   c2scope c2force review IN.json|-     the return-value and register-argument reviews (review.rs)
 //!   c2scope c2force log LOG|-            every `# c2force` line of a trace log, as the *_log tables (log.rs)
@@ -44,6 +43,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "flowdist" => flow_dist(&inp).map(|v| v.to_string()),
         "wantsof" => wants_of(&inp).map(|v| v.to_string()),
         "readmore" => read_more(&inp).map(|v| v.to_string()),
         "spillvotes" => spill_count(&inp).map(|v| v.to_string()),
@@ -53,7 +53,6 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "branchscan" => branch_scan(&inp).map(|v| v.to_string()),
         "frameshape" => frame_shape(&inp).map(|v| v.to_string()),
         "shrinkshape" => shrink_shape(&inp).map(|v| v.to_string()),
-        "cstext" => cs_text_cmd(&inp).map(|v| v.to_string()),
         "hookchk64" => hookchk64(&inp).map(|v| v.to_string()),
         "hookchk" => hookchk(inp["path"].as_str().unwrap_or(""), inp["at"].as_u64().unwrap_or(0)).map(|v| v.to_string()),
         "origrows64" => orig_rows64(inp["text"].as_str().unwrap_or("")).map(|v| v.to_string()),
@@ -416,32 +415,12 @@ fn hookchk(path: &str, at: u64) -> Result<serde_json::Value, String> {
 }
 
 pub(crate) fn decode32(img: &[u8], base: u64, lo: u64, hi: u64) -> Vec<iced_x86::Instruction> {
-    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
     let (a, b) = (lo.saturating_sub(base) as usize, (hi.saturating_sub(base) as usize).min(img.len()));
-    let mut out = vec![];
     if lo < base || a >= b {
-        return out;
+        return vec![];
     }
-    let mut dec = Decoder::with_ip(32, &img[a..b], lo, DecoderOptions::NONE);
-    while dec.can_decode() {
-        let (pos, ip) = (dec.position(), dec.ip());
-        let mut i = dec.decode();
-        if i.is_invalid() {
-            // capstone decodes a move to cs, which the processor refuses
-            let mut lax = Decoder::with_ip(32, &img[a + pos..b], ip, DecoderOptions::NO_INVALID_CHECK);
-            let j = lax.decode();
-            if j.is_invalid() || j.mnemonic() != Mnemonic::Mov || j.op0_kind() != OpKind::Register || j.op0_register() != Register::CS {
-                break;
-            }
-            if dec.set_position(pos + j.len()).is_err() {
-                break;
-            }
-            dec.set_ip(ip + j.len() as u64);
-            i = j;
-        }
-        out.push(i);
-    }
-    out
+    let mut dec = iced_x86::Decoder::with_ip(32, &img[a..b], lo, iced_x86::DecoderOptions::NONE);
+    dec.iter().take_while(|i| !i.is_invalid()).collect()
 }
 
 /// hookchk64 (c2force.py): the NColor decision point of cl 17.00's c2.dll (a 32-bit image).
@@ -514,11 +493,11 @@ fn hookchk64(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!(probs))
 }
 
-/// One instruction as capstone's x86 Intel syntax prints it: "mnemonic operands".
-pub(crate) struct CsFmt(iced_x86::IntelFormatter);
+/// iced's Intel syntax with fixed options: the text the shape checks are written against.
+pub(crate) struct Fmt(iced_x86::IntelFormatter);
 
-impl CsFmt {
-    pub(crate) fn new() -> CsFmt {
+impl Fmt {
+    pub(crate) fn new() -> Fmt {
         use iced_x86::Formatter;
         let mut f = iced_x86::IntelFormatter::new();
         let o = f.options_mut();
@@ -536,112 +515,27 @@ impl CsFmt {
         o.set_signed_memory_displacements(true);
         o.set_displacement_leading_zeros(false);
         o.set_leading_zeros(false);
-        CsFmt(f)
+        Fmt(f)
     }
     pub(crate) fn text(&mut self, i: &iced_x86::Instruction) -> String {
         use iced_x86::Formatter;
-        use iced_x86::{Mnemonic as M, OpKind};
         let mut s = String::new();
         self.0.format(i, &mut s);
-        let m = i.mnemonic();
-        // a sign-extended 8-bit immediate: capstone prints it signed, except for and / or / xor / test
-        let k = i.op_count().saturating_sub(1);
-        if i.op_count() > 0 && !matches!(m, M::And | M::Or | M::Xor | M::Test | M::Enter) {
-            let neg = match i.op_kind(k) {
-                OpKind::Immediate8to32 => { let v = i.immediate8to32(); (v < 0).then(|| (format!("0x{:x}", v as u32), -(v as i64))) }
-                OpKind::Immediate8to16 => { let v = i.immediate8to16(); (v < 0).then(|| (format!("0x{:x}", v as u16), -(v as i64))) }
-                _ => None,
-            };
-            if let Some((un, v)) = neg {
-                if s.ends_with(&un) {
-                    s.truncate(s.len() - un.len());
-                    s.push_str(&if v <= 9 { format!("-{}", v) } else { format!("-0x{:x}", v) });
-                }
-            }
-        }
-        if m == M::Imul && i.op_count() == 3 && i.op0_kind() == OpKind::Register && i.op1_kind() == OpKind::Register && i.op0_register() == i.op1_register() {
-            if let Some((a, b)) = s.split_once(", ") {
-                if !b.contains(", ") {
-                    let r = a.rsplit(' ').next().unwrap_or("");
-                    s = format!("{}, {}, {}", a, r, b);
-                }
-            }
-        }
-        // x87: capstone leaves the implied st out, names st(0) in fcmov, and always names st(1)
-        if s.starts_with('f') {
-            if let Some((mn, ops)) = s.split_once(' ') {
-                let ops = if mn.starts_with("fcmov") {
-                    ops.replacen("st, ", "st(0), ", 1)
-                } else {
-                    let o = ops.strip_prefix("st, ").unwrap_or(ops);
-                    match o.strip_suffix(", st") {
-                        Some(x) if matches!(mn, "fadd" | "fmul" | "fsub" | "fsubr" | "fdiv" | "fdivr") => format!("{}, st(0)", x),
-                        Some(x) => x.to_string(),
-                        None => o.to_string(),
-                    }
-                };
-                s = format!("{} {}", mn, ops);
-            } else if i.op_count() == 2 && (i.op0_register() == iced_x86::Register::ST1 || i.op1_register() == iced_x86::Register::ST1) {
-                s.push_str(" st(1)");
-            }
-        }
-        let size = |c: iced_x86::Code| -> &'static str { let n = format!("{:?}", c); if n.contains("m8") || n.ends_with("b") || n.contains("_AL") { "byte" } else if n.contains("m16") || n.contains("_AX") { "word" } else { "dword" } };
-        let pre = if i.has_rep_prefix() { if matches!(m, M::Cmpsb | M::Cmpsw | M::Cmpsd | M::Scasb | M::Scasw | M::Scasd) { "repe " } else { "rep " } } else if i.has_repne_prefix() { "repne " } else { "" };
-        let plain = i.segment_prefix() == iced_x86::Register::None && i.memory_base() != iced_x86::Register::SI && i.memory_base() != iced_x86::Register::DI;
-        if plain {
-            let z = size(i.code());
-            let acc = match z { "byte" => "al", "word" => "ax", _ => "eax" };
-            let t = match m {
-                M::Movsb | M::Movsw | M::Movsd if i.op0_kind() != OpKind::Register => Some(format!("{} ptr es:[edi], {} ptr [esi]", z, z)),
-                M::Cmpsb | M::Cmpsw | M::Cmpsd if i.op0_kind() != OpKind::Register => Some(format!("{} ptr [esi], {} ptr es:[edi]", z, z)),
-                M::Stosb | M::Stosw | M::Stosd => Some(format!("{} ptr es:[edi], {}", z, acc)),
-                M::Scasb | M::Scasw | M::Scasd => Some(format!("{}, {} ptr es:[edi]", acc, z)),
-                M::Lodsb | M::Lodsw | M::Lodsd => Some(format!("{}, {} ptr [esi]", acc, z)),
-                M::Insb | M::Insw | M::Insd => Some(format!("{} ptr es:[edi], dx", z)),
-                M::Outsb | M::Outsw | M::Outsd => Some(format!("dx, {} ptr [esi]", z)),
-                _ => None,
-            };
-            if let Some(t) = t {
-                let mn = format!("{:?}", m).to_lowercase();
-                s = format!("{}{} {}", pre, mn, t);
-            }
-        }
-        if s.contains("tbyte ptr") {
-            s = s.replace("tbyte ptr", "xword ptr");
-        }
-        if s.contains("*1 ") {
-            s = s.replace("*1 ", " ");
-        }
-        match s.as_str() {
-            "ret far" => "retf".to_string(),
-            "pushad" => "pushal".to_string(),
-            "popad" => "popal".to_string(),
-            "fwait" => "wait".to_string(),
-            _ => s,
-        }
+        s
     }
 }
 
-/// IN {path, lo, hi}: the linear decode of [lo, hi) of a 32-bit PE image -> [[address, size, text]]
-fn cs_text_cmd(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
-    let (base, img, _lo, _hi) = pe_image(inp["path"].as_str().unwrap_or(""))?;
-    let mut f = CsFmt::new();
-    let rows: Vec<serde_json::Value> = decode32(&img, base, inp["lo"].as_u64().unwrap_or(0), inp["hi"].as_u64().unwrap_or(0)).iter()
-        .map(|i| serde_json::json!([i.ip(), i.len(), f.text(i)])).collect();
-    Ok(serde_json::json!(rows))
-}
-
-/// A 32-bit PE image with capstone-style listings of byte ranges (the installer's shape checks).
+/// A 32-bit PE image with listings of byte ranges (the installer's shape checks).
 struct Dll {
     base: u64,
     img: Vec<u8>,
-    fmt: CsFmt,
+    fmt: Fmt,
 }
 
 impl Dll {
     fn open(path: &str) -> Result<Dll, String> {
         let (base, img, _, _) = pe_image(path)?;
-        Ok(Dll { base, img, fmt: CsFmt::new() })
+        Ok(Dll { base, img, fmt: Fmt::new() })
     }
     /// The texts of the instructions decoded from n bytes at lo (to the first one that does not decode).
     fn code(&mut self, lo: u64, n: u64) -> Vec<String> {
@@ -918,7 +812,7 @@ fn frame_shape(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     need(&mut probs, "frame_1", ent, c, format!("MdmDetermineDoubleAlignAndFpo's entry (FUNC in ecx, the TLS word +0x{:x} cleared, the hint word +0x{:x} cleared, the /Oy word +0x{:x} read)", v[6], f_hintw, v[3]));
     wher(&mut d, &mut probs, inp, rows, "frame_2", p2, "MdmDetermineDoubleAlignAndFpo", false);
     let f2 = d.fwd(p2, 10);
-    let c = f2.first().map_or(false, |t| *t == format!("test ebx, 0x{:x}", hint)) && f2.iter().any(|t| t == "mov eax, dword ptr [ebp - 4]") && f2.iter().any(|t| t == "imul eax, eax, 3") &&
+    let c = f2.first().map_or(false, |t| *t == format!("test ebx, 0x{:x}", hint)) && f2.iter().any(|t| t == "mov eax, dword ptr [ebp - 4]") && f2.iter().any(|t| t == "imul eax, 3") &&
         d.before(p2, &[Want::R(full(r"je 0x[0-9a-f]+")), s("test eax, eax"), Want::R(full(r"call 0x[0-9a-f]+"))]) && ent < p2 && p2 < ent + 0x200;
     need(&mut probs, "frame_2", p2, c, format!("the hint test after MdmCanDoubleAlign (`call; test eax, eax; je`, then `test ebx, 0x{:x}` and the weights at ebp-4..)", hint));
     if v.len() >= 14 {
@@ -986,9 +880,6 @@ fn unspill_votes(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
         let mut out = vec![];
         for x in v.as_array().ok_or("no listing")? {
             let (mn, ops) = (x[0].as_str().ok_or("mn")?, x[1].as_str().ok_or("ops")?);
-            if !mn.is_ascii() || !ops.is_ascii() {
-                return Err("not ascii".to_string());
-            }
             let (mn, mut ops) = (mn.to_lowercase(), ops.to_lowercase());
             if mn.starts_with('f') {
                 if let Some(m) = two.captures(&ops) {
@@ -1022,7 +913,6 @@ fn unspill_votes(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
                 let (neg, t) = match p.strip_prefix('-') { Some(t) => (true, t), None => (false, p.as_str()) };
                 let v = match t.strip_prefix("0x") {
                     Some(h) => i128::from_str_radix(h, 16),
-                    None if t.len() > 1 && t.starts_with('0') && t.bytes().any(|c| c != b'0') => return Err("a decimal with a leading zero".to_string()),
                     None => t.parse::<i128>(),
                 }.map_err(|e| e.to_string())?;
                 let v = if neg { -v } else { v };
@@ -1052,7 +942,7 @@ fn unspill_votes(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
 
 /// unwind64 and frame_sig64's fragments (tools/c2force.py), on an AMD64 COFF object read as x64check.Coff reads it.
 /// IN {path, section, value, extent} (the function's symbol) -> {saved: [register], frame, frags: count,
-/// sig: [[begin, end, UNWIND_INFO hex]]}. What the Python code would raise on is an Err (the Python code runs).
+/// sig: [[begin, end, UNWIND_INFO hex]]}.
 fn unwind64(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     let d = std::fs::read(inp["path"].as_str().ok_or("no path")?).map_err(|e| e.to_string())?;
     let u16at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or("short object".to_string());
@@ -1139,7 +1029,7 @@ fn unwind64(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({"saved": saved, "frame": frame, "frags": frags, "sig": sig}))
 }
 
-/// spill_count_py (tools/c2force.py): the memory / register votes per value over regmap's aligned instructions.
+/// spill_count (tools/c2force.py): the memory / register votes per value over regmap's aligned instructions.
 /// IN {ours, orig: [[mn, ops]] (normalised), offs: [offset per ours row], ops: {offset: [[register, name]]},
 /// pairs: [[i, j]]} -> [[name, memory votes, register votes]]
 fn spill_count(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -1245,7 +1135,7 @@ fn py_repr(t: &str) -> String {
     o
 }
 
-/// read_more_py (tools/c2force.py) without its inline and frame lines' own checks (inline_line, frame_line: Python).
+/// read_more (tools/c2force.py) without its inline and frame lines' own checks (inline_line, frame_line: Python).
 /// IN {path, lines, flow_kinds, flow_no_on} -> {out: [[kind, [fields]]], exit: text | null, after_frame}
 fn read_more(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     let path = inp["path"].as_str().ok_or("path")?;
@@ -1257,9 +1147,6 @@ fn read_more(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     let mut out: Vec<(String, Vec<Vec<String>>)> = vec![];
     for ln in inp["lines"].as_array().ok_or("lines")? {
         let ln = ln.as_str().ok_or("line")?;
-        if !ln.is_ascii() || ln.bytes().any(|c| (0x1c..=0x1f).contains(&c)) {
-            return Err("a line the Python code reads".to_string());
-        }
         let ln = cut.replace(ln, "");
         let f: Vec<&str> = ln.split_whitespace().collect();
         if f.is_empty() || !kinds.contains(&f[0]) {
@@ -1337,7 +1224,7 @@ fn read_more(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     Ok(serde_json::json!({"out": out, "order": order, "exit": exit.as_ref().map(|e| e.0.clone()), "after_frame": exit.as_ref().map_or(false, |e| e.1)}))
 }
 
-/// wants_of_py / kseg_of_py (tools/c2force.py): regmap's votes turned into the reg derive's wants.
+/// wants_of / kseg_of (tools/c2force.py): regmap's votes turned into the reg derive's wants.
 /// IN {rows: [{var, cls, have: [[register, n]], votes: bool, where: [[from, to]], agree: n}] in regmap's order,
 /// mixed: [k<value>] | absent} -> {out, wseg, agree, voted} or, with mixed, {kseg: [[base, stretch, from, to, n]]}
 fn wants_of(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -1375,10 +1262,7 @@ fn wants_of(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
             let bad = bad_of(r);
             if bad.len() == 1 && bad[0].2 >= r["agree"].as_i64().ok_or("agree")? {
                 let t = tail.trim();
-                let st: i64 = t.replace('_', "").parse().map_err(|_| "stretch".to_string())?;
-                if t.contains('_') || t.starts_with('+') {
-                    return Err("a stretch number the Python code reads".to_string());
-                }
+                let st: i64 = t.parse().map_err(|_| format!("{}: not a stretch number", var))?;
                 kseg.push(json!([base, st, bad[0].0, bad[0].1, bad[0].2]));
             }
         }
@@ -1433,4 +1317,37 @@ fn wants_of(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
         }
     }
     Ok(json!({"out": out, "wseg": wseg, "agree": agree, "voted": voted}))
+}
+
+/// flow_dist (tools/c2force.py): per candidate the distance from its sites to the nearest differing instruction.
+/// IN {sites: [[site]], lines: [source line | null], base, kidx: [key index | null], bad: [sorted]} -> [distance | null]
+fn flow_dist(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let ints = |k: &str| -> Result<Vec<Option<i64>>, String> {
+        inp[k].as_array().ok_or(k.to_string())?.iter().map(|x| if x.is_null() { Ok(None) } else { x.as_i64().map(Some).ok_or(k.to_string()) }).collect()
+    };
+    let (lines, kidx) = (ints("lines")?, ints("kidx")?);
+    let bad: Vec<i64> = ints("bad")?.into_iter().flatten().collect();
+    let base = inp["base"].as_i64().ok_or("base")?;
+    let have: std::collections::BTreeSet<i64> = lines.iter().flatten().cloned().collect();
+    let num = regex::Regex::new(r"[0-9]+").unwrap();
+    let mut out: Vec<Option<i64>> = vec![];
+    for c in inp["sites"].as_array().ok_or("sites")? {
+        let mut best: Option<i64> = None;
+        for site in c.as_array().ok_or("site")? {
+            let site = site.as_str().ok_or("site")?;
+            for n in num.find_iter(site.split('#').next().unwrap_or("")) {
+                let want = base + n.as_str().parse::<i64>().map_err(|e| e.to_string())?;
+                // the first of the nearest lines, in ascending order, as min() over the sorted list takes it
+                let Some(near) = have.iter().min_by_key(|x| (*x - want).abs()) else { continue };
+                for (i, l) in lines.iter().enumerate() {
+                    let Some(k) = (if *l == Some(*near) { *kidx.get(i).ok_or("kidx")? } else { None }) else { continue };
+                    let q = bad.partition_point(|b| *b < k);
+                    let d = [q.checked_sub(1), Some(q)].into_iter().flatten().filter_map(|j| bad.get(j)).map(|b| (b - k).abs()).min().ok_or("no differing instruction")?;
+                    best = Some(best.map_or(d, |b| b.min(d)));
+                }
+            }
+        }
+        out.push(best);
+    }
+    Ok(serde_json::json!(out))
 }

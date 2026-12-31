@@ -292,15 +292,12 @@ def _obj_relocs(asm, name):
     obj = os.path.splitext(asm)[0] + ".obj"
     if not os.path.exists(obj):
         return None
-    try:
-        import coff
-        secs, syms, _ = coff.parse_coff(obj)
-        if name not in syms:
-            return None
-        si, val = syms[name]
-        return {o + k - val for o, _s, typ in secs[si]["relocs"] for k in range(coff.REL_SIZES.get(typ, 4))}
-    except Exception:
+    import coff
+    secs, syms, _ = coff.parse_coff(obj)
+    if name not in syms:
         return None
+    si, val = syms[name]
+    return {o + k - val for o, _s, typ in secs[si]["relocs"] for k in range(coff.REL_SIZES.get(typ, 4))}
 
 
 def _obj_cold_relocs(asm, name):
@@ -543,19 +540,12 @@ def _key(ins):
 
 
 def _rs_side(lst, cs=None):
-    """One listing as score.rs reads it (crates/c2force); None when it is not of the usual shape."""
+    """One listing as score.rs reads it (crates/c2force); cs: its capstone text, for regdiff."""
     dec = getattr(lst, "decoded", None)
     has = dec is not None
     if dec is None:
         dec = [tuple(x) + (False, False) for x in lst]
-    if not all(type(d) is tuple and len(d) >= 4 and type(d[0]) is str and type(d[1]) is str for d in dec):
-        return None
-    addrs = getattr(lst, "addrs", None)
-    if addrs is not None and not all(v is None or type(v) is int for v in addrs):
-        return None
-    sym = getattr(lst, "symat", None)
-    if cs is not None and not all(len(x) >= 2 and type(x[0]) is str and type(x[1]) is str for x in cs):
-        return None
+    addrs, sym = getattr(lst, "addrs", None), getattr(lst, "symat", None)
     return dict(dec=[[d[0], d[1], bool(d[2]), bool(d[3])] for d in dec], addrs=list(addrs) if addrs else None,
                 relocs=bool(getattr(lst, "relocs", False)), has_dec=has,
                 symat=[[a_, n[0], n[1]] for a_, n in sym.items()] if sym else None,
@@ -563,23 +553,17 @@ def _rs_side(lst, cs=None):
 
 
 def _rs_score(ours, orig, want, win=8):
-    """score.rs's answer for two listings ({b: _bparts and its why rows, r: _rparts, reg: regdiff}, those in `want`),
-    or None: the engine is not built, C2SCOPE_PY=1, or a listing of another shape (the Python code runs)."""
-    import json
-    m = sys.modules.get("c2scope_py")
-    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
-        return None
+    """The Rust engine's answer (tools/c2rs/crates/c2force/src/score.rs) for two listings: {b: _bparts and its why
+    rows, r: _rparts, reg: regdiff}, those in `want`."""
     reg = "reg" in want
-    try:
-        a, b = _rs_side(ours, cs_text(ours) if reg else None), _rs_side(orig, list(orig) if reg else None)
-        if a is None or b is None:
-            return None
-        va0 = getattr(orig, "va0", None)
-        if va0 is not None and type(va0) is not int:
-            return None
-        return json.loads(m.c2force("score", json.dumps(dict(x64=X64, va0=va0, win=win, want=list(want), ours=a, orig=b))))
-    except (TypeError, ValueError, AttributeError):
-        return None
+    return _score(dict(va0=getattr(orig, "va0", None), win=win, want=list(want),
+                       ours=_rs_side(ours, cs_text(ours) if reg else None),
+                       orig=_rs_side(orig, list(orig) if reg else None)))
+
+
+def _score(q):
+    import json
+    return json.loads(c2trace.engine().c2force("score", json.dumps(dict(q, x64=X64))))
 
 
 def _tup(x):
@@ -587,30 +571,11 @@ def _tup(x):
 
 
 def regdiff(ours, orig):
-    """regdiff_py in Rust (score.rs)."""
-    r = _rs_score(ours, orig, ("reg",))
-    return regdiff_py(ours, orig) if r is None else r["reg"]
-
-
-def regdiff_py(ours, orig):
     """Aligned difference: instructions (mnemonic + registers) not matched by a longest-common-subsequence style
     alignment, counted on both sides (a substitution counts 2, an insertion 1). Our trailing lines past the last
     match are ignored: our listing may carry EH funclets the original's function range lacks."""
-    def keys(lst):                                  # one alignment pad may decode as several instructions
-        out = []
-        for x in lst:
-            k = _key(x)
-            if not (k == ("npad", ()) and out and out[-1] == k):
-                out.append(k)
-        return out
-    a, b = keys(cs_text(ours)), keys(orig)       # our listing as capstone reads its bytes: operand order (test)
-    sm = seqmatch.SequenceMatcher(None, a, b, autojunk=False)
-    blocks = [m for m in sm.get_matching_blocks() if m.size]
-    if not blocks:
-        return len(a) + len(b)
-    last = blocks[-1]
-    matched = sum(m.size for m in blocks)
-    return (last.a + last.size - matched) + (len(b) - matched)
+    r = _rs_score(ours, orig, ("reg",))
+    return r["reg"]
 
 
 # bdiff: the byte-faithful score. Both sides are capstone text (the original's orig.s; ours decoded from the
@@ -870,57 +835,16 @@ def addend_text(rows, limit=4):
 
 
 def _bparts(ours, orig, why=None):
-    """_bparts_py in Rust (score.rs)."""
-    r = _rs_score(ours, orig, ("b",))
-    if r is None:
-        return _bparts_py(ours, orig, why)
-    r = r["b"]
-    if why is not None:
-        why[:] = [tuple(x) for x in r["why"]]
-    return {k: r[k] for k in ("n", "fields", "jumps", "shifts", "moved", "addends")}
-
-
-def _bparts_py(ours, orig, why=None):
     """bdiff and its parts: n (the score), fields (aligned pairs differing in a field), jumps (aligned jumps to
     another target), shifts (changes of the byte offset between aligned pairs: where the code moves), moved
     (aligned pairs at another byte offset than the original's), addends (aligned pairs whose relocated field reads
     another offset of the same symbol than the original's: _addend_diffs; they are among fields; `why`, a list, gets
     its rows). n = unmatched + fields + jumps + shifts; moved is not part of n."""
-    va0 = getattr(orig, "va0", None)
-    rng = address_range(ours, va0)
-    a, at_a, tg_a = _bside(ours, va0, rng)
-    b, at_b, tg_b = _bside(orig, va0, rng)
-    sa, sb = [_bshape(x) for x in a], [_bshape(x) for x in b]
-    sm = seqmatch.SequenceMatcher(None, sa, sb, autojunk=False)
-    blocks = [m for m in sm.get_matching_blocks() if m.size]
-    if not blocks:
-        return dict(n=len(a) + len(b), fields=0, jumps=0, shifts=0, moved=0, addends=0)
-    last = blocks[-1]
-    matched = sum(m.size for m in blocks)
-    n = (last.a + last.size - matched) + (len(b) - matched)   # our lines past the last match (EH funclets) do not count
-    amap = {m.a + k: m.b + k for m in blocks for k in range(m.size)}
-    bmatched = set(amap.values())
-    jumps = 0
-    for i, j in amap.items():
-        if i in tg_a and j in tg_b:
-            ti, tj = at_a.get(tg_a[i]), at_b.get(tg_b[j])
-            if ti is not None and tj is not None and ti in amap and tj in bmatched and amap[ti] != tj:
-                jumps += 1
-    ka = {k: va for va, k in sorted(at_a.items(), reverse=True)}
-    kb = {k: va for va, k in sorted(at_b.items(), reverse=True)}
-    shifts, moved, prev = 0, 0, None
-    for i in sorted(amap):
-        if i in ka and amap[i] in kb:
-            dlt = ka[i] - (kb[amap[i]] - (va0 or 0))
-            shifts += prev is not None and dlt != prev
-            moved += dlt != 0
-            prev = dlt
-    rows = _addend_diffs(ours, orig, a, b, amap, ka, kb)
+    r = _rs_score(ours, orig, ("b",))
+    r = r["b"]
     if why is not None:
-        why[:] = rows
-    addends = len({r[1] for r in rows})                 # (pairs with equal keys: none is among the differing ones)
-    fields = sum(1 for i, j in amap.items() if a[i] != b[j]) + addends
-    return dict(n=n + fields + jumps + shifts, fields=fields, jumps=jumps, shifts=shifts, moved=moved, addends=addends)
+        why[:] = [tuple(x) for x in r["why"]]
+    return {k: r[k] for k in ("n", "fields", "jumps", "shifts", "moved", "addends")}
 
 
 # rdiff: bdiff's keys with register allocation and scheduling factored out. The registers of the general families
@@ -939,80 +863,12 @@ if X64:   # x64: rax eax ax al ah, rsi esi si sil, r8 r8d r8w r8b, ...; rsp stay
     _RREG = re.compile(r"\b(r[abcd]x|e?[abcd]x|[abcd][lh]|r[sd]i|e?[sd]i|[sd]il|r[b]p|e?bp|bpl|r(?:[89]|1[0-5])[dwb]?)\b")
 
 
-def _rwidth(r):
-    """The width class of a general register name in the alignment key."""
-    if r[-1] in "lh" and r not in ("sil", "dil", "bpl") or r[-1] == "b" and r[0] == "r" or r in ("sil", "dil", "bpl"):
-        return "r8"
-    if len(r) == 2 or r[-1] == "w" and r[0] == "r" and r[1:-1].isdigit():
-        return "r16"
-    if X64 and (r[0] == "r" and not r[-1] in "dwb" or r[0] == "r" and r[1:].isdigit()):
-        return "r64"
-    return "r"
 _RPURE = {"mov", "lea", "movzx", "movsx", "movsxd", "pop"}
 _RSTORE = {"mov", "fstp", "fst", "fistp", "fist", "movss", "movsd", "movq", "movd", "movaps", "movups", "movapd", "movupd",
            "vmovss", "vmovsd", "vmovq", "vmovd", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovdqa", "vmovdqu"}
 _RNUM = re.compile(r"[+-]?(?:0x[0-9a-f]+|\d+)\b")
 _RSLOT = re.compile(r"\[(esp|ebp|rsp|rbp)([+-]\d+)?\]")
 _SAVED = ("b", "si", "di", "bp") + (("r12", "r13", "r14", "r15") if X64 else ())   # callee-saved families
-
-
-def _rview(keys):
-    """Per instruction: (alignment key, register written as a new value, registers read, slot stored, slots read).
-    A frame slot is named by its offset from the entry esp (pushes, pops and esp adjustments since entry counted;
-    a callee's own stack cleanup is not, which both sides share at an aligned call) or from ebp when ebp holds the
-    frame; in the key a local is `[slot]`, an incoming argument `[arg+N]` (not renamed)."""
-    frame = any(k[:3] in (("mov", "ebp", "esp"), ("mov", "rbp", "rsp")) for k in keys[:8])
-    fp, word = ("rbp", 8) if X64 else ("ebp", 4)
-    out, depth, written = [], 0, set()
-    for k in keys:
-        slots = []
-
-        def sub(m):
-            base, d = m.group(1), int(m.group(2) or 0)
-            if base in ("ebp", "rbp") and not frame:
-                return m.group(0)
-            name = ("b", d) if base in ("ebp", "rbp") else ("s", d - depth)
-            if name[1] > 0:                             # an incoming argument: fixed by the calling convention
-                return "[arg%+d]" % (d if base in ("ebp", "rbp") else d - depth + word)
-            slots.append(name)
-            return "[slot]"
-        ops = [_RSLOT.sub(sub, o) for o in k[1:]]
-        mn = k[0]
-        shape = (mn,) + tuple(_RREG.sub(lambda m: _rwidth(m.group(1)), o) if not (frame and o == fp) else o
-                              for o in ops)
-        regs = [[_RFAM[r] for r in _RREG.findall(o) if not (frame and r == fp)] for o in ops]
-        for q, o in enumerate(ops):                     # [r1+r2+D]: base and index unscaled commute
-            if len(regs[q]) == 2 and "*" not in o and "[" in o:
-                regs[q] = [tuple(regs[q])]
-        wreg = None
-        m = _RREG.fullmatch(ops[0].strip()) if ops else None
-        if m and not (frame and m.group(1) == fp):
-            r = m.group(1)
-            if (mn in _RPURE and (_rwidth(r) in ("r", "r64") or mn in ("movzx", "movsx", "movsxd"))) or \
-                    mn.startswith("set"):
-                wreg = _RFAM[r]
-            elif mn in ("xor", "sub") and len(ops) == 2 and ops[0].strip() == ops[1].strip():
-                wreg, regs = _RFAM[r], []
-        rregs = [x for o in (regs[1:] if wreg else regs) for x in o]
-        if mn == "push" and rregs and rregs[0] in _SAVED and rregs[0] not in written:
-            rregs, shape = [], ("push", "save " + k[1])    # saving a callee-saved register: not a value; c2's
-            #                                             order is fixed, so another order is a difference
-        elif X64 and mn == "mov" and depth == 0 and len(ops) == 2 and "[arg" in shape[1] and rregs and \
-                rregs[0] in _SAVED and rregs[0] not in written:
-            rregs, shape, slots = [], ("mov", shape[1], "save " + k[2]), []   # x64: saved into its home slot
-        if m and mn not in ("push", "cmp", "test"):
-            written.add(_RFAM[m.group(1)])
-        wslot = None
-        if slots and ops and "[slot]" in ops[0] and mn in _RSTORE and not (len(ops) > 1 and "[slot]" in ops[1]):
-            wslot, slots = slots[0], slots[1:]
-        out.append((shape, wreg, rregs, wslot, slots))
-        if mn == "push":
-            depth += word
-        elif mn == "pop":
-            depth -= word
-        elif mn in ("sub", "add") and len(k) == 3 and k[1] in ("esp", "rsp") and re.fullmatch(r"0x[0-9a-f]+|\d+", k[2]):
-            depth += (1 if mn == "sub" else -1) * int(k[2], 0)
-    return out
 
 
 def rdiff(ours, orig):
@@ -1026,132 +882,22 @@ def rdiff(ours, orig):
 
 
 def _rparts(ours, orig, win=8, why=None):
-    """_rparts_py in Rust (score.rs)."""
+    """rdiff and its parts: unmatched, moved, fields, reads (register and frame-slot reads that disagree with the
+    value binding), renamed (aligned value definitions in another register or slot: not part of n). `why`, a list,
+    gets (ours index, original index, ours name, original name, ours bound to, original bound to) per counted read."""
     r = _rs_score(ours, orig, ("r",), win)
-    if r is None:
-        return _rparts_py(ours, orig, win, why)
     r = r["r"]
     if why is not None:
         why.extend(_tup(x) for x in r["why"])
     return {k: r[k] for k in ("n", "unmatched", "moved", "fields", "reads", "order", "renamed")}
 
 
-def _rparts_py(ours, orig, win=8, why=None):
-    """rdiff and its parts: unmatched, moved, fields, reads (register and frame-slot reads that disagree with the
-    value binding), renamed (aligned value definitions in another register or slot: not part of n). `why`, a list,
-    gets (ours index, original index, ours name, original name, ours bound to, original bound to) per counted read."""
-    va0 = getattr(orig, "va0", None)
-    rng = address_range(ours, va0)
-    return _rscore_py(_bside(ours, va0, rng)[0], _bside(orig, va0, rng)[0], win, why)
-
-
 def _rscore(ka, kb, win=8, why=None):
-    """_rscore_py in Rust (score.rs)."""
-    import json
-    m = sys.modules.get("c2scope_py")
-    r = None
-    if m is not None and hasattr(m, "c2force") and not os.environ.get("C2SCOPE_PY") and \
-            all(k and all(type(x) is str for x in k) for s_ in (ka, kb) for k in s_):
-        try:
-            r = json.loads(m.c2force("score", json.dumps(dict(x64=X64, win=win, ka=[list(k) for k in ka],
-                                                              kb=[list(k) for k in kb]))))["r"]
-        except (TypeError, ValueError):
-            r = None
-    if r is None:
-        return _rscore_py(ka, kb, win, why)
+    """_rparts on two sides' bdiff keys (bkeys)."""
+    r = _score(dict(win=win, ka=[list(k) for k in ka], kb=[list(k) for k in kb]))["r"]
     if why is not None:
         why.extend(_tup(x) for x in r["why"])
     return {k: r[k] for k in ("n", "unmatched", "moved", "fields", "reads", "order", "renamed")}
-
-
-def _rscore_py(ka, kb, win=8, why=None):
-    """_rparts on two sides' bdiff keys (bkeys)."""
-    best = None
-    for keyed in (False, True):         # aligned register-blind, and as bdiff aligns (difflib's greedy blocks can
-        w = [] if why is not None else None             # land worse either way): the lower score
-        r = _rparts1(ka, kb, win, w, keyed)
-        if best is None or r["n"] < best[0]["n"]:
-            best = r, w
-    if why is not None:
-        why.extend(best[1])
-    return best[0]
-
-
-def _rparts1(ka, kb, win, why, keyed):
-    import bisect
-    va, vb = _rview(ka), _rview(kb)
-    sa, sb = [x[0] for x in va], [x[0] for x in vb]
-    al_a, al_b = ([_bshape(x) for x in ka], [_bshape(x) for x in kb]) if keyed else (sa, sb)
-    blocks = [m for m in seqmatch.SequenceMatcher(None, al_a, al_b, autojunk=False).get_matching_blocks() if m.size]
-    if not blocks:
-        return dict(n=len(sa) + len(sb), unmatched=len(sa) + len(sb), moved=0, fields=0, reads=0, order=0, renamed=0)
-    last = blocks[-1]
-    amap = {m.a + k: m.b + k for m in blocks for k in range(m.size)}
-    aligned_fields = sum(1 for i, j in amap.items() if sa[i] != sb[j])  # bdiff's alignment: another displacement
-    keys = sorted(amap)
-    ua = [i for i in range(last.a + last.size) if i not in amap]   # our lines past the last match: EH funclets
-    taken = set(amap.values())
-    ub = [j for j in range(len(sb)) if j not in taken]
-
-    def near(i):                                    # where our unmatched i sits on the original's side
-        p = bisect.bisect_left(keys, i)
-        return amap[keys[p - 1]] if p else 0
-
-    def pair(same):
-        n = 0
-        for i in list(ua):
-            p = near(i)
-            j = next((j for j in ub if abs(j - p) <= win and same(sa[i], sb[j])), None)
-            if j is not None:
-                ua.remove(i); ub.remove(j); amap[i] = j; n += 1
-        return n
-    moved = pair(lambda x, y: x == y)
-    fields = aligned_fields + pair(lambda x, y: len(x) == len(y) and x[0] == y[0] and
-                                   all(_RNUM.sub("#", p) == _RNUM.sub("#", q) for p, q in zip(x[1:], y[1:])))
-    fw, bw = {}, {}
-
-    def bind(x, y):
-        if x in fw:
-            bw.pop(fw[x], None)
-        if y in bw:
-            fw.pop(bw[y], None)
-        fw[x], bw[y] = y, x
-
-    def drop(x):
-        bw.pop(fw.pop(x, None), None)
-        fw.pop(bw.pop(x, None), None)
-    reads = renamed = order = 0
-    for i in sorted(amap, key=amap.get):
-        (ka, wa, ra, sa_w, sa_r), (kb, wb, rb, sb_w, sb_r) = va[i], vb[amap[i]]
-        pairs = []
-        for x, y in zip(ra, rb):
-            if isinstance(x, tuple) and isinstance(y, tuple):
-                if fw.get(x[0]) != y[0] and (fw.get(x[0]) == y[1] or fw.get(x[1]) == y[0]):
-                    y = (y[1], y[0])
-                    order += 1                          # the same address, base and index swapped: IL order
-                pairs += zip(x, y)
-            elif not isinstance(x, tuple) and not isinstance(y, tuple):
-                pairs.append((x, y))
-            else:
-                pairs += zip(x if isinstance(x, tuple) else (x,), y if isinstance(y, tuple) else (y,))
-        for x, y in pairs + list(zip(sa_r, sb_r)):
-            if fw.get(x) == y or (x == y and x not in fw and y not in bw):
-                fw.setdefault(x, y); bw.setdefault(y, x)
-                continue
-            reads += 1
-            if why is not None:
-                why.append((i, amap[i], x, y, fw.get(x), bw.get(y)))
-            bind(x, y)
-        for x, y in ((wa, wb), (sa_w, sb_w)):
-            if x is not None and y is not None:
-                renamed += x != y
-                bind(x, y)
-        if ka[0] == "call" and kb[0] == "call":
-            drop("c"); drop("d")
-            bind("a", "a")
-    unmatched = len(ua) + len(ub)
-    return dict(n=unmatched + moved + fields + reads + order, unmatched=unmatched, moved=moved, fields=fields,
-                reads=reads, order=order, renamed=renamed)
 
 
 def posdiff(ours, orig):

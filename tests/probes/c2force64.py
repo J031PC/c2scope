@@ -330,18 +330,15 @@ def c2force64_regarg_tests():
 def c2force64_inline_tests():
     """Inline decisions on cl 17.00 x64 (docs/c2/c2force.md "Inline decisions", x64): tests/data/c2force/inline64.c,
     inlinedrv64.c; the x86 probe's questions (c2force_inline.py) plus il-path (a call-graph back edge)."""
-    import json as _json, tempfile as _tf, capstone as _cs, pefile as _pe
+    import json as _json, tempfile as _tf
     _sys.path.insert(0, os.path.join(HERE, "tools"))
     import c2force as C
     ip = C.c2trace.force_point("inline")
     if not ip:
         skip("c2force64 inline: the inliner's choice per call site", "c2force's inline kind is not ported to this build")
         return
-    pe = _pe.PE(C.c2trace.c2build.orig_c2(), fast_load=True)
-    base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
-    md = _cs.Cs(_cs.CS_ARCH_X86, _cs.CS_MODE_32)
-    shp = lambda nm, ipx: C.inline_shape("inline_" + nm, {"inline": ipx, "sym": "@ShouldInlineCallTuple@32",
-                                                           "want": "ShouldInlineCallTuple"}, int(ipx[nm], 16), md, img, base)
+    shp = lambda nm, ipx: C.rs_call("hookmore", {"path": C.c2trace.c2build.orig_c2(), "flow_entry": C.FLOW_ENTRY, "q": None, "pts": [
+        ["inline_" + nm, {"at": ipx[nm], "inline": ipx, "sym": "@ShouldInlineCallTuple@32", "want": "ShouldInlineCallTuple"}]]})["probs"]
     check("c2force64 inline: hookchk's shape test passes 17.00's SICT (CANDIDATES in ecx, leaf +0x30, kind +0xc) and the "
           "node probe (`test ebx, ebx; je` before the cost model), and fails the x86 layout and a probe off the test "
           "(offline)",

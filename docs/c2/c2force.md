@@ -66,34 +66,38 @@ forced choice put there: retail's callee may read an argument ours lacks ("Regis
 
 ## What runs in Rust
 
-The analyses of tools/c2force.py that need no compile run in the Rust engine when it is built (`cargo build
---release` in tools/c2rs; tools/c2rs/README.md), in the Python process (the extension module `c2scope_py`) or as
-`c2scope c2force CMD`:
+The analyses of tools/c2force.py that need no compile are the Rust engine's (`cargo build --release` in tools/c2rs;
+tools/c2rs/README.md). They run in the Python process (the extension module `c2scope_py`), or as `c2scope c2force CMD`:
 
-| part | what it answers | Python reference |
-|---|---|---|
-| `review` | the return-value and the register-argument review of a forced compile | `return_review_py`, `call_review_py`, `il_return_py`, `il_calls_py` |
-| `log` | every `# c2force` line of a trace log, read once into the tables each report and search asks for (x64's, the flow sites and the inliner's sites too) | `force_log_py` .. `scratch_log_py`, `force_log64_py`, `flow_sites_py`, `inline_sites_py` |
-| `frame` | the slot, colour and colour-membership derives from the packer's snapshot and the original's offsets | `derive_slots_py`, `derive_colours_py`, `derive_members_py` |
-| `regs` | what the derive reads off a regs report: the rows a VAR names, the DLL's ordinals for `spill` / `fpreg` / `prio`, a prio line's number, the web holding a register, fpreg candidates, why a line was not reached | `colourings_py`, `spill_ordinals_py`, `prio_resolve_py`, .. |
-| `sched` | the order derive's chains: the chain of a wanted order, what it waits on in our DAG, the order closed over those predecessors, the `hold` lines worth a trial | `derive_orders_py`, `hold_pairs_py`, `chain_waits_py`, `dag_close_py` |
-| `flow` | the flow derive's candidate flips from the sites c2 met | `flow_candidates_py` |
-| `text` | a directive file's lines as the DLLs read them, a `--target`'s limits, the call census of two listings (inline derive), a schedwant lever in words | `directive_text_py`, `target_problems_py`, `call_stretches_py`, `lever_meaning_py` |
-| `report` | the report's rows, one per directive from its events: reg (x86 and x64), slot, scratch, order / hold (the pairs that hold, each refused pair's reason), colour, pad, spill / unspill, fpreg, prio, riscify, dest, swap, the flow kinds and inline; which lines did nothing; the counts | `report_regs_py`, `report_regs64_py`, `report_slots_py`, `report_scratch_py`, `report_orders_py`, `report_colours_py`, `report_pads_py`, `report_spill_py`, `report_fpreg_py`, `report_prio_py`, `report_riscify_py`, `report_dest_py`, `report_flow_py`, `report_inline_py` |
-| `search` | the `--minimize` loop (which lines can go), the check that leaves out derived lines that make the forced code worse, the pair trials (moves that only help together), the flow derive's loop (which flip next, when to stop), the scratch cascade's rounds, the inline derive's rounds, the trimming of lines applied in part, the reg cascade's trials, the batched greedy scan every search uses and the x64 slot and colour searches' greedy loop; each trial compile is a call back into Python | `_minimize_py`, `drop_worse_py`, `pair_stage_py`, `derive_flow_py`, `scratch_cascade_py`, `derive_inline_py`, `trim_partly_py`, `reg_cascade_py`, `spec_scan_py`, `_grow64_py`, `greedy_lines_py` (the greedy part of the spill, fpreg and constant-web searches) |
-| `score` | tsweep.py's scores of two listings, used by every tool that ranks a variant: bdiff and its parts with the addend check, rdiff and its parts, regdiff (score.rs; Python reads the listings and hands them over; test: `tests/tsweep_rs_diff.py`) | `_bparts_py`, `_rparts_py`, `_rscore_py`, `regdiff_py` in tools/tsweep.py |
-| `score` (want `pads`, `diffkeys`, `residual`), `namemap`, regs op `mixed_note` | c2force's pad differences, the positions where our code differs, the report of what is left after forcing with its class, the frame element names of a directive file (`STEM#k`, renumbering), the note on a value with mixed votes | `pad_diffs_py`, `diff_keys_py`, `residual_py`, `residual_class_py`, `name_map_py`, `mixed_note_py` |
-| `report` ops `derive64`, `holder64`, `frame_desc64`, `frame_cmp64` | x64: the reg lines a register pairing gives, who holds a refused register, the frame read from the unwind codes and the comparison of two frames | `derive64_py`, `holder64_py`, `frame_desc64_py`, `frame_cmp64_py` |
-| `origrows64`, `hookchk` | the x64 original listing's rows; the installer's check of the x86 register point in the pristine c2.dll (decoded with iced-x86: the displaced bytes, the store of the colour, no branch into them) | `orig_rows64_py`, `hookchk_py`, `hookchk64_py` (cmd `hookchk64`: the NColor point of cl 17.00) |
-| `cstext`, `shrinkshape`, `frameshape`, `branchscan` (hookchk_more's scan of .text for branches into displaced bytes), `readmore` (read_more_py: the directive file's other kinds and their checks), `wantsof` (wants_of_py, kseg_of_py: regmap's votes as the reg derive's wants), `unspillvotes` (unspill_votes_py), `spillvotes` (spill_count_py: spill_votes' loop), `unwind64` (unwind64_py and frame_sig64_py: the AMD64 object's .pdata and unwind codes), `hookmore` (hookmore.rs: hookchk_more's per-point shapes, with fpreg_color_shape, flow_shape, inline_shape, _reach) | x86 instructions printed in capstone's spelling (iced-x86 underneath; compared with capstone on c2.dll), and on it the installer's checks of the shrinkwrap points (17.00 x86) and of the frame points (14.00, 15.00, 17.00 x86) | the Python code after the Rust call in `shrink_shape` and `frame_shape` (`C2SCOPE_PY=1` runs it) |
-| `noops`, `inlinecands`, `resolvepad` | which directives did nothing in a compile (read from its log), the inline derive's candidate order, the colour a `pad` line grows | `noops_py`, `inline_cands_py`, `resolve_pad_py` |
-| `c2scope opsites` | the swap derive's reading of the original's operand orders | `opsites.analyse_py`, `swap_lines_py` |
+| part | what it answers |
+|---|---|
+| `review` | the return-value and the register-argument review of a forced compile |
+| `log` | every `# c2force` line of a trace log, read once into the tables each report and search asks for (x64's, the flow sites and the inliner's sites too) |
+| `frame` | the slot, colour and colour-membership derives from the packer's snapshot and the original's offsets |
+| `regs` | what the derive reads off a regs report: the rows a VAR names, the DLL's ordinals for `spill` / `fpreg` / `prio`, a prio line's number, the web holding a register, fpreg candidates, why a line was not reached |
+| `sched` | the order derive's chains: the chain of a wanted order, what it waits on in our DAG, the order closed over those predecessors, the `hold` lines worth a trial |
+| `flow` | the flow derive's candidate flips from the sites c2 met |
+| `text` | a directive file's lines as the DLLs read them, a `--target`'s limits, the call census of two listings (inline derive), a schedwant lever in words |
+| `report` | the report's rows, one per directive from its events: reg (x86 and x64), slot, scratch, order / hold (the pairs that hold, each refused pair's reason), colour, pad, spill / unspill, fpreg, prio, riscify, dest, swap, the flow kinds and inline; which lines did nothing; the counts |
+| `search` | the `--minimize` loop (which lines can go), the check that leaves out derived lines that make the forced code worse, the pair trials (moves that only help together), the flow derive's loop (which flip next, when to stop), the scratch cascade's rounds, the inline derive's rounds, the trimming of lines applied in part, the reg cascade's trials, the batched greedy scan every search uses and the x64 slot and colour searches' greedy loop; each trial compile is a call back into Python |
+| `score` | tsweep.py's scores of two listings, used by every tool that ranks a variant: bdiff and its parts with the addend check, rdiff and its parts, regdiff |
+| `score` (want `pads`, `diffkeys`, `residual`), `namemap`, regs op `mixed_note` | c2force's pad differences, the positions where our code differs, the report of what is left after forcing with its class, the frame element names of a directive file (`STEM#k`, renumbering), the note on a value with mixed votes |
+| `report` ops `derive64`, `holder64`, `frame_desc64`, `frame_cmp64` | x64: the reg lines a register pairing gives, who holds a refused register, the frame read from the unwind codes and the comparison of two frames |
+| `origrows64`, `hookchk` | the x64 original listing's rows; the installer's check of the x86 register point in the pristine c2.dll (decoded with iced-x86: the displaced bytes, the store of the colour, no branch into them) |
+| `shrinkshape`, `frameshape`, `hookmore`, `branchscan` | the installer's checks (`--hookchk`): the instructions at each decision point of the pristine c2.dll are the ones the hook expects, and no branch of .text lands in the displaced bytes |
+| `readmore` | a directive file's kinds other than `reg`, and the check of each line |
+| `wantsof`, `unspillvotes`, `spillvotes` | regmap's votes as the reg derive's wants; the values the original keeps in a register or in memory where ours does not |
+| `unwind64` | an AMD64 object's .pdata and unwind codes |
+| `flowdist` | how near each flow candidate's sites are to the code that differs |
+| `noops`, `inlinecands`, `resolvepad` | which directives did nothing in a compile (read from its log), the inline derive's candidate order, the colour a `pad` line grows |
+| `c2scope opsites` | the swap derive's reading of the original's operand orders |
 
-The results are the Python code's: that code stays in c2force.py under the `*_py` names, runs when the engine is
-missing or under `C2SCOPE_PY=1`, and tests/c2force_rs_diff.py compares the two on saved cases. A change to one side
-has to be made on the other. Python keeps the compiles and the searches around them (each step of a derive is a
-traced compile and a score from tools/tsweep.py, so the loops gain nothing from another language), the frame-pointer
-note of a `reg ... ebp` line (it reads two listings) and schedwant's dagdiff under a refused order chain.
+There is no other code for these: without the engine c2force.py stops and says how to build it. tests/c2force_saved.py
+asks the engine the saved questions of tests/data/c2force/saved.json.gz, tests/opsites_saved.py the saved bundles;
+after a wanted change of an answer, `--update` takes the new ones (read what it prints first). Python keeps the
+compiles and the searches around them (each step of a derive is a traced compile and a score from tools/tsweep.py, so
+the loops gain nothing from another language), the frame-pointer note of a `reg ... ebp` line (it reads two listings)
+and schedwant's dagdiff under a refused order chain.
 
 ## Where the hook sits, per build, and why **[C]**
 

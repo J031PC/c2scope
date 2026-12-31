@@ -26,7 +26,11 @@ tools/c2rs/target/release/c2scope symkeys whatif --from a.json --func F add:fram
 tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element per line
 ```
 
-## Python and the fallback
+## How the Python tools use it
+
+`c2force.py`, `opsites.py` and `tsweep.py`'s scores (bdiff, rdiff, regdiff: every tool that ranks a variant) need the
+engine: without it they stop and say how to build it. The other tools below still have Python code of their own beside
+it, which runs when the engine is not built.
 
 - `tools/symkeys.py keys (--imm) | sites | events | tmps | whatif | levers | compare` run `c2scope symkeys` with the parsed arguments when the binary
   exists (a traced source is exported to a temporary file first; stdin and stdout are inherited, so
@@ -39,9 +43,8 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
 - `tools/opsites.py` (`symkeys.py sites | levers --asm-vs`, c2force's swap derive): `opsites.analyse()` hands the
   function's export record, its bundle (listing, final / codegen / lowered IL) and the original's rows to
   `c2scope opsites -` (crates/opsites: a value graph over both listings, one typed record per site kind) and reads
-  the records, `--site` specs, tally and report back; `analyse_py` is the same in Python (the fallback, and the
-  reference: tests/opsites_rs_diff.py compares records with their value ids, specs, tally and report text on saved
-  bundles of cl 13.10, 14.00, 15.00 and 17.00 x64; tests/run_tests.py runs it in `symkeys17_rs_tests`).
+  the records, `--site` specs, tally and report back. tests/opsites_saved.py: its answers on saved bundles of
+  cl 13.10, 14.00, 15.00 and 17.00 x64.
 - `tools/c2force.py`: the analyses that need no compile run in crates/c2force, in the Python process through the
   extension module (`c2scope_py.c2force(cmd, text)`; no process per question) or as `c2scope c2force CMD IN|-`; the
   compiles and the searches around them stay in Python. `review`: the return-value and the register-argument review of a
@@ -54,9 +57,8 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
   from its events (report.rs; the reg, spill, fpreg, prio, riscify, dest and swap rows in regs.rs).
   `c2scope_py.c2force_minimize(lines, passes, ok, log, kept)`: the --minimize loop, each trial a call back into Python
   (search.rs). The swap
-  derive's lines come with the opsites answer (`swaps`, `swap_counts`). The Python code is kept under `*_py` names
-  (the fallback and the reference): tests/c2force_rs_diff.py compares both on saved cases and their variants
-  (`--asm` on any listings, `--logs` on any logs; `C2FORCE_RS_RECORD=FILE` records a run's questions).
+  derive's lines come with the opsites answer (`swaps`, `swap_counts`). tests/c2force_saved.py: saved questions and
+  their answers (docs/c2/c2force.md "What runs in Rust").
 - `tools/x64metrics.py` loads `target/release/libc2scope_py.{dylib,so}` (`c2scope_py.dll`) for `lev` and the
   difflib opcodes `metrics()` uses; sequences that are not lists of str take the Python code.
 - `tools/c2slots.py what` runs `c2scope slots what`; c2slots.search() (the `search` command and `--search`) runs
@@ -77,14 +79,12 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
   tools/codeflow.py and judge.py: random expressions, opcodes, cases, objects, an image and its index (`image EXE LIST`
   takes any image; Mount & Blade's 4,080 functions in about 20 s). A change to codeflow.py or to judge.py's
   constructors has to be made in the crate too.
-- Without a build, or with `C2SCOPE_PY=1`, both use their Python code. The outputs are the same:
+- For the tools with Python code beside the engine, `C2SCOPE_PY=1` picks it. The outputs are the same:
   `tests/symkeys_rs_diff.py` (every command, fixtures or `--export FILE --c2 BUILD`) and
   `tests/x64metrics_rs_diff.py` diff the two; tests/run_tests.py runs both (`symkeys17_rs_tests`).
   `tests/slots_rs_diff.py` and `tests/sched_rs_diff.py` do the same for the slots and scheduler engines on every
   snapshot, export and kept trace on disk (`slots_sched_rs_tests` runs their `--smoke` subsets).
 - A change to those symkeys commands in symkeys.py has to be made in `crates/symkeys` too (the diff test fails
   otherwise). Text constants are in `crates/symkeys/src/text.rs`, generated from symkeys.py's tables.
-- If pyo3 cannot build (no Python on the machine), `cargo build --release --workspace --exclude c2scope-py` builds
-  the rest; setup.py does that by itself.
 
 docs/c2/symkeys.md section 12 has the measured speedups.

@@ -30,6 +30,8 @@ WORK = os.path.join(HERE, "work")
 TC = os.path.join(WORK, "toolchain")
 WINDOWS = os.name == "nt"
 RASIM = os.path.join(HERE, "tools", "c2rs", "target", "release", "rasim" + (".exe" if WINDOWS else ""))
+ENGINE = os.path.join(os.path.dirname(RASIM), "c2scope_py.dll" if WINDOWS else "libc2scope_py.dylib" if
+                      sys.platform == "darwin" else "libc2scope_py.so")
 
 
 def is_link(p):
@@ -71,10 +73,10 @@ def check_host():
         ok("wine: " + subprocess.run(["wine", "--version"], capture_output=True, text=True).stdout.strip())
     if shutil.which("cargo"):
         ok("cargo: " + subprocess.run(["cargo", "--version"], capture_output=True, text=True).stdout.strip())
-    elif os.path.isfile(RASIM):
-        ok("no cargo; using the rasim already built at " + os.path.relpath(RASIM, HERE))
+    elif os.path.isfile(RASIM) and os.path.isfile(ENGINE):
+        ok("no cargo; using the engine already built in " + os.path.relpath(os.path.dirname(RASIM), HERE))
     else:
-        fail("cargo not found (rasim is written in Rust)", "install Rust from https://rustup.rs and open a new shell"
+        fail("cargo not found (c2scope's engine is written in Rust)", "install Rust from https://rustup.rs and open a new shell"
              + ("; on Windows rustup's default toolchain needs the Visual Studio C++ build tools, or use "
                 "`rustup default stable-x86_64-pc-windows-gnu`" if WINDOWS else ""))
     import pdbindex
@@ -204,18 +206,15 @@ def traced_toolchain(vs):
 
 
 def build_rasim():
-    step(8, "rasim (Rust)")
+    step(8, "the Rust engine (c2scope, rasim)")
     if not shutil.which("cargo"):
-        ok("no cargo; keeping " + os.path.relpath(RASIM, HERE))
+        ok("no cargo; keeping " + os.path.relpath(os.path.dirname(RASIM), HERE))
         return
     cmd = ["cargo", "build", "--release", "--quiet", "--manifest-path", os.path.join(HERE, "tools", "c2rs", "Cargo.toml")]
     r = subprocess.run(cmd, capture_output=True, text=True)
-    if r.returncode:     # the Python extension (crate c2scope-py, pyo3) is optional: x64metrics falls back to Python
-        r = subprocess.run(cmd + ["--workspace", "--exclude", "c2scope-py"], capture_output=True, text=True)
-        if r.returncode:
-            fail("cargo build failed:\n" + r.stderr[-1500:])
-        ok("built without the Python extension (x64metrics uses its Python code)")
-    ok(os.path.relpath(RASIM, HERE) + " and c2scope (symkeys.py uses it for keys / whatif / levers / compare)")
+    if r.returncode or not os.path.isfile(ENGINE):
+        fail("cargo build failed:\n" + r.stderr[-1500:])
+    ok("%s, c2scope and rasim in %s" % (os.path.basename(ENGINE), os.path.relpath(os.path.dirname(RASIM), HERE)))
 
 
 def tests():
