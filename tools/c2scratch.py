@@ -123,6 +123,10 @@ ORIGIN = {"ra": "@RewriteAsReal@4=%s,g10d123ac>0>8>0>0x1c%%" % NAME}
 # Color's own allocations (the same events as `regs`, at this build's addresses), appended to the hooks of the
 # `scratch` table so that it can say which registers in the code are not scratch picks: Color@4 entry (the
 # function's name), a globreg just popped (its name), ChoosePhysReg's exit (the register it got).
+def _sval(v):
+    return v if v.startswith('"') or v in ('?', 'IL', 'FP', 'GV') else int(v, 16)
+
+
 def _color_hooks():
     import c2regs
     return ["@Color@4=" + c2regs.HOOKS[0].split("=", 1)[1].split(",")[0], c2regs.HOOKS[2], c2regs.HOOKS[3]]
@@ -323,14 +327,14 @@ def parse_segments(log, funcpat, cbase=None, obase=None, oroles=()):
 def _grname(v):
     """The `regs` name of the globreg in a Color pop event (c2regs.parse: `this`, `local386`, `t591`, `$S9`)."""
     import c2regs
-    skey, skind, sname = (c2regs.sval(x) if x else "?" for x in v[6:9])
+    skey, skind, sname = (_sval(x) if x else "?" for x in v[6:9])
     if isinstance(sname, str) and sname.startswith('"') and sname.strip('"'):
         nm = sname.strip('"')
         return nm[1:] if nm.startswith("_") else nm
     kind = skind & 0xff if isinstance(skind, int) else None
     if not isinstance(skey, int):
         return None
-    return "t%d" % skey if kind == 3 else "%s%d" % (c2regs.KIND.get(kind, "k%s_" % kind), skey)
+    return "t%d" % skey if kind == 3 else "%s%d" % ({3: "temp", 4: "local", 5: "param", 0xd: "imm"}.get(kind, "k%s_" % kind), skey)
 
 
 DSTREG = re.compile(r"\b(e[abcd]x|e[sd]i|ebp|[abcd][lhx]|[sd]i|bp)=([^\s:\]]+):")

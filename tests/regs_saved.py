@@ -168,7 +168,7 @@ def case_answers(c):
                 fs = c2regs.parse(c["log"], c["func"])
                 rows = [[{q: r.get(q) for q in ("gr", "cls", "name", "kind", "prio", "ben", "refs", "dord", "id", "cands", "out", "pop",
                                                 "npass", "imm", "choice")} for r in f["rows"]] for f in fs]
-                yield "records", [dict({q: f.get(q) for q in keep if q not in ("rows", "lines", "splitrm")}, rows=rw,
+                yield "records", [dict({q: f.get(q) or None for q in keep if q not in ("rows", "lines", "splitrm")}, rows=rw,
                                        lines={b: sorted(s) for b, s in f["lines"].items()},
                                        fp=[[e.get(q) for q in ("t", "name", "gr")] for e in (f.get("fp") or {}).get("ev", [])])
                                   for f, rw in zip(fs, rows)]

@@ -3,14 +3,22 @@
 //! - `split` = c2trace._split (the value list after `|` of an event line: blank-separated, with `[..]` and `".."`
 //!   kept whole), the tokenizer every model's parser runs on every event line (c2regs, c2ncol, c2sched, c2slots, ..);
 //! - `Val` / `sval` = c2regs.sval (a hex word, or the string forms `"..."`, `?`, `IL`, `FP`, `GV`);
-//! - `regs`: c2regs.parse + c2regs.export (the rasim snapshot), `c2scope trace regs LOG --export OUT`.
+//! - `events`: a log's lines as typed records, what every reader starts from;
+//! - `regs*`: the register report and rasim's snapshot (`c2trace.py regs`; `c2scope trace regs LOG`).
 //!
-//! The Python side calls `split` in-process through the extension module (crates/pyext: c2scope_py.split /
-//! split_sval); tests/trace_saved.py holds saved answers.
+//! The Python side calls `split` and `api::call` in-process through the extension module (crates/pyext);
+//! tests/trace_saved.py and tests/regs_saved.py hold saved answers.
 
+pub mod api;
 pub mod cmd;
+pub mod events;
 pub mod pyjson;
 pub mod regs;
+pub mod regs_fp;
+pub mod regs_hooks;
+pub mod regs_missing;
+pub mod regs_report;
+pub mod regs_snapshot;
 
 pub use cmd::run;
 

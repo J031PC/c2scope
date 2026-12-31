@@ -48,7 +48,7 @@ def answers():
             rows = [ln.partition("|")[2] for ln in fp.read().splitlines() if "|" in ln and not ln.startswith(("#", "T "))]
         out["split " + b] = digest([c2trace._split(r) for r in rows])
         with tempfile.TemporaryDirectory(prefix="trace_saved_") as d:
-            r = subprocess.run([exe, "trace", "regs", p, "--c2", b, "--export", os.path.join(d, "%s.json")],
+            r = subprocess.run([exe, "trace", "regs", p, "--c2", b, "--export", os.path.join(d, "%s.json"), "--export-only"],
                                capture_output=True, text=True, env=dict(os.environ, C2_BUILD=b))
             files = []
             for f in sorted(os.listdir(d)):
