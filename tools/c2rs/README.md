@@ -14,7 +14,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/metrics` | lib | tools/x64metrics.py's hot loops: Levenshtein distance, difflib `SequenceMatcher(autojunk=False)` opcodes |
 | `crates/slots` | lib | tools/c2slots.py's packer replay (Model, what-if edits): `what`, the `## search` loop of c2slots.py search, slotwant.py's model search (`wantsearch`) |
 | `crates/sched` | lib | the scheduler replays: c2sched_x64.py's `simulate` / `check` (K8, Atom), schedwant.py's `analyse` (x86 Region with the P6 / P5 / shortcut replay, x64 Region17 with replay17), c2sched.py on a kept log (parse, `--verify`, report) |
-| `crates/trace` | lib | reading c2trace.dll's logs: c2trace._split (the event-line tokenizer), c2regs.parse + export (`c2scope trace regs LOG --export PATH`), a JSON value with Python's key order and `json.dumps` text |
+| `crates/trace` | lib | reading c2trace.dll's logs: c2trace._split (the event-line tokenizer), c2regs.parse + export (`c2scope trace regs LOG --export PATH`), a JSON value with Python's key order and `json.dumps` text; c2's IL as types (`il.rs`: `Line`, `Instr`, `Operand`, `Mem`, `Reg`, `Opcode`, `Stream`; `eventlog.rs`: the log's lines and `dumps`), and on them the reports of `c2trace.py il` (`ilcmd.rs`, `symtab.rs`), `merges` (`merges.rs`) and `loopheads` (`loops.rs`, `listing.rs`, `respell.rs`): `c2scope trace il\|merges\|loopheads LOG ..` (options: `flowcmd.rs`) |
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
 | `crates/inlinefind` | lib | the engine of tools/inlinefind.py: machine code as values (codeflow.py), the image index, the search for inlined functions, the project library: `c2scope inlinefind index`, `lib`, `scan` |
 | `crates/c2scope` | bins `c2scope`, `rasim` | the command line |
@@ -67,6 +67,10 @@ it, which runs when the engine is not built.
   log (a compile's, or a kept one with the new `--log LOG`), with the build's OpSchedInfo rows in a parameter file;
   schedwant.analyse() writes the region to `c2scope sched want -` (the x64 statement moves are still computed in
   Python: each is a DAG predicted from moved IL). docs/c2/sched.md "The Rust engine", sched17.md section 8.
+- `tools/c2il.py`, `c2merges.py`, `c2loops.py` run the traced compiles and pass the log to `c2scope trace il`, `merges`,
+  `loopheads`. Tools that read dumps or merge events themselves call `c2il.parse`, `c2il.SPEC` / `DEFAULT`, `c2merges.parse`,
+  `BUILDS` and `hooks_for`, thin forms of `il_dumps`, `il_hooks`, `merges_events`, `merges_sites` and `merges_hooks` in the
+  extension module. tests/il_saved.py holds saved reports on the logs of twelve builds.
 - `tools/c2trace.py` loads the same module for `split` / `split_sval` (c2trace._split, every parser's tokenizer;
   c2regs' values); `c2trace.py regs --log LOG --export PATH --export-only` runs `c2scope trace regs`.
   `tools/ncolsim.py prio | replay | sim | ilin` run `c2scope ncolsim` (whatif and the il* commands are Python only).
