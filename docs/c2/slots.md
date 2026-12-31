@@ -194,6 +194,15 @@ listing the same compile keeps with `--keep DIR` (`DIR/<source stem>.asm`), so e
 `c2slots.py search SNAP.json --asm DIR/SRC.asm --orig ORIG.s`. Without `--asm` (or with a missing file), or without
 `--orig` / `--image --va`, it stops with a message saying so (`--help` says the same).
 
+The report ends with `## compiler temporaries`: one line per `$T..` / `tv..` element with a listing row: its source
+line, the packer's size, the first instruction that references it and the first call within the next 12
+instructions (the call it is an argument or the result of, usually). Where the listing's `size = N` is not the
+packer's size the line says both: the listing's is the front end's type of the symbol, the packer's is what c2
+reads or writes there. Compiled (cl 14.00 / 15.00 /O2 /arch:SSE, tests/data/slots_temps/s.cpp): a `float`
+argument of an inline helper that does `_mm_load_ps(&f)` is `size = 4` in the listing and a 16-byte element for
+the packer **[C]**. The inlined function and parameter a temporary stands for are not printed: the trace does
+not carry them.
+
 `--orig ORIG.s --diff` prints the differences only: the elements whose offset is not the original's where every use
 of the original's that was aligned with one of ours votes for one offset (2 votes or more), by our offset, and one
 line that counts the rest (elements at the original's offset; elements that differ on one vote or on votes for

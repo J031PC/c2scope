@@ -1047,18 +1047,32 @@ def listing_slots(asm, func):
         syms[m.group(1)] = dict(off=int(m.group(2)), size=int(m.group(3)) if m.group(3) else None, refs=0, line=None,
                                 lines=[])
     line = None
+    pending = []
     for ln in text[i:j].splitlines():
         m = re.match(r"^; (\d+)\s*:", ln)
         if m:
             line = int(m.group(1))
             continue
         code = ln.split(";")[0]
+        ins = re.sub(r"^\s*[0-9a-f]{5}\s+(?:[0-9a-f]{2}\s)+\s*", "", code).strip()
+        ins = re.sub(r"\s+", " ", ins)
+        if re.match(r"call\b", ins):                # the first call after a temporary's first reference: what it is
+            for s in pending:                       # the argument or the result of
+                s["call"] = ins.split(None, 1)[1] if " " in ins else ""
+            pending = []
+        elif ins and not ins.endswith(":"):
+            for s in pending:
+                s["wait"] -= 1
+            pending = [s for s in pending if s["wait"] > 0]
         for m in OPSYM.finditer(code):
             s = syms.get(m.group(1))
             if s is not None:
                 s["refs"] += 1
                 if s["line"] is None:
                     s["line"] = line
+                if s.get("first") is None and ins:
+                    s["first"], s["wait"] = ins, 12
+                    pending.append(s)
     return syms
 
 
@@ -1106,7 +1120,8 @@ def attach_listing(F, syms):
             n = pick[0]
             used.add(n)
             s = syms[n]
-            out[i] = dict(lname=n, loff=s["off"], lsize=s["size"], lrefs=s["refs"], line=s["line"])
+            out[i] = dict(lname=n, loff=s["off"], lsize=s["size"], lrefs=s["refs"], line=s["line"],
+                          first=s.get("first"), call=s.get("call"))
     return out
 
 
@@ -1202,6 +1217,30 @@ def report(s, res, bad, tried_max=8, out=sys.stdout):
         nm = ename(s, i) + ((" " + eline(s, i)) if eline(s, i) else "")
         w("%4d %5d %4d %5d %5s  %-26s %-14s %s%s\n" % (v, i, x["size"], x["uses"], L["lrefs"] if L else "-", nm[:26], dest,
                                                      tr, ("  [LOD cut at #%d%s]" % (x["lodtrunc"], ", %d inferred" % len(x["inferred"]) if x.get("inferred") else "")) if x.get("lodtrunc") not in (None, False) else ""))
+    tl = temp_lines(s)
+    if tl:
+        w("\n## compiler temporaries: the first instruction that references each (and the next call)\n")
+        for t in tl:
+            w(t + "\n")
+
+
+def temp_lines(s):
+    """One line per compiler temporary (`$T..`, `tv..`) with a listing row: its first referencing instruction, the
+    first call after it (within 12 instructions: the call it is an argument or the result of), and the listing's
+    size where it is not the packer's."""
+    out = []
+    for i in sorted(s["listing"], key=lambda i: (s["listing"][i].get("line") or 0, str(i))):
+        L = s["listing"][i]
+        nm = L.get("lname") or ""
+        if not nm.startswith(("$T", "tv")) or not L.get("first"):
+            continue
+        size = s["elems"][i]["size"]
+        ls = L.get("lsize")
+        out.append("%-14s %-6s size %-3d %s first: %s%s" % (
+            nm, eline(s, i), size, "(the listing says size = %s: its `size` is the front end's type of the symbol; "
+            "the packer's is the width of the widest access c2 makes to the slot, and decides the layout) " % ls
+            if ls and ls != size else "", L["first"], "; then call %s" % L["call"] if L.get("call") else ""))
+    return out
 
 
 def adj_note(s, res):

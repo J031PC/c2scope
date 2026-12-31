@@ -54,3 +54,25 @@ def slots_diff_tests():
 
 
 slots_diff_tests()
+
+
+def slots_temps_tests():
+    # tests/data/slots_temps/s.cpp, t2: a float argument of an inline helper that reads it with _mm_load_ps (16 bytes)
+    what = "slots: compiler temporaries"
+    if X64 or ARCH or not BUILD.startswith(("14.00", "15.00")):
+        skip(what, "x86 builds 14.00 / 15.00")
+        return
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "c2trace.py"), "slots",
+                        os.path.join(HERE, "tests", "data", "slots_temps", "s.cpp"), "--func", "t2", "--", "/O2", "/TP",
+                        "/arch:SSE"], capture_output=True, text=True, cwd=HERE).stdout
+    sec = r.split("## compiler temporaries")[-1] if "## compiler temporaries" in r else ""
+    if VERBOSE:
+        print(sec)
+    check(what + ": each `$T` / `tv` with its first referencing instruction and the next call; a temporary the "
+          "listing calls size = 4 and c2 reads 16 bytes wide says both sizes",
+          (bool(re.search(r"^tv\d+\s+L8\s+size 4\s+first: fstp DWORD PTR tv\d+\[esp\+\d+\]; then call \?sink@@", sec, re.M)),
+           bool(re.search(r"^\$T\d+\s+L8\s+size 16\s+\(the listing says size = 4: .*first: fstp DWORD PTR \$T", sec, re.M))),
+          (True, True))
+
+
+slots_temps_tests()
