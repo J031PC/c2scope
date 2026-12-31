@@ -134,6 +134,23 @@ works on a function (instructions first, then registers, scratch, operand and is
 | `registers` | the same instructions, other registers; sub by which registers trade places: `callee-saved` (ebx esi edi ebp; x64 also r12-r15), `scratch` (eax ecx edx; x64 also r8-r11), `x87` (st(i) only), `xmm`, `mixed` | callee-saved / mixed: `c2trace.py regmap` then `rasim want`, `regs --why A,B`; scratch: `c2trace.py scratch --why`; x87: `rasim check --predict`; 17.00 x86 and x64: `c2ncol.py --why` |
 | `pad` | only an alignment pad (`npad`, `lea r, [r]`, `mov edi, edi`) on one side | `c2trace.py loopheads SRC --func F --orig orig.s` |
 
+### 2.1 The frame first (`frame:` lines, before the class)
+
+Before the class row, one line per fact that holds for one side's frame only. Each of them changes the prologue, the
+epilogue, the frame size and every slot, so the classes below are measured through it (the usual verdict without the
+line was `structure` or `calls`), and it is fixed with a flag or one declaration:
+
+| line | read from | what it asks for |
+|---|---|---|
+| `the draft has a /GS cookie (__security_check_cookie) and the original does not` (or the reverse) | a call to `__security_check_cookie`, the cookie's name, or `xor eax, esp` / `xor eax, ebp` in the prologue (an original without names) | `/GS-` (or `/GS`); with the same flag on both sides, a GS buffer only one side has: an array of 1- or 2-byte elements larger than 4 bytes, alone or inside a local struct (frame.md 2.1) |
+| `... has an EH frame (fs:[0] registration) ...` | an `fs:[0]` operand, `__EH_prolog*`, `___CxxFrameHandler*` (x86) | the `/EH` flag, or an object with a destructor, a `try` or a `__try` that one side lacks |
+| `... aligns its stack (and esp, -N) ...` | `and esp, -N` in the prologue | N = 16: a local or temporary of a 16-byte-aligned type on one side only; N = 8: 8-byte data on the frame (frame.md 4.4) or a whole-program alignment decision (c2force `frame FUNC align`) |
+| `slot sharing is off in the original` (or `in the draft`) | the frame at least 64 bytes and 1.5 times larger, and at least 3 more and 1.5 times as many distinct local slots whose address a `lea` takes (push depth removed, as `c2slots.py orig`) | c2 has no per-function switch; the two known causes are in slots.md 1a: class temporaries written in the function's own body (one slot each) against the same in inline helpers or as named block locals (shared), and on cl 14.00 / 15.00 one access to a volatile object anywhere in the function |
+
+The last line is a statement about counts, not a proof that no two temporaries overlap; `c2trace.py slots SRC --func F
+--orig orig.s` shows the draft's colours beside the original's slots. `--json` has the lines under `frame`; with
+`--by-case` they are the first notes. Test: `tests/probes/neartriage_frame.py`.
+
 ## 3. How a row is read
 
 1. Both sides become instruction keys (bdiff's), then two shapes each: *mid* (registers masked by width, frame

@@ -45,6 +45,8 @@ c2scope command to run next. The other classes found are listed after it with th
                    x87 (st(i) only)                                          -> rasim check --predict
                    mixed                                                     -> regmap, rasim want
   pad            only an alignment pad (npad) on one side                                        -> loopheads
+Before the class, `frame:` lines say what one side's frame has and the other's lacks: a /GS cookie, an EH frame, an
+aligned stack (`and esp, -N`), one slot per address-taken temporary (`slot sharing is off`); neartriage.md 2.1.
 
 Batch: DIR holds pairs NAME.orig.s + NAME.draft.{s,asm,cod,obj} or NAME/orig.s + NAME/draft.{s,asm,cod,obj}; a manifest
 is JSONL rows {"name", "orig", "draft", "func"?, "src"?, "truth"?}. A row with "truth" (a class or a list of
@@ -1596,6 +1598,99 @@ def type_evidence(A, B):
     return out
 
 
+# ---- the frame as a whole: a /GS cookie, an EH frame, an aligned stack on one side only ----
+
+def frame_facts(lst):
+    """What a listing says about its function's frame: gs (a /GS cookie), eh (an EH registration through fs:[0]),
+    align (N of `and esp, -N` in the prologue, 0 without), frame (sub esp, N), taken / sites (distinct local slots whose
+    address is taken with lea, and the lea instructions that do it; x86, None when the depth walk fails)."""
+    f = dict(gs=False, eh=False, align=0, frame=None, taken=None, sites=0)
+    try:
+        ct = tsweep.cs_text(lst)
+    except Exception:
+        return f
+    for k, ((mn, ops), raw) in enumerate(zip(ct, lst)):
+        text = ops + " " + " ".join(str(x) for x in raw if isinstance(x, str))
+        if "security_check_cookie" in text or "security_cookie" in text or mn == "xor" and (
+                re.fullmatch(r"[er]ax, [er]sp", ops) or k < 16 and ops == "eax, ebp"):
+            f["gs"] = True
+        if re.search(r"fs:\[?(0x)?0\]?(?![0-9a-fx])", ops) or "__EH_prolog" in text or "CxxFrameHandler" in text:
+            f["eh"] = True
+        m = re.fullmatch(r"[er]sp, (-?(?:0x[0-9a-f]+|\d+))", ops) if mn in ("and", "sub") and k < 20 else None
+        if m and mn == "and":
+            v = int(m.group(1), 0)
+            v = (v | ~0xffffffff if X64 or v & 0x80000000 else v) if v > 0 else v
+            f["align"] = -v if v < 0 else 0
+        elif m and f["frame"] is None:
+            f["frame"] = int(m.group(1), 0)
+    if not X64 and len(ct):
+        try:
+            import c2slots
+            ins = [(a, mn, ops) for a, (mn, ops) in zip(lst.addrs, ct)]
+            got, info = c2slots.orig_slots(ins)
+            keys = [q for k, ks in got if ins[k][1] == "lea" for q in ks if q < 0]
+            if info["reached"] >= 0.9 * info["total"]:
+                f["taken"], f["sites"] = len(set(keys)), len(keys)
+        except Exception:
+            pass
+    return f
+
+
+def frame_lines(fa, fb):
+    """The lines to print before any class: what one side's frame has and the other's lacks (original fa, draft fb)."""
+    out = []
+    who = lambda a: ("the original", "the draft") if a else ("the draft", "the original")
+    if fa["gs"] != fb["gs"]:
+        has, lacks = who(fa["gs"])
+        out.append("%s has a /GS cookie (__security_check_cookie) and %s does not: %s. Trigger when both are built "
+                   "with /GS: a local array of 1- or 2-byte elements larger than 4 bytes (char b[5], wchar_t b[3]), or "
+                   "a local struct holding one, that only %s has (docs/c2/frame.md 2.1)" % (
+                       has, lacks, "compile the draft with /GS-" if fb["gs"] else
+                       "compile the draft with /GS (the default from cl 14.00 on)", has))
+    if fa["eh"] != fb["eh"]:
+        has, lacks = who(fa["eh"])
+        out.append("%s has an EH frame (fs:[0] registration) and %s does not: %s" % (
+            has, lacks, "compile the draft without /EHsc / /EHa, or it has an object with a destructor, a try or a "
+            "__try that the original lacks" if fb["eh"] else
+            "compile the draft with the original's /EH flag; the original has a try, a __try or an object with a "
+            "destructor live across a call that can throw"))
+    if fa["align"] != fb["align"]:
+        big = max(fa["align"], fb["align"])
+        has, lacks = who(fa["align"] > fb["align"])
+        other = min(fa["align"], fb["align"])
+        out.append("%s aligns its stack (`and esp, -%d`) and %s %s: %s" % (
+            has, big, lacks, "aligns to %d" % other if other else "does not",
+            "a local or temporary of a %d-byte-aligned type (__m128, __declspec(align(%d)), a by-value copy of such a "
+            "struct) that only %s has; the other side works through pointers or unaligned loads" % (big, big, has)
+            if big >= 16 else
+            "8-byte data on the frame (two doubles or __int64 locals whose address is taken in a loop; frame.md 4.4), "
+            "or a whole-program build's alignment decision (c2force `frame FUNC align on|off|pad`)"))
+    if out:
+        out[-1] += ". Fix this first: every later class is measured through it"
+    share = sharing_line(fa, fb)
+    return out + ([share] if share else [])
+
+
+def sharing_line(fa, fb):
+    """`slot sharing is off in ...`: one side's frame is much larger and it has a slot per place that takes one's
+    address, the other side far fewer (docs/c2/slots.md 1a)."""
+    for big, small, who, other in ((fa, fb, "the original", "the draft"), (fb, fa, "the draft", "the original")):
+        if not (big["frame"] and small["frame"] and big["taken"] and small["taken"]):
+            continue
+        if big["frame"] >= small["frame"] + 64 and 2 * big["frame"] >= 3 * small["frame"] and \
+                big["taken"] >= small["taken"] + 3 and 2 * big["taken"] >= 3 * small["taken"]:
+            return ("slot sharing is off in %s: frame 0x%x against 0x%x, %d address-taken local slots (%d places take "
+                    "one) against %d (%d places). c2 has no per-function switch for this; two causes are known "
+                    "(docs/c2/slots.md 1a): (1) class temporaries written in the function's own body get one slot "
+                    "each, the same expressions inside inline helpers or as named block locals share: write them where "
+                    "%s has them; (2) cl 14.00 / 15.00: one access to a volatile object anywhere in the function (a "
+                    "volatile global or member, also inside an inlined helper such as a reference count) gives every "
+                    "address-taken local its own slot" % (
+                        who, big["frame"], small["frame"], big["taken"], big["sites"], small["taken"], small["sites"],
+                        who))
+    return None
+
+
 def triage(orig_lst, draft_lst, ctx=None):
     ctx = dict(ctx or {})
     va0 = getattr(orig_lst, "va0", None)
@@ -1608,6 +1703,7 @@ def triage(orig_lst, draft_lst, ctx=None):
     if not X64:
         far_addresses(A, B)
     res = classify(A, B)
+    res["frame"] = frame_lines(frame_facts(orig_lst), frame_facts(draft_lst)) if res["class"] != "match" else []
     res["notes"] = [n for x in (orig_lst, draft_lst) for n in [getattr(x, "dropped", None)] + getattr(x, "notes", []) if n]
     try:
         res["bdiff"] = tsweep.bdiff(draft_lst, orig_lst)
@@ -1619,6 +1715,8 @@ def triage(orig_lst, draft_lst, ctx=None):
 
 
 def show(name, r, verbose=False):
+    for d in r.get("frame") or []:          # before any class: the classes below are measured through these
+        print("%-24s frame: %s" % (name, d))
     cls = r["class"] + ("/" + r["sub"] if r.get("sub") else "")
     other = ", ".join("%s %d" % kv for kv in r["components"].items() if kv[0] != r["class"])
     print("%-24s %-28s bdiff %-4s n %d/%d%s" % (name, cls, r.get("bdiff"), r["n"][0], r["n"][1],
@@ -2175,6 +2273,7 @@ def main(argv=None):
         import neartriage_cases
         rows, notes, n = neartriage_cases.run(orig, lst, ctx, Img(a.image).read if a.image else None)
         notes = [x for y in (orig, lst) for x in [getattr(y, "dropped", None)] + getattr(y, "notes", []) if x] + notes
+        notes = ["frame: " + x for x in frame_lines(frame_facts(orig), frame_facts(lst))] + notes
         if not n:
             notes.append("no switch found on both sides: the row is the function in walk order")
         neartriage_cases.show(rows, notes, a.v)
