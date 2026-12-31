@@ -1586,7 +1586,7 @@ def opdesc(o):
         if s is not None and (s.cls != "tmp" or s.phase == "opt"):
             what = "%s (key %d)" % (label(s), s.key)
         else:
-            what = "t%d" % o["key"]
+            what = "t%s" % o["key"]         # (a leaf whose symbol the trace did not read: tNone, as c2scope prints it)
     elif o["kind"] == 13:
         d, m = o["dsym"], o.get("mem")
         if m:
@@ -3259,6 +3259,7 @@ def from_json(data):
     for d in data:
         f = Func()
         f.name, f.optidx, f.line0 = d["name"], d["optidx"], d.get("line0", 0)
+        f.export_rec = d                # (what the Rust engines read: tools/opsites.py analyse)
         f.imms = d.get("imms", [])
         f.orders = d.get("orders", [])
         f.syms = [Sym(**{k: v for k, v in s.items() if k != "base"}) for s in d["syms"]]
@@ -3312,11 +3313,11 @@ def from_json(data):
 
 
 # ---------------------------------------------------------------- the Rust engine (tools/c2rs, `c2scope symkeys`)
-# keys, whatif (--batch), levers and compare run in Rust when it is built: the same output (tests/symkeys_rs_diff.py
+# keys (--imm), sites, events, tmps, whatif (--batch), levers and compare run in Rust when it is built: the same output (tests/symkeys_rs_diff.py
 # diffs the two, also from tests/run_tests.py), many times faster on big exports. C2SCOPE_PY=1 keeps the Python code
 # below, as does a checkout without the binary (cargo build --release --manifest-path tools/c2rs/Cargo.toml). A change
-# to those four commands here must be made in tools/c2rs/crates/symkeys too. docs/c2/symkeys.md section 12.
-RUST_CMDS = ("keys", "whatif", "levers", "compare")
+# to those commands here must be made in tools/c2rs/crates/symkeys too. docs/c2/symkeys.md section 12.
+RUST_CMDS = ("keys", "whatif", "levers", "compare", "sites", "events", "tmps")
 RUST_BIN = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
 
 
@@ -3340,7 +3341,7 @@ def run_rust(a, cl):
     else:
         if not a.src:
             sys.exit("need <src> or --from")
-        funcs = trace(a.src, cl, func=a.func, trim=a.trim)
+        funcs = trace(a.src, cl, imm=a.imm, func=a.func, trim=a.trim)
         if a.func and not any(f.name for f in funcs):      # the export would not hold the other functions' names
             sys.exit("no function matching %s (compiled: %s)" % (a.func, ", ".join(SEEN_NAMES)))
         fd, tmp = tempfile.mkstemp(suffix=".json", prefix="symkeys_")
@@ -3353,13 +3354,15 @@ def run_rust(a, cl):
                    ("--hash-below", a.hash_below), ("--keep", a.keep), ("--max", a.max), ("--top", a.top),
                    ("--line", a.line), ("--pass", a.pass_), ("--n", a.n), ("--vs", a.vs), ("--match", a.match),
                    ("--sites-file", a.sites_file), ("--classes", a.classes), ("--depth", a.depth), ("--pool", a.pool),
-                   ("--jobs", a.jobs), ("--batch", a.batch), ("--keep-sorts", a.keep_sorts), ("--free-sorts", a.free_sorts), ("--note", a.note)):
+                   ("--jobs", a.jobs), ("--batch", a.batch), ("--keep-sorts", a.keep_sorts), ("--free-sorts", a.free_sorts), ("--note", a.note),
+                   ("--before", a.before), ("--after", a.after),
+                   ("--source", a.source or (a.src if a.cmd == "sites" and a.src and os.path.isfile(a.src) else None))):
         if v is not None:
             argv += [opt, str(v)]
     for t in a.site or []:
         argv += ["--site", t]
     for opt, v in (("--all", a.all), ("--brief", a.brief), ("--no-inline", a.no_inline),
-                   ("--per-expansion", a.per_expansion), ("--compact", a.compact), ("--keep-rest", a.keep_rest)):
+                   ("--per-expansion", a.per_expansion), ("--compact", a.compact), ("--keep-rest", a.keep_rest), ("--leaves", a.leaves), ("--imm", a.imm)):
         if v:
             argv.append(opt)
     sys.stdout.flush()
@@ -3485,7 +3488,9 @@ def main(argv=None):
                   for x in e.split("|"))
     if a.batch and a.batch != "-" and not py_only:
         py_only = any(x.startswith(PY_EDITS) for ln in open(a.batch) for x in ln.replace("|", " ").split())
-    if a.cmd in RUST_CMDS and not a.imm and not py_only and rust_engine():
+    if a.imm and not a.from_ and not all(r in HOOKS for r in IMM_ROLES):
+        sys.exit("--imm: this build table has no immediate-table hooks (13.00.9044 and 13.00.9466 only)")
+    if a.cmd in RUST_CMDS and not py_only and rust_engine():
         return run_rust(a, cl)
     if a.from_:
         if a.src:

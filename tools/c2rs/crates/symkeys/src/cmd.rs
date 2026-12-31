@@ -51,6 +51,11 @@ pub struct Args {
     pub keep_rest: bool,
     pub note: Option<String>,
     pub c2: Option<String>,
+    pub leaves: bool,
+    pub imm: bool,
+    pub source: Option<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
 }
 
 fn die(e: Exit) -> ! {
@@ -794,7 +799,7 @@ fn levers_match(m: &Model, a: &Args, pts: &[Pt], mf: &str, ns: &[usize]) {
 
 // ---------------------------------------------------------------- levers --site
 
-struct Site {
+pub struct Site {
     text: String,
     lo: i64,
     hi: i64,
@@ -804,14 +809,14 @@ struct Site {
 }
 
 /// An operand by its present place in the sorted list (`K234:2nd>1st`).
-const PLACE: [&str; 5] = ["1st", "2nd", "3rd", "4th", "5th"];
+pub const PLACE: [&str; 5] = ["1st", "2nd", "3rd", "4th", "5th"];
 
 /// sort_ordinals: the sorts `swap FUNC K` counts (evaluation-order rows left out), K -> index.
-fn ordinals(m: &Model) -> Vec<usize> {
+pub fn ordinals(m: &Model) -> Vec<usize> {
     (0..m.f.sorts.len()).filter(|&i| !m.f.sorts[i].opn.ends_with("/eval")).collect()
 }
 
-fn parse_site(t: &str) -> Site {
+pub fn parse_site(t: &str) -> Site {
     let rx = Regex::new(r"^([^:]+):(.+?)>(.+)$").unwrap();
     let Some(m) = rx.captures(t) else {
         die(Exit(format!("bad --site {} (LINE:A>B, e.g. '12:_vs>_p0' or '*:g_scene>t64')", py_repr(t))))
@@ -846,7 +851,7 @@ fn op_match(nm: &str, text: &str) -> bool {
     nm.contains(text)
 }
 
-fn site_events(m: &Model, st: &Site, pass: i64) -> Vec<(usize, usize, usize)> {
+pub fn site_events(m: &Model, st: &Site, pass: i64) -> Vec<(usize, usize, usize)> {
     let mut out = vec![];
     if let Some(k) = st.k {
         let pl = |x: &str| PLACE.iter().position(|p| *p == x).unwrap();
@@ -1407,7 +1412,15 @@ pub fn main(a: Args) -> i32 {
     for f in sel {
         let m = Model::new(f, p.clone());
         match a.cmd.as_str() {
-            "keys" => print_keys(&m, &a),
+            "keys" => {
+                print_keys(&m, &a);
+                if a.imm && !a.brief {
+                    crate::show::print_imms(f);
+                }
+            }
+            "sites" => crate::show::print_sites(&m, &a),
+            "events" => crate::show::print_events(&m),
+            "tmps" => crate::show::print_tmps(&m, &a),
             "whatif" if a.batch.is_some() => whatif_batch(&m, &a),
             "whatif" => print_whatif(&m, &a, &a.edits).or_die(),
             "levers" if !a.site.is_empty() || a.sites_file.is_some() => levers_sites(&m, &a),

@@ -6849,7 +6849,7 @@ def opsites17_tests():
     def vs_var(name, drop=None, nowb=False):
         code = ("import sys, os, re, tempfile, collections; sys.path.insert(0, 'tools'); import symkeys as S, opsites as O, tsweep\n"
                 "b = O.load_json(%r); v = O.load_json(%r)\n"
-                "if %r: O.WRITEBACK.clear()\n"
+                "if %r: O.WRITEBACK.clear(); O.analyse = O.analyse_py     # (the rule switched off: the Python code only)\n"
                 "stem = lambda n: n.split('@')[0]\n"
                 "gs = {stem(g.name): g for g in S.from_json(v['export']) if g.name}\n"
                 "ls = {stem(n): l for n, l in v['listings'].items()}\n"

@@ -196,6 +196,11 @@ pub struct Func {
     pub label_count: HashMap<String, usize>,
     /// weight tree nodes (export `wn`, children before parents)
     pub wn: Vec<WN>,
+    /// the events as exported (the listing commands print the ones the model does not read: marks, splices)
+    pub raw: Vec<Value>,
+    /// role "order" rows and the immediate table (13.00.9044), as exported
+    pub orders: Vec<Value>,
+    pub imms: Vec<Value>,
 }
 
 fn opt_i(v: &Value) -> Option<i64> {
@@ -432,6 +437,9 @@ pub fn load(data: &Value) -> Vec<Func> {
             ops_before,
             label_count,
             wn,
+            raw: g("events").as_array().cloned().unwrap_or_default(),
+            orders: g("orders").as_array().cloned().unwrap_or_default(),
+            imms: g("imms").as_array().cloned().unwrap_or_default(),
         });
     }
     out

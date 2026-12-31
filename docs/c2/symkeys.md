@@ -1222,10 +1222,11 @@ uv run tools/symkeys.py levers --from a.json --site ...           # runs tools/c
 C2SCOPE_PY=1 uv run tools/symkeys.py levers --from a.json ...     # the Python code
 ```
 
-- symkeys.py hands those four commands to the binary when it exists (argparse first, then the parsed arguments; stdin
+- symkeys.py hands those commands (and `sites`, `events`, `tmps`, `keys --imm` since 2026-12-30) to the binary when it exists (argparse first, then the parsed arguments; stdin
   and stdout are inherited, so `whatif --batch -` is still a persistent process ending each answer with `## end`).
-  Without a build, or with `C2SCOPE_PY=1`, everything runs in Python as before. `sites`, `events`, `export`, `tmps`
-  and `keys --imm` are Python only.
+  Without a build, or with `C2SCOPE_PY=1`, everything runs in Python as before. `export`, the trace parser and
+  `name:` edits are Python only. The `--asm-vs` analysis (section 13, tools/opsites.py) runs in `c2scope opsites`
+  the same way: `opsites.analyse_py` is the Python code it is held against (tests/opsites_rs_diff.py).
 - The output is Python's, byte for byte except the timing figures. `tests/symkeys_rs_diff.py` diffs the two per
   command (stdout, stderr, exit code): 351 of 351 cases on the symkeys17, symkeys17_intrin and symkeys17_subtree
   fixtures (17.00; run_tests runs the 249 `--quick` ones), 79 of 79 on each tests/data/symkeys_subtree_x86 base

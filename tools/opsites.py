@@ -1015,9 +1015,8 @@ EITHER = "a variable and a load through a pointer: this compiler loads the varia
     "the same for both orders"
 
 
-def analyse(f, bundle_f, orig, symkeys):
-    """-> [rec] per pass-2 sort of f: dict(e, idx, status, why, want (operand indices in the wanted order), ours,
-    theirs)."""
+def analyse_py(f, bundle_f, orig, symkeys):
+    """analyse() in Python (the reference `c2scope opsites` is held against, and the fallback without the binary)."""
     listing = bundle_f["listing"]
     final = il_instrs(bundle_f["final"])
     cgl = il_instrs(bundle_f.get("codegen") or [])
@@ -1407,6 +1406,69 @@ def analyse(f, bundle_f, orig, symkeys):
     return recs
 
 
+# ------------------------------------------------------------------------------------------------- the Rust engine
+# analyse(), site_specs(), tally() and report() are also `c2scope opsites` (tools/c2rs/crates/opsites): the same answers,
+# each record and each site kind one complete shape there. A change to any of them here has to be made there too;
+# tests/opsites_rs_diff.py holds the two against each other on every saved bundle.
+
+def rust_payload(export_f, bundle_f, orig):
+    """What `c2scope opsites` reads: the function's export record (its entry of the bundle's `export`), its bundle
+    entry, the original's rows."""
+    taddr = getattr(orig, "addrs", None)
+    return dict(build=c2trace.c2build.name(), x64=X64, x87_var_first=X87_VAR_FIRST,
+                export=export_f,
+                bundle={k: bundle_f.get(k) or [] for k in ("listing", "final", "codegen", "lowered", "ptrs")},
+                orig=dict(rows=[list(x[:2]) for x in orig], addrs=list(taddr) if taddr is not None else None))
+
+
+def rust_run(payload):
+    """The parsed answer of `c2scope opsites` for a rust_payload, or None when the binary is not built."""
+    import subprocess
+    exe = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
+    if os.environ.get("C2SCOPE_PY") or c2trace.c2build.rust_bin(exe) is None:
+        return None
+    r = subprocess.run([exe, "opsites", "-"], input=json.dumps(payload), capture_output=True, text=True,
+                       env=dict(os.environ, C2_BUILD=c2trace.c2build.name()))
+    if r.returncode:
+        sys.stderr.write(r.stderr)
+        raise SystemExit("opsites: c2scope opsites failed (status %d); C2SCOPE_PY=1 runs the Python code" % r.returncode)
+    return json.loads(r.stdout)
+
+
+class Recs(list):
+    """analyse()'s records when the Rust engine made them: with its specs, tally and report texts."""
+    specs = tally = report = report_wrong = None
+
+
+def _site(s):
+    if s is not None:
+        s["ops"] = tuple(s["ops"])
+        s["form"] = tuple(s["form"]) if s["form"] is not None else None
+    return s
+
+
+def analyse(f, bundle_f, orig, symkeys):
+    """-> [rec] per pass-2 sort of f: dict(e, idx, status, why, want (operand indices in the wanted order), ours,
+    theirs). `c2scope opsites` computes them when it is built and f carries its export record (symkeys.from_json and
+    trace_bundle set f.export_rec); analyse_py otherwise."""
+    ef = getattr(f, "export_rec", None)
+    ans = rust_run(rust_payload(ef, bundle_f, orig)) if ef is not None else None
+    if ans is None:
+        return analyse_py(f, bundle_f, orig, symkeys)
+    out = Recs()
+    by_idx = {}
+    for r in ans["recs"]:
+        d = dict(e=f.events[r["idx"]], idx=r["idx"], ptr=r["ptr"], status=r["status"], why=r["why"], want=r["want"],
+                 ours=_site(r["ours"]), theirs=_site(r["theirs"]))
+        d.update((k, r[k]) for k in ("order", "loose", "chain", "inner") if r[k] is not None)
+        by_idx[r["idx"]] = d
+        out.append(d)
+    out.specs = [(sp, [by_idx[i] for i in idxs]) for sp, idxs in ans["specs"]]
+    out.tally = tuple(ans["tally"])
+    out.report, out.report_wrong = ans["report"], ans["report_wrong"]
+    return out
+
+
 def order_pairs(r):
     """The (first, second) operand pairs that say a read order: neighbours of the original's order; where its first two
     terms are not told apart (r["loose"]), each of them before the third."""
@@ -1420,6 +1482,8 @@ def site_specs(f, recs, symkeys):
     names this sort alone (or others that want the same); where another sort of the line has the same operand names,
     or the two print alike (`(?h1778 ..)`), the exact form `K234:2nd>1st` (the sort's ordinal, the operands by their
     present place)."""
+    if getattr(recs, "specs", None) is not None:
+        return recs.specs
     by_spec = collections.OrderedDict()
     ordk = symkeys.sort_ordinals(f)
     rec_of = {r["idx"]: r for r in recs}
@@ -1450,6 +1514,8 @@ WORD = {"same": "right", "swap": "WRONG"}
 
 def tally(f, recs):
     """(right, WRONG, constant, [(why kind, opcode, operands, n)] of the sorts not compared, one-line text)."""
+    if getattr(recs, "tally", None) is not None:
+        return recs.tally
     cnt = collections.Counter(r["status"] for r in recs)
     open_ = collections.Counter()
     for r in recs:
@@ -1467,6 +1533,9 @@ def tally(f, recs):
 
 
 def report(f, recs, specs, listing, orig, symkeys, out=sys.stdout, show_all=True):
+    if getattr(recs, "report", None) is not None:
+        out.write(recs.report if show_all else recs.report_wrong)
+        return
     oaddr = [x[0] for x in listing]
     taddr = getattr(orig, "addrs", None) or list(range(len(orig)))
     w = out.write
@@ -1578,6 +1647,8 @@ def trace_bundle(src, cl, keep=None, func=None, trim=False):
     asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")
     b = dict(version=BUNDLE_VERSION, build=c2trace.c2build.name(), src=os.path.abspath(src), cl=cl,
              export=symkeys.to_json(funcs), funcs={})
+    for f, d in zip(funcs, b["export"]):
+        f.export_rec = d
     for f in funcs:
         if not f.name:
             continue

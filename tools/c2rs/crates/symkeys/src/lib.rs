@@ -1,6 +1,6 @@
 //! symkeys: the symbol-key model of tools/symkeys.py in Rust (docs/c2/symkeys.md sections 3-6, 10, 12).
 //!
-//! `c2scope symkeys CMD --from EXPORT.json [args as symkeys.py]`, CMD one of keys, whatif (with --batch FILE|-), levers
+//! `c2scope symkeys CMD --from EXPORT.json [args as symkeys.py]`, CMD one of keys, sites, events, tmps, whatif (with --batch FILE|-), levers
 //! (--var / --match / --site), compare. The output is symkeys.py's, byte for byte (tests/symkeys_rs_diff.py diffs
 //! them); symkeys.py runs this binary for those commands when it is built (C2SCOPE_PY=1 keeps the Python code).
 //! Build parameters (symkeys_init_used, symkeys_nofree) come from the build table, `--c2 BUILD` or `C2_BUILD`.
@@ -8,12 +8,13 @@
 pub mod cmd;
 pub mod engine;
 pub mod model;
+pub mod show;
 pub mod text;
 
 use cmd::Args;
 
 fn usage(msg: &str) -> ! {
-    eprintln!("c2scope symkeys: {}\nusage: c2scope symkeys keys|whatif|levers|compare --from EXPORT.json [--func F] [EDIT..] [options as tools/symkeys.py]", msg);
+    eprintln!("c2scope symkeys: {}\nusage: c2scope symkeys keys|sites|events|tmps|whatif|levers|compare --from EXPORT.json [--func F] [EDIT..] [options as tools/symkeys.py]", msg);
     std::process::exit(2)
 }
 
@@ -42,7 +43,8 @@ pub fn parse_args(argv: Vec<String>) -> Args {
             "--per-expansion" => flag(&mut a.per_expansion),
             "--compact" => flag(&mut a.compact),
             "--keep-rest" => flag(&mut a.keep_rest),
-            "--leaves" | "--imm" => usage(&format!("{} is not ported", name)),
+            "--leaves" => flag(&mut a.leaves),
+            "--imm" => flag(&mut a.imm),
             _ => {
                 let v = match inline {
                     Some(v) => v,
@@ -97,6 +99,9 @@ pub fn parse_args(argv: Vec<String>) -> Args {
                     "--free-sorts" => a.free_sorts = Some(v),
                     "--note" => a.note = Some(v),
                     "--c2" => a.c2 = Some(v),
+                    "--source" => a.source = Some(v),
+                    "--before" => a.before = Some(v),
+                    "--after" => a.after = Some(v),
                     _ => usage(&format!("unknown option {}", name)),
                 }
             }
@@ -126,7 +131,7 @@ fn quiet_pipe() {
 pub fn run(argv: Vec<String>) -> i32 {
     quiet_pipe();
     let a = parse_args(argv);
-    if !matches!(a.cmd.as_str(), "keys" | "whatif" | "levers" | "compare") {
+    if !matches!(a.cmd.as_str(), "keys" | "whatif" | "levers" | "compare" | "sites" | "events" | "tmps") {
         eprintln!("c2scope symkeys: {} is not ported (run tools/symkeys.py)", a.cmd);
         return 3;
     }

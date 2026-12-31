@@ -12,6 +12,8 @@
 //!   c2scope sched17 check EXPORT.json   c2sched_x64.py EXPORT.json: the x64 replay model against the traced order
 //!   c2scope inlinefind ..       which known functions are inlined where: the engine of tools/inlinefind.py
 //!   c2scope inlinefind-dump ..  what tools/inlinefind.py's engine computes, for its tests (crates/inlinefind)
+//!   c2scope opsites IN.json|-  operand orders read off the original's code: tools/opsites.py's analysis, report and
+//!                             --site specs, as JSON (crates/opsites; docs/c2/symkeys.md section 13)
 //!   c2scope metrics lev A B   Levenshtein distance of two files' lines (x64metrics.lev; mostly used from Python)
 
 fn usage() -> ! {
@@ -37,6 +39,7 @@ fn main() {
         "inlinefind" => std::process::exit(inlinefind::cli::run(args)),
         "inlinefind-dump" => std::process::exit(inlinefind::dump::run(args)),
         "sched17" => std::process::exit(sched::run17(args)),
+        "opsites" => std::process::exit(opsites::run(args)),
         "-h" | "--help" | "help" => usage(),
         _ => {
             eprintln!("c2scope: unknown command {:?}", cmd);

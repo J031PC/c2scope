@@ -28,10 +28,16 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
 
 ## Python and the fallback
 
-- `tools/symkeys.py keys | whatif | levers | compare` run `c2scope symkeys` with the parsed arguments when the binary
+- `tools/symkeys.py keys (--imm) | sites | events | tmps | whatif | levers | compare` run `c2scope symkeys` with the parsed arguments when the binary
   exists (a traced source is exported to a temporary file first; stdin and stdout are inherited, so
-  `whatif --batch -` stays a persistent process that ends each answer with `## end`). Other commands (`sites`,
-  `events`, `export`, `tmps`, `keys --imm`) are Python only.
+  `whatif --batch -` stays a persistent process that ends each answer with `## end`). `export`, the trace parser and
+  `name:` edits are Python only.
+- `tools/opsites.py` (`symkeys.py sites | levers --asm-vs`, c2force's swap derive): `opsites.analyse()` hands the
+  function's export record, its bundle (listing, final / codegen / lowered IL) and the original's rows to
+  `c2scope opsites -` (crates/opsites: a value graph over both listings, one typed record per site kind) and reads
+  the records, `--site` specs, tally and report back; `analyse_py` is the same in Python (the fallback, and the
+  reference: tests/opsites_rs_diff.py compares records with their value ids, specs, tally and report text on saved
+  bundles of cl 13.10, 14.00, 15.00 and 17.00 x64; tests/run_tests.py runs it in `symkeys17_rs_tests`).
 - `tools/x64metrics.py` loads `target/release/libc2scope_py.{dylib,so}` (`c2scope_py.dll`) for `lev` and the
   difflib opcodes `metrics()` uses; sequences that are not lists of str take the Python code.
 - `tools/c2slots.py what` runs `c2scope slots what`; c2slots.search() (the `search` command and `--search`) runs

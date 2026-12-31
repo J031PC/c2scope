@@ -119,6 +119,14 @@ def func_cases(D, S, path, f, nlev, match=None, sites=True):
     fn = f.name
     sel = ["--from", path, "--func", fn]
     D.case("keys %s" % fn, ["keys"] + sel)
+    D.case("sites %s" % fn, ["sites"] + sel)
+    D.case("sites --pass 2 --line --leaves %s" % fn, ["sites"] + sel + ["--pass", "2", "--line", "0-40", "--leaves"])
+    src = os.path.join(HERE, "tests", "data", "opsites", "nary.cpp")
+    D.case("sites --source %s" % fn, ["sites"] + sel + ["--source", src])
+    D.case("events %s" % fn, ["events"] + sel)
+    D.case("tmps %s" % fn, ["tmps"] + sel)
+    D.case("tmps --before --after %s" % fn, ["tmps"] + sel + ["--before", "#%d" % (len(f.events) // 2), "--after", "#3"])
+    D.case("keys --imm %s" % fn, ["keys"] + sel + ["--imm"])
     D.case("keys --all %s" % fn, ["keys"] + sel + ["--all"])
     D.case("keys --phase opt --all %s" % fn, ["keys"] + sel + ["--phase", "opt", "--all"])
     sets = edit_sets(S, f)
