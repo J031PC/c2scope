@@ -1287,8 +1287,11 @@ def _next_step(res, ctx):
                        "inverted branch)" % (u, S, F, FL),
         "motion": "%sc2trace.py il %s --func %s --diff @Globregs@4,@Color@4 -- %s   (which pass moved it)"
                   % (u, S, F, FL),
-        "issue-order": "%sschedwant.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL) + hint,
-        "slots": "%sc2trace.py slots %s --func %s --orig %s -- %s" % (u, S, F, O, FL),
+        "issue-order": "%sschedwant.py %s --func %s --asm-vs %s -- %s" % (u, S, F, O, FL) + hint +
+                       "   (no answer there: the variant search, %srwsweep.py %s --func %s --asm-vs %s -- %s; your own "
+                       "spellings: tsweep.py with {{a<|>b}})" % (u, S, F, O, FL),
+        "slots": "%sc2trace.py slots %s --func %s --orig %s -- %s   (a local stored once before a branch and addressed "
+                 "in every arm: one declaration at the head of each arm, slots.md rule 3)" % (u, S, F, O, FL),
         "pad": "%sc2trace.py loopheads %s --func %s --orig %s -- %s" % (u, S, F, O, FL),
     }
     if cls == "operand-order":
