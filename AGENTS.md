@@ -196,6 +196,9 @@ Directives (`C2FORCE` file; `--force KIND:...` on the command line):
                                     # in: one more frame element of VAR's size (an element the original keeps apart)
     cjoin   FUNC A B                # x86: A and B share one colour (one element fewer), when c2's own test passes
                                     # (not live at once, size within 2x); refused `conflict` / `size` otherwise
+                                    # A frame element in slot / sswap / cjoin / csplit / corder / cwidth lines:
+                                    # its listing name (`_it$62639`), or `_it#k`: the k-th element of that stem
+                                    # by scope number, which survives a renumbering (x86 13.10 / 14.00 / 15.00)
     pad     FUNC OFF N              # TEST ONLY: an N-byte hole below frame offset OFF, to test a reading of the
                                     # original's frame. Never an equivalent: counted `test-only pad`, exit status 3
     tailmerge  FUNC L<a>,L<b>[#k] on|off   # x86 cross-block placement (after allocation; SITE = the jumps' source lines
@@ -362,7 +365,10 @@ Workflow:
    global load (Spore: 2 of 15 became stock matches when rewritten readably).
 6. Replay with `--directives F.c2force` (what a project check runs). The directive names (temps, region and lex
    numbers) belong to this exact source: any edit to the function can make them stale, so derive again after
-   editing and keep the file next to the source.
+   editing and keep the file next to the source. Frame element names are the exception: a block local whose stem
+   several elements share is written `_it#1`, `_it#2` (the k-th by scope number; slot, sswap, cjoin, csplit, corder,
+   cwidth), which declarations added before the function do not break; `--directives OLD --stable-names NEW`
+   respells an older file, and a `no frame element _it$N; the function's _it elements: ..` line names the candidates.
 
 What it cannot force, and the tool for the source fix instead (the tools explain the difference; the edit is
 yours, and none of them is guaranteed to find one):

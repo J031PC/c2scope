@@ -2951,6 +2951,173 @@ def fsmatch(want, nm):
     return b.split("$")[0] == a and b[len(a):len(a) + 1] == "$"
 
 
+# ---------------------------------------------------------------- frame element names that survive an edit
+# docs/c2/c2force.md "Names that survive an edit". A block local's listing name is `_it$62639`: its stem and the
+# front end's scope number, which every declaration added before the function shifts. `STEM#k` (`_it#1`, `it#1`) is
+# the k-th element (from 1) with that stem in the function, in the order of the scope numbers: a uniform renumbering
+# keeps it. Resolved here, on the slots snapshot of the run (the packer's own elements), before any line reaches the
+# DLL, which then sees the current `_it$N`.
+FRAME_KINDS = ("slot", "sswap", "cjoin", "csplit", "corder", "cwidth")
+STABLE = {}                             # groups: {stem: [names]}, func, file: for the file a run writes (stable_file)
+
+
+def _stem(name):
+    """The stem of a frame element's name or of a `STEM#k` spelling: `_it$62639`, `_it$`, `_it`, `it` -> `it`; None
+    for a name that has none (`$T123`, `tv45`, `@7`)."""
+    if not name or name[0] in "$@" or re.fullmatch(r"tv\d+", name):
+        return None
+    b = name[1:] if name.startswith("_") else name
+    m = re.fullmatch(r"([^$#]+)(?:\$\d*)?", b)
+    return m.group(1) if m else None
+
+
+def elem_groups(s):
+    """{stem: [element names in the order of their scope numbers]} of a slots snapshot: the names the DLL matches a
+    directive against (the listing's; an element the listing does not mention: its symbol and scope number)."""
+    import c2slots
+    g = collections.defaultdict(list)
+    for i in s["elems"]:
+        e = s["elems"][i]
+        nm = (s["listing"].get(i) or {}).get("lname")
+        if not nm and e.get("kind") == 4 and e.get("name") and e.get("tnum") is not None:
+            nm = "%s$%s" % (e["name"], e["tnum"])
+        nm = nm or c2slots.ename(s, i)
+        st = _stem(nm)
+        if st is None:
+            continue
+        m = re.search(r"\$(\d+)$", nm)
+        g[st].append((int(m.group(1)) if m else 0, i, nm))
+    return {st: [nm for _n, _i, nm in sorted(v)] for st, v in g.items()}
+
+
+def _cands(st, g):
+    return "the function's %s elements: %s: write %s" % (
+        "_" + st, ", ".join("%s (#%d)" % (nm, k + 1) for k, nm in enumerate(g)) or "none",
+        " / ".join("_%s#%d" % (st, k + 1) for k in range(len(g))) or "another name")
+
+
+def name_map(groups, names, say=print):
+    """{name as written: the element's current name} for the frame element names of one function's directive lines.
+    `STEM#k`: the k-th of its stem (a k the function lacks: exit). `stem$N` that no element has, its stem shared by
+    several elements: when none of the file's names of that stem exists and they are as many as the stem's elements,
+    each becomes the element of the same rank (said); otherwise the candidates are named and the name stays (the DLL
+    refuses the line `missing`). One element with the stem: left to the DLL, which takes it (`renumbered`)."""
+    out, have = {}, {nm for g in groups.values() for nm in g}
+    old = collections.defaultdict(set)
+    for v in names:
+        m = re.fullmatch(r"([^#]+)#(\d+)", v)
+        if m and not v.startswith("@"):
+            st = _stem(m.group(1))
+            g = groups.get(st, []) if st else []
+            k = int(m.group(2))
+            if st is None or not 1 <= k <= len(g):
+                sys.exit("c2force: no frame element %s; %s" % (v, _cands(st or m.group(1), g)))
+            if v not in out:
+                say("# %s -> %s (the %s of the %d %s element(s) by scope number)" % (
+                    v, g[k - 1], "%d%s" % (k, {1: "st", 2: "nd", 3: "rd"}.get(k if k < 20 else k % 10, "th")), len(g),
+                    "_" + st))
+            out[v] = g[k - 1]
+        elif re.search(r"\$\d+$", v) and _stem(v):
+            old[_stem(v)].add(v)
+    for st, vs in sorted(old.items()):
+        g = groups.get(st, [])
+        miss = sorted((v for v in vs if v not in have), key=lambda v: int(v.rsplit("$", 1)[1]))
+        if not miss or len(g) < 2:
+            continue
+        if len(miss) == len(vs) == len(g):
+            for v, nm in zip(miss, g):
+                out[v] = nm
+                say("# renumbered %s -> %s (by order among the %d %s elements; an edit before the function shifted the "
+                    "scope numbers: update the file, or write %s)" % (v, nm, len(g), "_" + st,
+                                                                      "_%s#%d" % (st, g.index(nm) + 1)))
+        else:
+            for v in miss:
+                say("# no frame element %s; %s" % (v, _cands(st, g)))
+    return out
+
+
+def stable_of(groups, nm):
+    """`_it#2` for an element whose stem several elements share, else nm."""
+    st = _stem(nm)
+    g = groups.get(st, []) if st else []
+    return "_%s#%d" % (st, g.index(nm) + 1) if len(g) > 1 and nm in g else nm
+
+
+def _frame_names(kind, rest):
+    """The positions (in the fields after FUNC) of a frame line's element names."""
+    if kind == "corder":
+        return [i for i, x in enumerate(rest) if x != "<"]
+    return {"slot": [0], "cwidth": [0], "csplit": [0], "cjoin": [0, 1], "sswap": [0, 1]}.get(kind, [])
+
+
+def resolve_frame_names(s, fname, sdirs, wdirs, kdirs):
+    """The given slot / sswap / colour lines of fname with every element name the current one (name_map), and the
+    map. Sets STABLE for the file the run writes."""
+    groups = elem_groups(s)
+    cm = sys.modules.get("c2fcheap")    # a cheap unit's numbers are its own: the file a run writes has the full unit's
+    STABLE.update(groups={st: [cm.to_full(nm) for nm in g] for st, g in groups.items()} if cm else groups, func=fname,
+                  here=groups)
+    mine = lambda f: f in (fname, "_" + fname, fname.lstrip("_"))
+    names = [d[1] for d in sdirs if mine(d[0])] + [x for d in wdirs if mine(d[0]) for x in d[1:]]
+    for f, k, rest in kdirs:
+        if mine(f):
+            r = rest.split()
+            names += [r[i] for i in _frame_names(k, r) if i < len(r)]
+    mp = name_map(groups, names)
+    if not mp:
+        return sdirs, wdirs, kdirs, mp
+    fx = lambda f, v: mp.get(v, v) if mine(f) else v
+    sdirs = [(d[0], fx(d[0], d[1])) + tuple(d[2:]) for d in sdirs]
+    wdirs = [(d[0],) + tuple(fx(d[0], x) for x in d[1:]) for d in wdirs]
+    kd = []
+    for f, k, rest in kdirs:
+        r = rest.split()
+        for i in _frame_names(k, r):
+            if i < len(r):
+                r[i] = fx(f, r[i])
+        kd.append((f, k, " ".join(r)))
+    return sdirs, wdirs, kd, mp
+
+
+def stable_text(text, groups, fname, mp=None):
+    """A directive file's text with the frame element names of fname's slot / sswap / colour lines in the spelling
+    that survives a renumbering (`STEM#k` where several elements share the stem). mp: name_map's (names the file
+    has that are another element's now). Comment lines and other kinds are kept as they are."""
+    mine = lambda f: f in (fname, "_" + fname, fname.lstrip("_"))
+    out, n = [], 0
+    for ln in text.splitlines(True):
+        body = ln.rstrip("\r\n")
+        m = re.search(r"[ \t]#", body)
+        code = body[:m.start()] if m else body
+        tail = body[len(code.rstrip()):]
+        f = code.split()
+        if len(f) > 2 and f[0] in FRAME_KINDS and mine(f[1]):
+            r = f[2:]
+            for i in _frame_names(f[0], r):
+                if i < len(r):
+                    new = stable_of(groups, (mp or {}).get(r[i], r[i]))
+                    n += new != r[i]
+                    r[i] = new
+            if r != f[2:]:
+                ln = " ".join(f[:2] + r) + tail + ln[len(body):]
+        out.append(ln)
+    return "".join(out), n
+
+
+def stable_file(path):
+    """The file a run wrote (--write-directives): shared stems as `STEM#k`. Quiet when nothing changes."""
+    if not STABLE.get("groups") or not path or not os.path.exists(path):
+        return
+    with open(path) as f:
+        text = f.read()
+    new, n = stable_text(text, STABLE["groups"], STABLE["func"])
+    if n:
+        with open(path, "w") as f:
+            f.write(new)
+        print("# %s: %d frame element name(s) written as STEM#k (the k-th element of that stem by scope number: the "
+              "spelling an edit before the function does not break)" % (path, n))
+
+
 def expand_sswap(s, f, a, b):
     """`sswap FUNC A B` -> the two slot lines (A at B's offset, B at A's) on the layout snapshot s, or exit."""
     import c2slots
@@ -10047,8 +10214,12 @@ def main(argv):
     """_main, with the --json record written however the run ends: a verdict, a usage error, a failed compile; stdout
     names the build in every quoted command (HintBuild) while it runs."""
     old = sys.stdout
+    STABLE.clear()
     try:
-        return _main_json(argv)
+        rc = _main_json(argv)
+        if STABLE.get("file"):          # the written file's frame names in the spelling that survives an edit
+            stable_file(STABLE["file"])
+        return rc
     finally:
         if isinstance(sys.stdout, HintBuild) and not isinstance(old, HintBuild):
             sys.stdout = old
@@ -10362,6 +10533,11 @@ def _main(argv):
     ap.add_argument("--slim", action="store_true", help="delete each trial compile's trace log (tens of MB) once "
                     "it is read; base/ and forced/ keep theirs, listings and objects stay (C2FORCE_SLIM=1 the same)")
     ap.add_argument("--write-directives", help="write the directives used (given or derived) to FILE (C2FORCE format)")
+    ap.add_argument("--stable-names", metavar="OUT", help="with --directives FILE: write FILE to OUT with its frame "
+                    "element names (slot, sswap, cjoin, csplit, corder, cwidth lines) in the spelling that survives "
+                    "an edit before the function: STEM#k where several elements share a stem, renumbered `stem$N` "
+                    "names repaired; the run then goes on as without it (docs/c2/c2force.md \"Names that survive an "
+                    "edit\")")
     ap.add_argument("--minimize", action="store_true", help="with --asm-vs and --write-directives, when the forced "
                     "compile is the original's: leave out every directive (and order-chain node) the match does not "
                     "need, one forced compile per trial, and write the rest")
@@ -10828,6 +11004,23 @@ def _main(argv):
     gate("slot", "colour")
     if sdirs or kdirs or wdirs or derive & {"slot", "colour"}:   # the unforced packing: names, not-reached reasons, derivation
         s0, res0, sasm = slots_snap(src, fname, cl, os.path.join(keep, "slots"), swap_lines(xdirs))
+    if s0 is not None and (sdirs or kdirs or wdirs or a.write_directives):
+        # names that survive an edit: `STEM#k` and renumbered `stem$N` become the elements' current names
+        sdirs, wdirs, kdirs, nmap = resolve_frame_names(s0, fname, sdirs, wdirs, kdirs)
+        STABLE["file"] = a.write_directives
+        if a.stable_names:
+            if not a.directives:
+                sys.exit("c2force: --stable-names OUT rewrites the --directives file: give one")
+            txt, nn = stable_text("".join(file_text_lines(a.directives)), STABLE["here"], fname, nmap)
+            if sys.modules.get("c2fcheap"):
+                txt = "".join(sys.modules["c2fcheap"].to_full(x) for x in txt.splitlines(True))
+            with open(a.stable_names, "w") as f:
+                f.write(txt)
+            print("# --stable-names: %s written from %s, %d frame element name(s) respelled" % (
+                a.stable_names, a.directives, nn))
+    elif a.stable_names:
+        print("# --stable-names: nothing written: %s" % ("the packer never ran for %s (no frame elements)" % fname
+                                                         if s0 is None else "the file has no frame line"))
     for f, x, y in wdirs:                          # sswap A B: the two slot lines, A at B's offset and B at A's
         sw = s0
         if kdirs:                                  # on the layout the colour lines give

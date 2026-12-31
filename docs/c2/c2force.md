@@ -139,7 +139,45 @@ often than it seems: a variable declared in two scopes, a split variable's piece
 regs rows of all constant candidates carry key 0). M&B 0x4c25e0 has two webs named `a`: `reg a edx` moves both
 (aligned 21), `reg a#2 edx` the one the original has in edx (aligned 10).
 
-**Scope numbers in frame element names** (slot, corder, cwidth, pad, csplit, cjoin; 2026-12-04). A block local or temporary is named with its scope number as the listing prints it (`_pi2$135317`), and that number counts every scope of the translation unit before it: an edit to a header or to an earlier function shifts it (M&B WinMain 0x4d9450: 2d18859b's header change moved every number by -30, and the landed corder line was refused `missing`). When no element of the function has the name exactly and exactly one has its stem (`_pi2$`), the DLL takes that element and logs `renumbered`; c2force prints `# renumbered OLD -> NEW` with the report (update the file). Two elements with the stem: the line is refused `missing` as before.
+**Scope numbers in frame element names** (slot, corder, cwidth, pad, csplit, cjoin; 2026-12-04). A block local or temporary is named with its scope number as the listing prints it (`_pi2$135317`), and that number counts every scope of the translation unit before it: an edit to a header or to an earlier function shifts it (M&B WinMain 0x4d9450: 2d18859b's header change moved every number by -30, and the landed corder line was refused `missing`). When no element of the function has the name exactly and exactly one has its stem (`_pi2$`), the DLL takes that element and logs `renumbered`; c2force prints `# renumbered OLD -> NEW` with the report (update the file). Two elements with the stem: the DLL leaves the name; c2force.py pairs them by order or names the candidates (next paragraph).
+
+**Names that survive an edit: `STEM#k`** (x86, cl 13.10 / 14.00 / 15.00 through c2force.py; slot, sswap, cjoin,
+csplit, corder, cwidth; 2026-12-30). When several frame elements share a stem (two block locals named `it`:
+`_it$62639`, `_it$62683`), the DLL's own repair above does not apply, and declarations added before the function
+break the file (`cjoin _cube$47715: missing (no frame element _it$62639)`). The spelling that survives:
+
+```text
+cjoin  ?f@@YAXXZ  _cube$47715  _it#1     # the first of f's elements named it, by scope number
+csplit ?f@@YAXXZ  it#2                   # `_it#2`, `it#2` and `_it$#2` are the same
+```
+
+`STEM#k` is the k-th element (from 1) with that stem in the function, in the numeric order of the scope numbers
+after `$`: a renumbering keeps the order, so the name still means the same local. A k the function lacks stops the
+run: `c2force: no frame element _it#3; the function's _it elements: _it$62819 (#1), _it$62863 (#2): write _it#1 /
+_it#2`. This is not the `VAR#k` of the register kinds below (a web's k-th sighting): a frame line's `#k` counts
+elements.
+
+- Where it is resolved: in c2force.py, on the slots snapshot the run already makes whenever a slot or colour line is
+  given (the packer's own elements with the given swap / spill lines forced; no compile more), before any line
+  reaches the DLL, which gets the current `_it$N`. The report says `# _it#2 -> _it$62863 (the 2nd of the 2 _it
+  element(s) by scope number)` and then names the element by its current name. No c2trace.dll change, so nothing
+  to reinstall; a directive file sent to the DLL by another tool (C2FORCE set by hand, c2force17, prove_layout)
+  must use `stem$N` names.
+- Old `stem$N` names keep working. One that no element has, its stem shared by several: when none of the file's
+  names of that stem exists any more and the file names as many distinct ones as the function has elements of the
+  stem, each takes the element of the same rank (`# renumbered _it$62639 -> _it$62819 (by order among the 2 _it
+  elements; ..)`). Otherwise nothing is guessed (a file that names one of two cannot say which it was): `# no frame
+  element _it$62639; the function's _it elements: _it$62819 (#1), _it$62863 (#2): write _it#1 / _it#2`, and the
+  line is refused or not reached as before.
+- `--write-directives` writes `STEM#k` for every element whose stem several elements share (`# F.c2force: 2 frame
+  element name(s) written as STEM#k`); an element alone with its stem keeps `stem$N` (the DLL repairs that one).
+  Comment lines (`# REFUSED: ..`) keep the names they had.
+- An existing file: `c2force.py SRC --func F --directives OLD.c2force --stable-names NEW.c2force -- FLAGS` writes
+  OLD with its frame names respelled (renumbered names repaired first, comments kept) and then replays as usual.
+  Run it on the source the file still matches, or on a renumbered one whose names pair up by order.
+- Limits: k counts the elements of the unforced packing with the file's swap / spill / prio lines; a `reg` or
+  inline line that makes a same-named local a frame element (or takes one away) shifts k. Temporaries (`$T123`,
+  `tv45`) have no stem and no `#k`. Not for x64 or cl 17.00 (`c2force17.names` lists those frames).
 
 **One `#k` rule for every kind that takes it** (reg, x64 reg (NColor regions), scratch, fpreg, spill / unspill, prio; since
 2026-12-01, audit B3): `VAR#k` is the k-th *sighting* of VAR in the function at that kind's decision point, counted
