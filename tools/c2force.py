@@ -664,7 +664,7 @@ CALLEE_SAVED = ("ebx", "esi", "edi", "ebp")
 # row numbers back into the report's rows. The *_py functions are the same in Python: the fallback (no extension
 # module, C2SCOPE_PY=1, a row that is not the report's own) and the reference of tests/c2force_rs_diff.py.
 _RS_FN = collections.OrderedDict()      # {id(fn): (fn, its fingerprint, JSON text)}
-_ROWKEYS = ("name", "gr", "id", "npass", "cls", "out", "pop", "prio", "imm")
+_ROWKEYS = ("name", "gr", "id", "npass", "cls", "out", "pop", "prio", "imm", "ben")
 
 
 def _rs_fn(fn):
@@ -3584,6 +3584,19 @@ MINIMIZE_PASSES = 4     # --minimize: the line pass and the chain pass repeated 
 
 
 def _minimize(lines, ok, log=print, passes=MINIMIZE_PASSES):
+    """_minimize_py's loop in the Rust engine (tools/c2rs/crates/c2force/src/search.rs): ok and log are called from
+    there, an exception of theirs (the --budget stop) comes back here."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force_minimize") or os.environ.get("C2SCOPE_PY") or \
+            not all(isinstance(x, str) for x in lines):
+        return _minimize_py(lines, ok, log, passes)
+
+    def kept(ls):
+        MINIMIZED[0] = list(ls)
+    return m.c2force_minimize(list(lines), passes, ok, log, kept)
+
+
+def _minimize_py(lines, ok, log=print, passes=MINIMIZE_PASSES):
     """The line pass and the chain pass, repeated until neither changes anything (a fixed point: no single line or
     chain node can go), at most `passes` times (audit C5: one greedy pass can keep a line that a later removal made
     unneeded)."""
@@ -4861,7 +4874,7 @@ def dest_log_py(log):
     return ev, cand
 
 
-def report_dest(k, d, base, dev, echo, dead, counts):
+def report_dest_py(k, d, base, dev, echo, dead, counts):
     ev, cand = dev
     f, kk, _d, n = d
     listing = kk == DESTLIST
@@ -5340,7 +5353,7 @@ def derive_unspill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, asm0
     return out
 
 
-def report_spill(k, d, base, bev, echo, dead, fn0, fn1, counts):
+def report_spill_py(k, d, base, bev, echo, dead, fn0, fn1, counts):
     f, var, _ = d
     head = "  %s %-17s" % (d[2], var)
     if echo.get(base + k) in ("unsupported", "bad"):
@@ -5653,7 +5666,7 @@ def derive_fpreg(src, cl, keep, func, fname, asm_vs, fn, given, say=print, cap=1
     return [(fname, v, w) for v, w in kept] + [tuple(m.split()[1:4]) for m in more]
 
 
-def report_fpreg(k, d, base, fev, echo, dead, fn0, fn1, counts):
+def report_fpreg_py(k, d, base, fev, echo, dead, fn0, fn1, counts):
     f, var, w = d
     head = "  fpreg %-12s %-4s" % (var, w)
     if echo.get(base + k) in ("unsupported", "bad"):
@@ -5812,7 +5825,7 @@ def _class_order(fn, cls):
     return [(r["name"], r.get("npass")) for r in (fn or {}).get("rows", []) if r.get("cls") == cls]
 
 
-def report_prio(k, d, base, pev, echo, dead, fn0, fn1, counts):
+def report_prio_py(k, d, base, pev, echo, dead, fn0, fn1, counts):
     f, var, _, mode = d
     head = "  prio %-14s %-10s" % (var, mode)
     if echo.get(base + k) in ("unsupported", "bad"):
@@ -6011,7 +6024,7 @@ def riscify_log_py(log):
     return ev
 
 
-def report_riscify(k, d, base, gev, echo, dead, counts):
+def report_riscify_py(k, d, base, gev, echo, dead, counts):
     f, kk, _, reg = d
     head = "  riscify %-10s %-5s" % ("call %d" % kk, reg)
     if echo.get(base + k) in ("unsupported", "bad"):
@@ -6137,6 +6150,84 @@ def derive_riscify(src, cl, keep, func, fname, asm_vs, given, say=print, cap=6):
     return [(fname, int(x.split()[2]), "riscify", x.split()[3]) for x in kept + more]
 
 
+def _rs_report(op, k, d, base, ev, echo, dead, fn0, fn1, counts, **kw):
+    """One report line from regs.rs (report_spill / report_fpreg); False without the engine."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY") or \
+            any(f is not None and not isinstance(f.get("rows"), list) for f in (fn0, fn1)):
+        return False
+    try:
+        text = '{"op": %s, "fn": %s, "fn1": %s, "rest": %s}' % (json.dumps(op), _rs_fn(fn0 or None), _rs_fn(fn1 or None), json.dumps(
+            dict(kw, d=list(d), echo=echo.get(base + k), es=ev.get(base + k, []))))
+        text = text[:-1].replace(', "rest": {', ", ", 1) if text.endswith("}}") else None
+    except (TypeError, ValueError, AttributeError, IndexError):
+        return False
+    if text is None:
+        return False
+    if os.environ.get("C2FORCE_RS_RECORD"):
+        with open(os.environ["C2FORCE_RS_RECORD"], "a") as f:
+            f.write('{"cmd": "regs", %s\n' % text[1:])
+    try:
+        r = json.loads(m.c2force("regs", text))
+    except ValueError as e:
+        raise SystemExit("c2force: the Rust report code failed (%s); C2SCOPE_PY=1 runs the Python code" % e)
+    for ln in r["lines"]:
+        print(ln)
+    if r["count"] is not None:
+        counts[r["count"]] += 1
+    if r["dead"]:
+        dead.add(base + k)
+    if r["partly"]:
+        PARTLY[base + k] = None
+    return True
+
+
+def report_spill(k, d, base, bev, echo, dead, fn0, fn1, counts):
+    f, var, _ = d
+    kw = {}
+    if not bev.get(base + k):
+        kw = dict(seen=SPK.get(("_seen", var.partition("#")[0]), 0),
+                  nrtext=not_reached(fn0 if f == fn0.get("name") else None, var) if fn0 else "not register-allocated")
+    if not _rs_report("report_spill", k, d, base, bev, echo, dead, fn0, fn1, counts, **kw):
+        report_spill_py(k, d, base, bev, echo, dead, fn0, fn1, counts)
+
+
+def report_fpreg(k, d, base, fev, echo, dead, fn0, fn1, counts):
+    f, var, _ = d
+    kw = {}
+    if not fev.get(base + k):
+        b, _, nth = var.partition("#")
+        kw = dict(ins=FPK.get((fp_row(fn0, b), int(nth)), "?") if nth.isdigit() else "?",
+                  fpcolor=bool((FPK.get("_fn") or {}).get("fp")),
+                  missing=[list(x) for x in (c2regs.missing(fn0) or [])] if fn0 else [])
+    if not _rs_report("report_fpreg", k, d, base, fev, echo, dead, fn0, fn1, counts, **kw):
+        report_fpreg_py(k, d, base, fev, echo, dead, fn0, fn1, counts)
+
+
+def report_prio(k, d, base, pev, echo, dead, fn0, fn1, counts):
+    f, var = d[0], d[1]
+    kw = {}
+    if not pev.get(base + k):
+        kw = dict(seen=SPK.get(("_seen", var.partition("#")[0]), 0),
+                  nrtext=not_reached(fn0 if f == fn0.get("name") else None, var) if fn0 else "not register-allocated")
+    if not _rs_report("report_prio", k, d, base, pev, echo, dead, fn0, fn1, counts, **kw):
+        report_prio_py(k, d, base, pev, echo, dead, fn0, fn1, counts)
+
+
+def report_riscify(k, d, base, gev, echo, dead, counts):
+    if not _rs_report("report_riscify", k, d, base, gev, echo, dead, None, None, counts,
+                      rnames=sorted([r, n] for r, n in c2scratch_rname().items())):
+        report_riscify_py(k, d, base, gev, echo, dead, counts)
+
+
+def report_dest(k, d, base, dev, echo, dead, counts):
+    ev, cand = dev
+    f = d[0]
+    if not _rs_report("report_dest", k, d, base, ev, echo, dead, None, None, counts, listing=d[1] == DESTLIST,
+                      cands=cand.get(f) or cand.get("_" + f) or [], ops={str(o): n for o, n in DESTOPS.items()}):
+        report_dest_py(k, d, base, dev, echo, dead, counts)
+
+
 def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None, bev=None, pev=None, gev=None, dev=None):
     """One line per swap / fpreg / spill / prio directive (index base + k); -> Counter of outcomes."""
     dead = set() if dead is None else dead
@@ -6156,6 +6247,9 @@ def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None,
             continue
         if len(d) == 3:
             report_fpreg(k, d, base, fev or {}, echo, dead, fn0, fn1, counts)
+            continue
+        if _rs_report("report_swap", k, d, base, ev, echo, dead, None, None, counts,
+                      ops={str(o): n for o, n in OPNAMES_SWAP.items()}):
             continue
         f, kk = d
         head = "  swap %-14s" % ("sort %d" % kk)

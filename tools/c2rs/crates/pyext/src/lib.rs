@@ -15,6 +15,19 @@ fn c2force_call(py: Python<'_>, cmd: &str, text: &str) -> PyResult<String> {
     py.allow_threads(|| ::c2force::call(cmd, text)).map_err(pyo3::exceptions::PyValueError::new_err)
 }
 
+/// c2force_minimize(lines, passes, ok, log, kept) -> [line]: tools/c2force.py's --minimize loop (crates/c2force
+/// search.rs). ok(trial) -> bool is one forced compile, log(text) a report line, kept(lines) a state that holds;
+/// an exception of one of them ends the search and is raised here.
+#[pyfunction]
+fn c2force_minimize(lines: Vec<String>, passes: usize, ok: Bound<'_, PyAny>, log: Bound<'_, PyAny>, kept: Bound<'_, PyAny>) -> PyResult<Vec<String>> {
+    ::c2force::search::minimize(
+        lines, passes,
+        &mut |t: &[String]| ok.call1((t.to_vec(),))?.is_truthy(),
+        &mut |x: &str| log.call1((x,)).map(|_| ()),
+        &mut |t: &[String]| kept.call1((t.to_vec(),)).map(|_| ()),
+    )
+}
+
 /// lev(a, b) -> int: x64metrics.lev over two sequences of str.
 #[pyfunction]
 fn lev(a: Vec<String>, b: Vec<String>) -> usize {
@@ -110,6 +123,7 @@ fn split_sval(py: Python<'_>, s: &str) -> PyResult<Vec<PyObject>> {
 #[pymodule]
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(c2force_call, m)?)?;
+    m.add_function(wrap_pyfunction!(c2force_minimize, m)?)?;
     m.add_function(wrap_pyfunction!(lev, m)?)?;
     m.add_function(wrap_pyfunction!(opcodes, m)?)?;
     m.add_function(wrap_pyfunction!(icount_align, m)?)?;

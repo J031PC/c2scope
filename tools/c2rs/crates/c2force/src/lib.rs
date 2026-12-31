@@ -20,8 +20,10 @@ pub mod flow;
 pub mod frame;
 pub mod log;
 pub mod regs;
+pub mod report;
 pub mod review;
 pub mod sched;
+pub mod search;
 pub mod text;
 
 /// One question: `cmd` and its input text (JSON; for `log` the log itself) -> the answer as JSON text.
@@ -37,13 +39,14 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "sched" => sched::answer(&inp).map(|v| v.to_string()),
         "flow" => flow::answer(&inp).map(|v| v.to_string()),
         "text" => text::answer(&inp).map(|v| v.to_string()),
+        "report" => report::answer(&inp).map(|v| v.to_string()),
         _ => Err(format!("unknown command {}", cmd)),
     }
 }
 
 pub fn run(argv: Vec<String>) -> i32 {
     let (Some(cmd), Some(path)) = (argv.first(), argv.get(1)) else {
-        eprintln!("usage: c2scope c2force review|frame|regs|sched|flow|text IN.json|-\n       c2scope c2force log LOG|-");
+        eprintln!("usage: c2scope c2force review|frame|regs|sched|flow|text|report IN.json|-\n       c2scope c2force log LOG|-");
         return 2;
     };
     let bytes = if path == "-" {
@@ -62,5 +65,18 @@ pub fn run(argv: Vec<String>) -> i32 {
             eprintln!("c2scope c2force {}: {}", cmd, e);
             2
         }
+    }
+}
+
+/// Python's truth of a JSON value.
+pub(crate) fn flow_truthy(v: &serde_json::Value) -> bool {
+    use serde_json::Value::*;
+    match v {
+        Null => false,
+        Bool(b) => *b,
+        Number(n) => n.as_f64().map_or(true, |x| x != 0.0),
+        String(s) => !s.is_empty(),
+        Array(a) => !a.is_empty(),
+        Object(o) => !o.is_empty(),
     }
 }

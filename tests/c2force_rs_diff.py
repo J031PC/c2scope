@@ -22,6 +22,7 @@ without a `slot` line, each return kind. A new fixture: run anything that review
 (one case per line), then gzip the lines as one JSON list.
 """
 import glob
+import collections
 import gzip
 import json
 import os
@@ -388,6 +389,166 @@ def generated():
     return out
 
 
+def report_cases(c):
+    """report_spill / report_fpreg (regs.rs) against the Python on a recorded report: every name, #k, word, with no
+    event, the events of its rows, and a forced report whose outcomes moved. -> (cases, differing)."""
+    import contextlib, copy, io, random
+    d = c["fn"]
+    if d is None:
+        return 0, 0
+    R = random.Random(len(d["rows"]))
+    fn = dict(d, immof={(a, b): v for a, b, v in d["immof"]})
+    if not fn["fp"]:
+        fn.pop("fp")
+    fn2 = copy.deepcopy(fn)
+    outs = [r.get("out") for r in fn2["rows"]]
+    for r, o in zip(fn2["rows"], outs[1:] + outs[:1] + ["spill/defer"]):
+        if "out" in r:
+            r["out"] = o
+    rows = fn["rows"]
+    names = list(dict.fromkeys([r["name"] for r in rows] + [C.c2regs.kname(r) for r in rows if C.c2regs.kname(r)] +
+                               list(fn["_fields"].values()) + ["nosuch"]))[:30]
+    vars_ = names + [x + "#1" for x in names[:10]] + [x + "#2" for x in names[:10]] + [x + "#9" for x in names[:3]]
+    n = bad = 0
+    old_missing = C.c2regs.missing
+    C.c2regs.missing = lambda _fn: [("nosuch", "local", "optimised away")]
+    os.environ["C2SCOPE_PY"] = "1"
+    spk, fpk = C.spill_ordinals_py(fn), C.fp_ordinals_py(fn)
+    os.environ.pop("C2SCOPE_PY")
+    try:
+        for v in vars_:
+            b = v.partition("#")[0]
+            mine = [r for r in rows if C.named(r, b)][:3]
+            evs = [[], [dict(gr=r.get("gr"), web=r.get("id") or 0, nrefs=3, ben=R.randint(-2, 4), kept=R.random() < 0.3, prio=5,
+                             color=R.random() < 0.5) for r in mine]]
+            others = [x for x in vars_ if x != v][:2]
+            pmodes = ["first", "last", "7"] + ["%s:%s" % (rel, o) for o in others for rel in ("before", "after")]
+            for w, f_py, f_rs in [("spill", C.report_spill_py, C.report_spill), ("unspill", C.report_spill_py, C.report_spill),
+                                  ("st", C.report_fpreg_py, C.report_fpreg), ("mem", C.report_fpreg_py, C.report_fpreg)] + \
+                    [(("prio", m_), C.report_prio_py, C.report_prio) for m_ in pmodes]:
+                for es in evs:
+                    for f1 in (fn, fn2):
+                        for echo in ({}, {5: "bad"}) if not es and f1 is fn else ({},):
+                            res = []
+                            for f, py in ((f_py, True), (f_rs, False)):
+                                C.SPK.clear(); C.SPK.update(spk); C.FPK.clear(); C.FPK.update(fpk); C.FPK["_fn"] = fn
+                                C.PARTLY.clear()
+                                dead, counts, buf = set(), collections.Counter(), io.StringIO()
+                                if py:
+                                    os.environ["C2SCOPE_PY"] = "1"
+                                try:
+                                    with contextlib.redirect_stdout(buf):
+                                        dd = (fn.get("name") or "F", v, w) if isinstance(w, str) else (fn.get("name") or "F", v) + w
+                                        ev_ = [dict(e, was=e["prio"] if k_ % 2 else 3) for k_, e in enumerate(es)]
+                                        f(2, dd, 3, {5: ev_} if es else {}, echo, dead, fn, f1, counts)
+                                except (KeyError, TypeError, ValueError) as e:
+                                    buf.write("EXC %s" % type(e).__name__ if py else "")
+                                finally:
+                                    os.environ.pop("C2SCOPE_PY", None)
+                                res.append((buf.getvalue(), sorted(dead), dict(counts), dict(C.PARTLY)))
+                            if res[0][0].startswith("EXC") or "EXC" in res[0][0]:
+                                continue
+                            n += 1
+                            if res[0] != res[1]:
+                                bad += 1
+                                if bad <= 3:
+                                    print("DIFF report %s %s es=%d\n  py %r\n  rs %r" % (w, v, len(es), res[0], res[1]))
+    finally:
+        C.c2regs.missing = old_missing
+        C.SPK.clear(); C.FPK.clear(); C.PARTLY.clear()
+    return n, bad
+
+
+def plain_report_cases():
+    """The riscify, dest and swap report lines (regs.rs report_plain) against the Python, on made-up events."""
+    import contextlib, io, random
+    R = random.Random(11)
+    n = bad = 0
+    C.OPNAMES_SWAP.update({0x2d: "OPADD", 0x30: "OPOR"})
+    for _ in range(400):
+        kind = R.choice(["riscify", "dest", "swap"])
+        echo = {7: R.choice(["bad", "unsupported"])} if R.random() < 0.1 else {}
+        ne = R.choice([0, 1, 1, 2])
+        if kind == "riscify":
+            d = ("_f", R.randint(0, 9), "riscify", R.choice(["eax", "none", "esi"]))
+            es = [dict(what=R.choice(["same", "applied", "refused"]), busy=R.randint(0, 255), cur=R.randint(0, 3), got=R.choice(["eax", "ecx"]),
+                       to=R.choice(["none", "edx", None]), why=R.choice(["busy", None])) for _k in range(ne)]
+            ev, call = {7: es}, lambda f, dead, counts: f(3, d, 4, ev if es else {}, echo, dead, counts)
+            fs = (C.report_riscify_py, C.report_riscify)
+        elif kind == "dest":
+            kk = R.choice([1, 2, C.DESTLIST])
+            d = ("_f", kk, "dest", R.choice([1, 2]))
+            cs = [dict(k=k_, op=R.choice([0x2d, 0x34, 0x99]), line=R.randint(1, 90), src=R.choice([["a", "b"], ["t12"], ["x", "y"]]),
+                       dest=R.choice([1, 2]), temp=(0, 1)) for k_ in range(R.randint(0, 3))]
+            es = [dict(what=R.choice(["same", "applied", "refused"]), copy=R.random() < 0.5, why=R.choice(["not a temp", None])) for _k in range(ne)]
+            dev = ({7: es} if es else {}, {R.choice(["_f", "__f", "g"]): cs})
+            call = lambda f, dead, counts: f(3, d, 4, dev, echo, dead, counts)
+            fs = (C.report_dest_py, C.report_dest)
+        else:
+            d = ("_f", R.randint(1, 400))
+            es = [dict(what=R.choice(["applied", "refused"]), op=R.choice([0x2d, 0x30, 0x77]), n=R.randint(2, 4), x87=R.random() < 0.3,
+                       why=R.choice(["assoc", None])) for _k in range(ne)]
+            call = lambda f, dead, counts: f([d], 7, {7: es} if es else {}, echo, dead)
+            fs = (C.report_swaps, C.report_swaps)
+        res = []
+        for k_, f in enumerate(fs):
+            dead, counts, buf = set(), collections.Counter(), io.StringIO()
+            if k_ == 0:
+                os.environ["C2SCOPE_PY"] = "1"
+            try:
+                with contextlib.redirect_stdout(buf):
+                    r = call(f, dead, counts)
+            finally:
+                os.environ.pop("C2SCOPE_PY", None)
+            res.append((buf.getvalue(), sorted(dead), dict(r if kind == "swap" else counts)))
+        n += 1
+        if res[0] != res[1]:
+            bad += 1
+            if bad <= 3:
+                print("DIFF report %s %s\n  py %r\n  rs %r" % (kind, d, res[0], res[1]))
+    return n, bad
+
+
+def minimize_cases():
+    """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
+    the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
+    import random
+    R = random.Random(7)
+    n = bad = 0
+    for _ in range(300):
+        lines = []
+        for k in range(R.randint(0, 8)):
+            if R.random() < 0.4:
+                lines.append("%s _f %d %s" % (R.choice(["order", "hold"]), k, " < ".join(str(x) for x in R.sample(range(1, 12), R.randint(2, 6)))))
+            else:
+                lines.append("reg _f v%d %s" % (k, R.choice(["esi", "edi", "ebx"])))
+        need = {x for x in lines if R.random() < 0.4}
+        nodes = {y for x in lines if x not in need for y in x.split()[3:] if y.isdigit() and R.random() < 0.5}
+        stop = R.choice([None, None, R.randint(1, 12)])
+        res = []
+        for f in (C._minimize_py, C._minimize):
+            seen, logs = [], []
+
+            def ok(t, seen=seen):
+                seen.append(list(t))
+                if stop is not None and len(seen) > stop:
+                    raise TimeoutError
+                return need <= set(x if not x.startswith(("order", "hold")) or x in need else "" for x in t) | {""} and \
+                    all(y in " ".join(t).split() for y in nodes) and (len(seen) % 7 != 3 or R is None)
+            C.MINIMIZED[0] = None
+            try:
+                got = f(list(lines), ok, logs.append, R.choice([4]))
+            except TimeoutError:
+                got = "stopped"
+            res.append((got, seen, logs, C.MINIMIZED[0]))
+        n += 1
+        if json.dumps(res[0]) != json.dumps(res[1]):
+            bad += 1
+            if bad <= 3:
+                print("DIFF minimize %s\n  py %s\n  rs %s" % (lines, json.dumps(res[0])[:700], json.dumps(res[1])[:700]))
+    return n, bad
+
+
 def both(c):
     if c.get("cmd") == "frame":
         return frame_both(c)
@@ -442,6 +603,8 @@ def main():
                               json.dumps(c)[:600], json.dumps(py)[:800], json.dumps(rs)[:800]))
                 continue
             if c.get("cmd") == "regs":
+                rn, rbad = report_cases(c)
+                n, bad = n + rn, bad + rbad
                 for what, py, rs in regs_cases(c):
                     n += 1
                     if json.loads(json.dumps(py)) != rs:
@@ -464,6 +627,11 @@ def main():
                         print("DIFF %s %s\n  py %s\n  rs %s" % (os.path.basename(path), v["op"], json.dumps(py)[:1500],
                                                                json.dumps(rs)[:1500]))
     n, bad = n + ln, bad + lbad
+    if not args and hasattr(sys.modules.get("c2scope_py"), "c2force_minimize"):
+        mn, mbad = minimize_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = plain_report_cases()
+        n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0
 

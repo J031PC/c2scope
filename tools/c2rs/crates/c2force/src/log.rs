@@ -66,6 +66,14 @@ pub fn parse(log: &str) -> Value {
     let line64 = rx!(r"^# c2force (\d+) (applied|same|refused) (\S+) (\S+) web ([0-9a-f]+) gr ([0-9a-f]+) #(\d+) (\S+) (?:-> (\S+) |want (\S+) )?avail (\S+) tup ([0-9a-f]+) ([0-9a-f]+)(?:: (.*))?$");
     let flsite = rx!(r"^# c2force flow (\S+) (tailmerge|codemotion|blockmove|headmerge|ftail|crossjump|copyprop|cse) (\S+) (walk (\d+)|size (-?\d+) limit (\d+)|call ([0-9a-f]+))$");
     let insite = rx!(r"^# c2force inline-site (\S+) (\d+) (\S+) depth (\d+) limit (-?\d+) line (\d+) cost (\S+) sict (\d+) -> (inline|call)$");
+    let flline = rx!(r"^# c2force (\d+) (applied|same) (\S+) (tailmerge|codemotion|blockmove|headmerge|ftail|crossjump|copyprop|cse) (\S+) (on|off): (.*)$");
+    let fldir = rx!(r"^# c2force (\d+) directive ((?:tailmerge|codemotion|blockmove|headmerge|ftail|crossjump|copyprop|cse|flowlog|frame) .*)$");
+    let frline = rx!(r"^# c2force (\d+) (applied|same|refused) (\S+) frame align (\S+) \((.*)\)$");
+    let inev = rx!(r"^# c2force (\d+) (applied|same|refused) (\S+) inline (\S+) (yes|no): (.*)$");
+    let indire = rx!(r"^# c2force (\d+) directive (inline(?:log)? .*)$");
+    let badline = rx!(r"^# c2force \d+ bad$");
+    let (mut flowdirs, mut flowev, mut frameev, mut inlinedirs, mut inlineev): (Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>, Vec<Value>) = (vec![], vec![], vec![], vec![], vec![]);
+    let mut nbad = 0;
     let mut force64 = T::new();
     let (mut flowsites, mut inlinesites): (Vec<Value>, Vec<Value>) = (vec![], vec![]);
 
@@ -94,6 +102,20 @@ pub fn parse(log: &str) -> Value {
                     echo.insert(k, f[3].to_string());
                 }
             }
+        }
+        let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+        if let Some(m) = fldir.captures(ln) {
+            flowdirs.push(json!([idx(&m), words(&m[2])]));
+        } else if let Some(m) = indire.captures(ln) {
+            inlinedirs.push(json!([idx(&m), words(&m[2])]));
+        } else if let Some(m) = flline.captures(ln) {
+            flowev.push(json!([idx(&m), &m[2], &m[5], &m[7]]));
+        } else if let Some(m) = frline.captures(ln) {
+            frameev.push(json!([idx(&m), &m[2], &m[5]]));
+        } else if let Some(m) = inev.captures(ln) {
+            inlineev.push(json!([idx(&m), &m[2], &m[4], &m[6]]));
+        } else if badline.is_match(ln) {
+            nbad += 1;
         }
         if let Some(m) = line64.captures(ln) {
             let had = g(&m, 8);
@@ -180,5 +202,6 @@ pub fn parse(log: &str) -> Value {
         "picks": picks.into_iter().map(|((f, r), v)| json!([f, r, v])).collect::<Vec<_>>(),
         "dest": table(dest), "destcand": cand.into_iter().map(|(f, v)| json!([f, v])).collect::<Vec<_>>(),
         "swap": table(swap), "spill": table(spill), "fpreg": table(fpreg), "prio": table(prio), "riscify": table(riscify),
-        "scratch": table(scratch), "force64": table(force64), "flowsites": flowsites, "inlinesites": inlinesites})
+        "scratch": table(scratch), "force64": table(force64), "flowsites": flowsites, "inlinesites": inlinesites,
+        "flowdirs": flowdirs, "flowev": flowev, "frameev": frameev, "inlinedirs": inlinedirs, "inlineev": inlineev, "nbad": nbad})
 }
