@@ -847,3 +847,84 @@ pub fn trim_partly<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<V
     }
     Ok(json!({"ok": !fix.is_empty(), "fix": fix.iter().map(|(k, t)| json!([k, t])).collect::<Vec<_>>()}))
 }
+
+/// reg_cascade's trials (c2force.py): the derived reg lines, then the lines plus a re-pin of each value they moved
+/// off the original's register (repeated while re-pins move others), then, for a callee-saved register the forced
+/// code lost, the lines without those that took it; the best by (bdiff, rdiff) is kept, on a tie the earliest.
+/// `call` asks Python: run ({ds: [[func, var, reg]], what, first, moved} -> {sc, fn: bool, moved: [[name, stock reg,
+/// forced reg]], and for the first run lost: [reg], off: [[func, var, reg]] (the derived lines that take a lost
+/// register off stock's value)}), out_of_time, say.
+/// IN {dirs: [[func, var, reg]], fname, rounds} -> {dirs: [[func, var, reg]], dropped: [[line, [why]]]}
+pub fn reg_cascade<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    let s = |v: &Value| v.as_str().map_or_else(|| if v.is_null() { "None".to_string() } else { v.to_string() }, |x| x.to_string());
+    let three = |v: &Value| (s(&v[0]), s(&v[1]), s(&v[2]));
+    let list = |v: &Value| -> Vec<(String, String, String)> { v.as_array().map(|a| a.iter().map(three).collect()).unwrap_or_default() };
+    let js = |l: &[(String, String, String)]| json!(l.iter().map(|d| json!([d.0, d.1, d.2])).collect::<Vec<_>>());
+    let pair = |v: &Value| (v[0].as_i64().unwrap_or(0), v[1].as_i64().unwrap_or(0));
+    let dirs = list(&inp["dirs"]);
+    let fname = s(&inp["fname"]);
+    let same = json!({"dirs": js(&dirs), "dropped": []});
+    let r = call("run", json!({"ds": js(&dirs), "what": "the derived reg lines", "first": true, "moved": true}))?;
+    if !r["fn"].as_bool().unwrap_or(false) {
+        return Ok(same);
+    }
+    let sc = pair(&r["sc"]);
+    let mut moved = list(&r["moved"]);
+    let lost: Vec<String> = r["lost"].as_array().map(|a| a.iter().map(s).collect()).unwrap_or_default();
+    let off = list(&r["off"]);
+    if moved.is_empty() && lost.is_empty() {
+        return Ok(same);
+    }
+    call("say", json!(format!("# reg cascade: with the derived reg lines bdiff {} rdiff {}; {}{}", sc.0, sc.1,
+        if moved.is_empty() { "no value moved".to_string() } else { format!("moved off the original's register: {}", moved.iter().map(|m| format!("{} {}->{}", m.0, m.1, m.2)).collect::<Vec<_>>().join(" ")) },
+        if lost.is_empty() { String::new() } else { format!("; callee-saved register(s) stock and the original save, the forced code not: {}", lost.join(" ")) })))?;
+    // (score, the lines, the derived lines left out, what)
+    let mut trials: Vec<((i64, i64), Vec<(String, String, String)>, Vec<(String, String, String)>, String)> = vec![(sc, dirs.clone(), vec![], "the lines as derived".to_string())];
+    let mut pins: Vec<(String, String, String)> = vec![];
+    for _ in 0..inp["rounds"].as_u64().unwrap_or(3) {
+        if moved.is_empty() || call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) {
+            break;
+        }
+        for (nm, r0, _) in &moved {
+            let p = (fname.clone(), nm.clone(), r0.clone());
+            if !pins.contains(&p) {
+                pins.push(p);
+            }
+        }
+        let cur: Vec<_> = dirs.iter().chain(pins.iter()).cloned().collect();
+        let r2 = call("run", json!({"ds": js(&cur), "what": format!("with {} re-pin(s)", pins.len()), "first": false, "moved": true}))?;
+        trials.push((pair(&r2["sc"]), cur, vec![], format!("with the re-pins ({})", pins.iter().map(|p| format!("{} {}", p.1, p.2)).collect::<Vec<_>>().join(", "))));
+        moved = if r2["fn"].as_bool().unwrap_or(false) { list(&r2["moved"]) } else { vec![] };
+    }
+    if !lost.is_empty() && !call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) && !off.is_empty() {
+        let base = |v: &str| v.split('#').next().unwrap_or("").to_string();
+        let mut ds: Vec<_> = dirs.iter().filter(|x| !off.contains(x)).cloned().collect();
+        ds.extend(pins.iter().filter(|p| !off.iter().any(|d| base(&d.1) == base(&p.1))).cloned());
+        let r3 = call("run", json!({"ds": js(&ds), "what": format!("without the line(s) that take {}", lost.join("/")), "first": false, "moved": false}))?;
+        trials.push((pair(&r3["sc"]), ds, off.clone(), format!("without {} (they take {} off stock's value; re-pins kept)", off.iter().map(|d| format!("reg {} {}", d.1, d.2)).collect::<Vec<_>>().join(", "), lost.join("/"))));
+    }
+    let mut best = 0;
+    for (k, t) in trials.iter().enumerate() {
+        if t.0 < trials[best].0 {
+            best = k;
+        }
+    }
+    for (k, t) in trials.iter().enumerate().skip(1) {
+        call("say", json!(format!("#   {}: bdiff {} rdiff {}{}", t.3, t.0 .0, t.0 .1, if k == best { "  <- kept" } else { "" })))?;
+    }
+    if best == 0 {
+        call("say", json!("#   kept the reg lines as derived (no trial is closer)"))?;
+        return Ok(same);
+    }
+    let b = &trials[best];
+    let dropped: Vec<Value> = b.2.iter().map(|d| json!([format!("reg {} {} {}", d.0, d.1, d.2), [format!("displaced a callee-saved register stock and the original save ({}); closer without it (bdiff {} rdiff {} with, {} {} without)", lost.join("/"), sc.0, sc.1, b.0 .0, b.0 .1)]])).collect();
+    for d in &b.1 {
+        if !dirs.contains(d) {
+            call("say", json!(format!("#   reg {} {} {}   (re-pinned: stock had the original's register; a forced line moved it)", d.0, d.1, d.2)))?;
+        }
+    }
+    for x in &dropped {
+        call("say", json!(format!("#   dropped  {}", x[0].as_str().unwrap_or(""))))?;
+    }
+    Ok(json!({"dirs": js(&b.1), "dropped": dropped}))
+}

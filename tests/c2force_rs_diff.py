@@ -1116,6 +1116,61 @@ def trim_cases():
     return n, bad
 
 
+def reg_cascade_cases():
+    """reg_cascade (its trials in search.rs) against reg_cascade_py, with made-up compiles, moves and saved registers."""
+    import hashlib, random
+    R = random.Random(29)
+    n = bad = 0
+    names = ("compile_one", "pscore", "pick_func", "rows_of", "moved_values", "saved_regs", "colourings", "out_of_time", "progress")
+    saved = {k: getattr(C, k) for k in names}
+    old_ts = (C.tsweep.orig_instrs, C.tsweep.listing_instrs)
+    h = lambda *x: int(hashlib.md5(repr(x).encode()).hexdigest()[:8], 16)  # noqa: E731
+    try:
+        C.tsweep.orig_instrs = lambda _p: "ORIG"
+        C.tsweep.listing_instrs = lambda asm, f: asm
+        C.rows_of = lambda log, func: log
+        C.progress = lambda *_a: None
+        for case in range(900):
+            seed, spread = R.randint(0, 10 ** 9), R.choice([2, 4, 20])
+            calls, clock = [], [0, R.choice([10 ** 9] * 4 + [R.randint(0, 4)])]
+
+            def compile_one(src, cl, keep, func, regs, more):
+                calls.append((os.path.basename(keep), tuple(regs), tuple(more)))
+                return ("log", tuple(regs)), ("asm", tuple(regs)), None
+            C.compile_one = compile_one
+            C.pscore = lambda L, o: (h(seed, L) % spread, h(seed, L, 1) % spread)
+            C.pick_func = lambda rows, func: None if h(seed, "fn", rows) % 13 == 0 else rows
+            C.moved_values = lambda fn0, fn1, ds: [("m%d" % k, "ebx", R2.choice(["esi", "edi", None])) for k in range(h(seed, "mv", fn1) % 4)
+                                                   for R2 in [random.Random(h(seed, fn1, k))] if not any(d[1] == "m%d" % k for d in ds)]
+            C.saved_regs = lambda L: {"ebx", "esi"} if L in ("ORIG", "asm0") else {r for r in ("ebx", "esi", "edi") if h(seed, "sv", L, r) % 2}
+            C.colourings = lambda fn0, v: [{"out": R2.choice(["ebx", "esi", "eax"])} for R2 in [random.Random(h(seed, "col", v))]]
+
+            def out_of_time():
+                clock[0] += 1
+                return clock[0] > clock[1]
+            C.out_of_time = out_of_time
+            dirs = list(dict.fromkeys(("_f", R.choice(["a", "b#1", "b#2", "c", "m1"]), R.choice(["esi", "edi", "ebp"])) for _ in range(R.randint(1, 4))))
+            mine = [d for d in dirs if R.random() < 0.7]
+            res, rr = [], R.choice([3, 3, 1])
+            for py in (True, False):
+                del calls[:]
+                clock[0] = 0
+                said = []
+                out = (C.reg_cascade_py if py else C.reg_cascade)("s.c", [], "keep", "f", "_f", "o.s", "fn0", "asm0", list(dirs), list(mine), ["slot _f x -8"],
+                                                                  say=said.append, rounds=rr)
+                res.append(repr((out, said, list(calls))))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 2:
+                    print("DIFF reg_cascade case %d\n  py %s\n  rs %s" % (case, res[0][:2500], res[1][:2500]))
+    finally:
+        for k, v in saved.items():
+            setattr(C, k, v)
+        C.tsweep.orig_instrs, C.tsweep.listing_instrs = old_ts
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -1256,6 +1311,8 @@ def main():
         mn, mbad = inline_search_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = trim_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = reg_cascade_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

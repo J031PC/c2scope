@@ -890,6 +890,45 @@ def moved_values(fn0, fn1, lines):
 
 
 def reg_cascade(src, cl, keep, func, fname, asm_vs, fn0, asm0, dirs, mine, other, say=print, rounds=3):
+    """reg_cascade_py's trials, run by search.rs (reg_cascade); each compile, the values it moved and the registers it
+    no longer saves are asked back here."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force_reg_cascade") or os.environ.get("C2SCOPE_PY") or \
+            not all(_flat(tuple(d)) and len(d) == 3 and all(type(x) is str for x in d) for d in dirs):
+        return reg_cascade_py(src, cl, keep, func, fname, asm_vs, fn0, asm0, dirs, mine, other, say, rounds)
+    if not mine or out_of_time():
+        return dirs, []
+    orig = tsweep.orig_instrs(asm_vs)
+    n = [0]
+
+    def call(q, arg):
+        arg = json.loads(arg)
+        if q == "run":
+            ds = [tuple(d) for d in arg["ds"]]
+            n[0] += 1
+            progress("reg cascade %d: %s" % (n[0], arg["what"]))
+            log, asm, _ = compile_one(src, cl, os.path.join(keep, "regcascade%d" % n[0]), func, list(ds), list(other))
+            L = tsweep.listing_instrs(asm, fname)
+            fn1 = pick_func(rows_of(log, func), func)
+            out = {"sc": list(pscore(L, orig)), "fn": fn1 is not None,
+                   "moved": [list(x) for x in moved_values(fn0, fn1, ds)] if arg["moved"] and fn1 is not None else []}
+            if arg["first"] and fn1 is not None:
+                lost = sorted((saved_regs(tsweep.listing_instrs(asm0, fname)) & saved_regs(orig)) - saved_regs(L))
+                out["lost"] = lost
+                out["off"] = [list(d) for d in mine
+                              if any(r["out"] in lost for r in colourings(fn0, d[1].partition("#")[0]))] if lost else []
+            return json.dumps(out)
+        if q == "out_of_time":
+            return json.dumps(bool(out_of_time()))
+        say(arg)
+        return "null"
+    r = json.loads(m.c2force_reg_cascade(json.dumps({"dirs": [list(d) for d in dirs], "fname": fname, "rounds": rounds}), call))
+    if not r["dropped"] and [tuple(d) for d in r["dirs"]] == [tuple(d) for d in dirs]:
+        return dirs, []
+    return [tuple(d) for d in r["dirs"]], [(x[0], list(x[1])) for x in r["dropped"]]
+
+
+def reg_cascade_py(src, cl, keep, func, fname, asm_vs, fn0, asm0, dirs, mine, other, say=print, rounds=3):
     """Bug 3 of spore-decomp's c2force misses (0x00ba85c0: `reg compare ebp` is right for compare, but stock kept it in
     ebx, and with it forced no value is in ebx: retail's push ebx / pop ebx vanish) and the reg side of the rotation
     cascade: a forced Color choice can move another value that stock already had in the original's register. One
@@ -1207,6 +1246,11 @@ def residual(ours, orig, fname=None):
         out.append(("fields", "%d aligned instruction(s) differ in a displacement or immediate (a frame offset: "
                     "`c2trace.py slots SRC --func F --orig ORIG`; a constant or a member offset: the source's types, "
                     "`framefields.py`)" % rp["fields"]))
+    if bp.get("addends"):                           # tsweep's addend check (the field itself is masked: rdiff 0)
+        out.append(("fields", "%d relocated field(s) read another offset of the same symbol than the original's: %s "
+                    "(another member of the global in the source; exchanged: two loads of one global the other way "
+                    "round, their registers traded: two `scratch` / `reg` lines, or the order the source mentions "
+                    "the members in)" % (bp["addends"], "; ".join(tsweep.addend_text(tsweep.addend_diffs(ours, orig))))))
     if pads:
         out.append(("pad", "alignment pads at %s: `c2trace.py loopheads SRC --func F --orig ORIG`" % " ".join(
             "+0x%x" % o for o, _na, _nb in pads[:4])))
@@ -1223,7 +1267,7 @@ def residual_class(ours, orig):
     ks = residual(ours, orig)
     cls = [c for c, _ in ks]
     try:
-        if not tsweep.rdiff(ours, orig) and "register" not in cls:
+        if not tsweep.rdiff(ours, orig) and "register" not in cls and not tsweep._bparts(ours, orig).get("addends"):
             # rdiff masks registers and frame slots alike: the same registers everywhere (regdiff 0) leaves the slots
             if not tsweep.regdiff(ours, orig):
                 cls.append("slot")
