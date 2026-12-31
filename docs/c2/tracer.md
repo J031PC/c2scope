@@ -896,7 +896,22 @@ bytes. The names available are listed in the script's docstring:
   the original's 1; each change of the byte offset between consecutive aligned pairs 1 (where our code moves
   against the original's: an encoding of another length, an inserted or dropped instruction).
   `tsweep._bparts(ours, orig)` returns the parts (`fields`, `jumps`, `shifts`, and `moved`, the aligned pairs at
-  another offset, which is not counted). 0 = the original's instruction stream up to the masks. Validation
+  another offset, which is not counted; `addends`, below, is among `fields`). 0 = the original's instruction stream
+  up to the masks.
+  **The addend of a relocated field is not masked away** (since 2026-12-30; before, `mov edx, [g+0x84]` against
+  `mov edx, [g+0x88]` scored 0, c2force said MATCH and neartriage `match` for a draft reading another member of a
+  global, or two members into each other's registers). Our side has symbol + addend per relocated data field (the
+  symbol from the listing's text or the object's relocation, the addend in the field's bytes), the original has an
+  address. Over the aligned pairs with equal keys, the original's number minus our addend is the symbol's address:
+  one number per symbol of ours over the function. Each pair that disagrees with its symbol's most frequent number
+  (ties: the first seen) counts 1, in `fields` and in the part `addends`; `tsweep.addend_diffs(ours, orig)` returns
+  the rows (symbol, both addresses, both addends), `addend_text` one clause per symbol. With every number seen once
+  and the original's addends a rearrangement of ours (two loads of one global the other way round), every field that
+  differs counts and the rows say `exchanged`. What it leaves out: call and jump targets; a symbol with one field in
+  the function (nothing to compare it with); our side without relocation names (a listing with no `.obj` beside it,
+  two orig.s listings); x64 (rip-relative fields); c2force's `--score regions` slices; rdiff (an exchange is a register
+  choice for it: rdiff 0, bdiff 2). An original that is a listing or object too is compared by its own symbol and
+  addend. Test: tests/probes/bdiff_addend.py. Validation
   (2026-11-12, 2.3k listings of 146 functions, cmpobj byte verdicts): bdiff 0 never had differing bytes, every byte
   match had bdiff 0, and on the benchmark functions bdiff ranked the byte-best variant at least as high as regdiff
   on 64 of 65 by cmpobj bytes and 66 of 66 by aligned bytes. The shift term was kept because it beat the same

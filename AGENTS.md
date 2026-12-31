@@ -435,7 +435,9 @@ From `docs/c2/frontend.md`, `immcand.md`, `symkeys.md` and `x87.md`; each is an 
   match is still bdiff 0.
 - `bdiff` counts aligned instructions that differ
   as the bytes encode them: registers, displacements, immediates, operand order and size; relocations, call/jump
-  targets and padding are masked. `regdiff` is the same count over mnemonics and registers only: it cannot see a
+  targets and padding are masked, but not a relocated field's addend: a field that reads another offset of its symbol
+  than the original's (`[g+0x84]` against `[g+0x88]`) counts 1 (x86, our listing with its `.obj`; `_bparts`'s
+  `addends`, neartriage's `values:` line, tracer.md). `regdiff` is the same count over mnemonics and registers only: it cannot see a
   wrong displacement or immediate (an x87 sum in another order scores 0). A shape-only difference (registers
   masked) of 0 means the code is right and only allocation differs.
 - Doc rules carry [C] (seen in code, trace or compile) or [I] (inferred). Re-check an [I] rule with a probe

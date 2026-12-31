@@ -124,6 +124,8 @@ class Instrs(list):
     labels = None           # {local label: address} (our listing)
     cold = None             # index of the first row of a cold part (our listing, an object), or None
     dropped = None          # what the reader left out behind a jump table (jumptables.Strip.note), or None
+    symat = None            # {address: (the immediate's symbol, the displacement's symbol)} of the instructions with a
+    #                         relocated data field (x86; our listing, an object): bdiff's addend check (_addend_diffs)
 
     def __init__(self, *a):
         super().__init__(*a)
@@ -192,6 +194,9 @@ def listing_instrs(path, func):
             if d[2].lower() == "db":
                 out.bt.update((out.addrs[k] + q, b) for q, b in enumerate(d[1]))
         out.relocs = rel is not None
+        if not X64:
+            out.symat = {a: n for a, d, x in zip(out.addrs, dec, out.decoded) if x[0] not in ("npad", "db")
+                         for n in [_field_syms(d[2], d[3])] if n != (None, None)}
     out.listing = True
     return out
 
@@ -325,22 +330,40 @@ def _decode(off, code, mn, ops, rel=None):
         x = ins[0]
         imm_sym |= bool(x.imm_size and off + x.imm_offset in rel)
         mem_sym |= bool(x.disp_size and off + x.disp_offset in rel)
+    imm_name, mem_name = _field_syms("", ops, offset=False)
+    mem_sym |= mem_name is not None                     # a global, constant, import or jump table
+    imm_sym |= imm_name is not None                     # a bare symbol as an immediate (`push __ehhandler$f`)
+    return (ins[0].mnemonic, ins[0].op_str, imm_sym, mem_sym)
+
+
+def _field_syms(mn, ops, offset=True):
+    """(the immediate's symbol, the displacement's symbol) one listing instruction's text names, None where it names
+    none (a register, a number, a frame variable: `_x$[esp+8]`, whose offset is in the bytes). offset: `OFFSET sym`
+    counts as the immediate's symbol."""
+    if mn in ("lock", "rep", "repe", "repne", "repz", "repnz"):
+        ops = re.sub(r"^\s*\w+\s*", "", ops)
+    imm = mem = None
     for o in _split_ops(ops):
-        mem = bool(re.search(r"\bPTR\b|\[|^\s*[cdefgs]s:", o))
+        is_mem = bool(re.search(r"\bPTR\b|\[|^\s*[cdefgs]s:", o))
         o = re.sub(r"^(?:BYTE|WORD|DWORD|QWORD|TBYTE|FWORD|XMMWORD|MMWORD|OWORD)\s+PTR\s+", "", o.strip())
         o = re.sub(r"^FLAT:", "", re.sub(r"^[cdefgs]s:", "", o))
+        if "OFFSET" in o:
+            m = re.search(r"\bOFFSET\s+(?:FLAT:)?([A-Za-z_?@$][\w?@$.]*)", o)
+            if offset and m:
+                imm = m.group(1)
+            continue
         m = re.match(r"([\w?@$.]+)\s*(\[[^\]]*\])?", o)
-        if not m or "OFFSET" in o or re.fullmatch(r"(?:" + (_X64REG if X64 else "") +
-                                                    r"e?[a-d]x|[a-d][lh]|e?[sd]i|e?[sb]p|st|st\(\d\)|xmm\d+|mm\d|"
-                                                    r"-?[0-9][0-9a-f]*h?)", m.group(1).lower()):
+        if not m or re.fullmatch(r"(?:" + (_X64REG if X64 else "") +
+                                 r"e?[a-d]x|[a-d][lh]|e?[sd]i|e?[sb]p|st|st\(\d\)|xmm\d+|mm\d|"
+                                 r"-?[0-9][0-9a-f]*h?)", m.group(1).lower()):
             continue
         if m.group(2) and re.match(r"\[\s*[er][sb]p\b", m.group(2)):
             continue                                    # a frame variable: _x$[esp+8], the bytes have its offset
-        if mem:
-            mem_sym = True                              # a global, constant, import or jump table
+        if is_mem:
+            mem = m.group(1)
         else:
-            imm_sym = True                              # a bare symbol as an immediate (`push __ehhandler$f`)
-    return (ins[0].mnemonic, ins[0].op_str, imm_sym, mem_sym)
+            imm = m.group(1)
+    return imm, mem
 
 
 def _split_ops(ops):
@@ -529,7 +552,8 @@ def regdiff(ours, orig):
 # bdiff: the byte-faithful score. Both sides are capstone text (the original's orig.s; ours decoded from the
 # listing's code bytes), so displacements, immediates, operand order and operand sizes compare exactly; masked:
 # relocated fields (by the listing's symbols on our side, by image-address range on both), call and jump targets,
-# alignment padding.
+# alignment padding. A relocated data field's addend is not masked away: `mov edx, [g+0x84]` against `[g+0x88]` is
+# another field of g (_addend_diffs: the original's address minus our addend is one number per symbol of ours).
 ADDR_LO, ADDR_HI = 0x00400000, 0x04000000       # image addresses for a function below 0x04000000; else see _addr_range
 
 
@@ -678,11 +702,115 @@ def bdiff(ours, orig):
     return _bparts(ours, orig)["n"]
 
 
-def _bparts(ours, orig):
+def _bfields(d):
+    """(immediate, displacement) of a decoded instruction as capstone prints them, None each: the numbers bkeys
+    masks where they are addresses. A call's or jump's own target is no immediate here."""
+    mn, ops = d[0], d[1]
+    if mn in ("rep", "repe", "repne", "repz", "repnz", "lock") and ops:
+        mn, _, ops = ops.partition(" ")
+    imm = disp = None
+    for o in _split_ops(ops):
+        o = o.strip()
+        m = re.match(r"(?:\w+ ptr )?(?:[cdefgs]s:)?\[(.*)\]$", o)
+        if m:
+            disp = 0
+            for sign, t in re.findall(r"([+-]?)\s*([^+-]+)", m.group(1)):
+                t = t.strip()
+                if re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", t):
+                    disp = (disp + (-_num(t) if sign == "-" else _num(t))) & 0xffffffff
+        elif re.fullmatch(r"-?(?:0x[0-9a-f]+|\d+)", o) and not mn.startswith(("j", "call", "loop")):
+            imm = _num(o)
+    return imm, disp
+
+
+def _addend_diffs(ours, orig, a, b, amap, ka, kb):
+    """The relocated data fields of ours that read another offset of their symbol than the original's field does:
+    [(symbol, our address, the original's address, our addend, the original's addend or None, exchanged)].
+
+    Our side has symbol + addend per relocated field (the listing's text or the object's relocation names the symbol,
+    the field's bytes are the addend); the original's field is an absolute address (or, a listing or object too, an
+    addend, with its own symbol where known). Over the aligned pairs whose keys are equal (so the field is masked as
+    an address on both sides), the original's number minus our addend is the symbol's address: one number per symbol
+    of ours over the function. The pairs that disagree with their symbol's most frequent number (ties: the first
+    seen) are returned. x86 only, where our side knows its relocations (`relocs`) and the symbol's name (`symat`);
+    call and jump targets are not looked at; a symbol with one field cannot disagree. Not done: x64 (rip-relative
+    fields), a side without relocation names on our side (two orig.s listings).
+
+    The original's addend in a row is measured from that most frequent number. With no majority (each number once)
+    and the original's addends a rearrangement of ours under one base, every field that differs is returned with
+    that base's addend and exchanged True (two loads of one global the other way round)."""
+    sym = getattr(ours, "symat", None)
+    if X64 or not sym or not getattr(ours, "relocs", False) or getattr(orig, "decoded", None) is None or \
+            not getattr(orig, "addrs", None):
+        return []
+    da, db = dict(zip(ours.addrs, ours.decoded)), dict(zip(orig.addrs, orig.decoded))
+    osym = getattr(orig, "symat", None) or {}
+    seen = {}                                           # our symbol -> [(base, our va, original va, addend, number)]
+    for i in sorted(amap):
+        j = amap[i]
+        va, vb = ka.get(i), kb.get(j)
+        names = sym.get(va)
+        if not names or a[i] != b[j] or va not in da or vb not in db:
+            continue
+        fa, fb, nb = _bfields(da[va]), _bfields(db[vb]), osym.get(vb) or (None, None)
+        for q in (0, 1):
+            if names[q] is not None and fa[q] is not None and fb[q] is not None:
+                seen.setdefault(names[q], []).append(((nb[q], (fb[q] - fa[q]) & 0xffffffff), va, vb, fa[q], fb[q]))
+
+    def signed(v):
+        return v - (1 << 32) if v & 0x80000000 else v
+    out = []
+    for name, rows in seen.items():
+        count = {}
+        for r in rows:
+            count[r[0]] = count.get(r[0], 0) + 1
+        if len(count) < 2:
+            continue
+        top = max(count.values())
+        base = next(r[0] for r in rows if count[r[0]] == top)
+        if top == 1 and len({r[0][0] for r in rows}) == 1:
+            d, rem = divmod(sum(r[4] for r in rows) - sum(signed(r[3]) for r in rows), len(rows))
+            if not rem and sorted(signed((r[4] - d) & 0xffffffff) for r in rows) == sorted(signed(r[3]) for r in rows):
+                out += [(name, r[1], r[2], signed(r[3]), signed((r[4] - d) & 0xffffffff), True) for r in rows
+                        if (r[4] - d - r[3]) & 0xffffffff]
+                continue
+        for r in rows:
+            if r[0] != base:
+                out.append((name, r[1], r[2], signed(r[3]),
+                            signed((r[4] - base[1]) & 0xffffffff) if r[0][0] == base[0] else None, False))
+    return sorted(out, key=lambda r: r[1])
+
+
+def addend_diffs(ours, orig):
+    """_addend_diffs of two listings (ours: a listing_instrs result or an object's; orig: orig_instrs or the same)."""
+    why = []
+    _bparts(ours, orig, why)
+    return why
+
+
+def addend_text(rows, limit=4):
+    """One clause per symbol of addend_diffs' rows: `?g@@3UG@@A +132/+136 against the original's +136/+132
+    (exchanged) at 0xd/0x15`."""
+    by = {}
+    for r in rows:
+        by.setdefault(r[0], []).append(r)
+    out = []
+    for name, rs in list(by.items())[:limit]:
+        out.append("%s %s against the original's %s%s at %s" % (
+            name, "/".join("%+d" % r[3] for r in rs),
+            "/".join("%+d" % r[4] if r[4] is not None else "another symbol" for r in rs),
+            " (exchanged)" if rs[0][5] else "", "/".join("%#x" % r[1] for r in rs)))
+    if len(by) > limit:
+        out.append("%d more symbol(s)" % (len(by) - limit))
+    return out
+
+
+def _bparts(ours, orig, why=None):
     """bdiff and its parts: n (the score), fields (aligned pairs differing in a field), jumps (aligned jumps to
     another target), shifts (changes of the byte offset between aligned pairs: where the code moves), moved
-    (aligned pairs at another byte offset than the original's). n = unmatched + fields + jumps + shifts; moved
-    is not part of n."""
+    (aligned pairs at another byte offset than the original's), addends (aligned pairs whose relocated field reads
+    another offset of the same symbol than the original's: _addend_diffs; they are among fields; `why`, a list, gets
+    its rows). n = unmatched + fields + jumps + shifts; moved is not part of n."""
     va0 = getattr(orig, "va0", None)
     rng = address_range(ours, va0)
     a, at_a, tg_a = _bside(ours, va0, rng)
@@ -691,12 +819,11 @@ def _bparts(ours, orig):
     sm = seqmatch.SequenceMatcher(None, sa, sb, autojunk=False)
     blocks = [m for m in sm.get_matching_blocks() if m.size]
     if not blocks:
-        return dict(n=len(a) + len(b), fields=0, jumps=0, shifts=0, moved=0)
+        return dict(n=len(a) + len(b), fields=0, jumps=0, shifts=0, moved=0, addends=0)
     last = blocks[-1]
     matched = sum(m.size for m in blocks)
     n = (last.a + last.size - matched) + (len(b) - matched)   # our lines past the last match (EH funclets) do not count
     amap = {m.a + k: m.b + k for m in blocks for k in range(m.size)}
-    fields = sum(1 for i, j in amap.items() if a[i] != b[j])
     bmatched = set(amap.values())
     jumps = 0
     for i, j in amap.items():
@@ -713,7 +840,12 @@ def _bparts(ours, orig):
             shifts += prev is not None and dlt != prev
             moved += dlt != 0
             prev = dlt
-    return dict(n=n + fields + jumps + shifts, fields=fields, jumps=jumps, shifts=shifts, moved=moved)
+    rows = _addend_diffs(ours, orig, a, b, amap, ka, kb)
+    if why is not None:
+        why[:] = rows
+    addends = len({r[1] for r in rows})                 # (pairs with equal keys: none is among the differing ones)
+    fields = sum(1 for i, j in amap.items() if a[i] != b[j]) + addends
+    return dict(n=n + fields + jumps + shifts, fields=fields, jumps=jumps, shifts=shifts, moved=moved, addends=addends)
 
 
 # rdiff: bdiff's keys with register allocation and scheduling factored out. The registers of the general families
