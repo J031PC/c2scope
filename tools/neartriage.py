@@ -490,10 +490,23 @@ def _base_def(S, i, fr):
     return None
 
 
+def _disp_counts(S):
+    """How often each displacement is read or written through a pointer on side S (frame slots apart), kept on S."""
+    c = getattr(S, "_dispc", None)
+    if c is None:
+        c = collections.Counter(_dnum(o.disp) for x in S if x.mn != "lea" for o in x.ops
+                                if o.kind == "m" and o.regs and not is_frame(o, S.frame_reg))
+        try:
+            S._dispc = c
+        except Exception:
+            pass
+    return c
+
+
 def member_real(m, A, B, pos, shifts, recur):
     """False for a `member` site that another finding explains: a pointer moved by another constant before it on one
     side (a biased pointer: `lea r, [x+K]` / `add r, K`), a displacement difference equal to a reported bias, a `lea`
-    (address arithmetic, not an access), the other side's displacement read within 16 instructions on both sides (the same
+    (address arithmetic, not an access), both displacements read as often on either side over the whole function (the same
     fields in another order). What is left must recur with the same displacement pair, or stand in a place that pairs in place
     (the instructions before and after it are each other's pair)."""
     i, j = m["i"], m["j"]
@@ -507,9 +520,11 @@ def member_real(m, A, B, pos, shifts, recur):
     fa, fb = _base_def(A, i, A.frame_reg), _base_def(B, j, B.frame_reg)
     if fa != fb and ((fa and fa[0] == "move") or (fb and fb[0] == "move")):
         return False
-    near = lambda S, q, d, fr: any(_dnum(o.disp) == d for x in S[max(0, q - 16):q + 17] if x is not S[q]
-                                   for o in x.ops if o.kind == "m" and o.regs and not is_frame(o, fr))
-    if near(B, j, da, B.frame_reg) and near(A, i, db, A.frame_reg):
+    # the same fields read in another order: each of the two displacements is read through a pointer as often in
+    # the original as in the draft, over the whole function. A wrong field is an offset one side never reads, or
+    # reads another number of times
+    ca, cb = _disp_counts(A), _disp_counts(B)
+    if ca[da] == cb[da] and ca[db] == cb[db]:
         return False
     in_place = (i == 0 or pos.get(i - 1) == j - 1) and (i + 1 >= len(A) or pos.get(i + 1) == j + 1)
     return recur[(da, db)] > 1 or in_place
@@ -1023,9 +1038,17 @@ def classify(A, B):
                     ": --by-case compares a switch case by case" if any(is_table_jump(S) for S in (A, B)) else ""))
         res["components"] = {"structure": unmatched}
         return res
+    # every biased pointer counts; the lines name at most three, those with the most displacement sites, and none
+    # with one site alone when another has several (one displacement that differs is a weak sign of a bias)
+    biased = sorted(biased, key=lambda t: -t[0])
+    named = [t for t in biased if t[0] >= 2 or biased[0][0] < 2][:3]
     for n, text in biased:
         comp["values"] += n
-        det["values"].append(text)
+    for n, text in named:
+        det["values"].append("%s [%d displacement site(s)]" % (text, n))
+    if len(biased) > len(named):
+        det["values"].append("%d more biased-pointer candidate(s) with fewer sites (%s) not listed" % (
+            len(biased) - len(named), ", ".join(str(t[0]) for t in biased if t not in named)))
     bias_n = comp["values"]
     # where the code around a jump target lies: the number of aligned pairs in front of it. The same count on both
     # sides is the same place, whatever instruction comes first there (issued first in its block, or moved across)
@@ -1683,6 +1706,60 @@ def read_orig(path=None, image=None, va=None, size=None, func=None, cold=()):
     return read_draft(path, func)[0]
 
 
+def cut_tables(lst):
+    """A linear disassembly whose jump tables tsweep could not take out (their addresses are not the rows': the offset
+    form `+0xOFF`, or a table jump whose field is not relocated) still has the tables' bytes decoded as instructions
+    (`add byte ptr [eax], al`, `xchg`, `out`): every count and region would read them. Cut here by position: cl puts a
+    function's tables behind its code, 4-aligned, after an instruction nothing falls through; the table is the last
+    such place that leaves room for the entries the bounds check lets through (to the end when there is no check).
+    Returns the note, or None when nothing was cut. Rows behind the entries (a byte index table, fill) go too unless a
+    jump of the function lands there (a cold part)."""
+    import jumptables
+    addrs = getattr(lst, "addrs", None)
+    if X64 or not addrs or len(addrs) != len(lst) or getattr(lst, "listing", False) or getattr(lst, "relocs", False) \
+            or getattr(lst, "jt", None) or getattr(lst, "dropped", None):
+        return None
+    rows = [(v,) + tuple(x) for v, x in zip(addrs, lst)]
+    us = [u for u in jumptables.uses(rows, False) if u.jt is not None]
+    if not us:
+        return None
+    lo, hi = addrs[0], addrs[-1]
+    offs = lo < 0x1000 and any(u.jt > hi + 0x1000 for u in us)         # rows from 0, tables at image addresses
+    us = [u for u in us if offs or u.jt < 0x1000 and not lo <= u.jt <= hi]  # or a field no relocation filled in
+    if not us:
+        return None                             # the tables lie at the rows' own addresses (tsweep read them), or
+        #                                         the jump goes through a table of another place (function pointers)
+    last = max(u.row for u in us)
+    need = 4 * max((u.n or 1) for u in us)
+    tg = set()
+    for v, mn, ops in rows:
+        t = jumptables.number(ops.lstrip("+")) if jumptables.is_jump(mn) else None
+        if t is not None:
+            tg.add(t)
+    end = addrs[-1] + 1
+    cand = [k for k in range(last + 1, len(rows)) if addrs[k] % 4 == addrs[0] % 4 and
+            (jumptables.ends(rows[k - 1][1]) or jumptables.is_fill(*rows[k - 1][1:])) and end - addrs[k] >= need
+            and addrs[k] not in tg]
+    if not cand:
+        return None
+    k0 = cand[-1]
+    stop = next((k for k in range(k0 + 1, len(rows)) if addrs[k] in tg and addrs[k] >= addrs[k0] + need), len(rows))
+    keep = list(range(k0)) + list(range(stop, len(rows)))
+    while keep and keep[-1] < k0 and jumptables.is_fill(*rows[keep[-1]][1:]) and keep[-1] + 1 == k0:
+        k0 -= 1
+        keep.remove(k0)
+    n = len(rows) - len(keep)
+    dec = getattr(lst, "decoded", None)
+    lst[:] = [lst[k] for k in keep]
+    lst.addrs = [addrs[k] for k in keep]
+    if dec is not None and len(dec) == len(rows):
+        lst.decoded = [dec[k] for k in keep]
+    lst.dropped = ("%d row(s) from %#x on are read as the function's jump table(s), not as instructions (placed by "
+                   "position: the table's address in the `jmp` is not one of the listing's; `#table ADDR T1 T2 ..` "
+                   "lines say it exactly)" % (n, addrs[k0]))
+    return lst.dropped
+
+
 PROC = re.compile(r"^(\S+)[ \t]+PROC\b", re.M)
 
 
@@ -1928,7 +2005,9 @@ def read_draft(path, func=None, va=None, osize=None, strict=False):
                     r"(?!\$L|SHORT\b)[?@_A-Za-z$]", lst[k][1]):
                 lst.decoded[k] = ("jmp", "0xffffff0") + tuple(d[2:])
         return lst, f
-    return tsweep._orig_instrs(path), func
+    lst = tsweep._orig_instrs(path)
+    cut_tables(lst)
+    return lst, func
 
 
 INT_FLAGS = {"cmp", "test", "sub", "add", "and", "or", "xor", "dec", "inc", "neg", "sbb", "adc", "shl", "shr", "sar"}
@@ -2099,6 +2178,42 @@ def regions(A, B, min_lines=3, cut="all", every=1):
         sm = difflib.SequenceMatcher(None, [ma[i] for i in xa], [mb[j] for j in xb], autojunk=False)
         for blk in sm.get_matching_blocks():
             pairs += [(xa[blk.a + k], xb[blk.b + k]) for k in range(blk.size)]
+    # across the regions' borders: what stayed unpaired on both sides between two consecutive pairs is aligned once
+    # more, whatever region it fell into (a region end one side has and the other lacks puts the same code into region
+    # K here and K-1 there; two regions the pairing left without a partner that are one code). Taken when it pairs
+    # 4 instructions more than the gap had paired (a lone pair inside a gap is realigned with it)
+    pairs.sort()
+    repaired, mono, lastj = 0, [], -1
+    for i, j in pairs:                          # (in order on both sides: the gaps are then well defined)
+        if j > lastj:
+            mono.append((i, j))
+            lastj = j
+    if len(mono) == len(pairs) and pairs:
+        ps = set(pairs)                         # the gaps lie between runs of 3 or more pairs in a row; a lone pair
+        solid = [p_ for p_ in pairs if sum(     # inside a gap (one instruction that happened to match) is realigned
+            (p_[0] + t, p_[1] + t) in ps for t in (-2, -1, 1, 2)) >= 2 and (
+                ((p_[0] - 1, p_[1] - 1) in ps) or ((p_[0] + 1, p_[1] + 1) in ps))]
+        out_, pi_, pj_, k_ = [], -1, -1, 0
+        for i, j in solid + [(len(A), len(B))]:
+            ga, gb = list(range(pi_ + 1, i)), list(range(pj_ + 1, j))
+            old = []
+            while k_ < len(pairs) and pairs[k_] < (i, j):
+                if pairs[k_][0] > pi_:
+                    old.append(pairs[k_])
+                k_ += 1
+            old = [p_ for p_ in old if pi_ < p_[0] < i]
+            got = old
+            if ga and gb and (len(old) < min(len(ga), len(gb))):
+                sm = difflib.SequenceMatcher(None, [ma[x] for x in ga], [mb[y] for y in gb], autojunk=False)
+                new = [(ga[blk.a + k], gb[blk.b + k]) for blk in sm.get_matching_blocks() for k in range(blk.size)]
+                if len(new) >= len(old) + 4:
+                    got = new
+                    repaired += len(new) - len(old)
+            out_ += got
+            if i < len(A):
+                out_.append((i, j))
+            pi_, pj_ = i, j
+        pairs = sorted(out_)
     pa, pb = {i for i, _ in pairs}, {j for _, j in pairs}
     miss = [i for i in range(len(A)) if i not in pa]
     extra = [j for j in range(len(B)) if j not in pb]
@@ -2131,7 +2246,7 @@ def regions(A, B, min_lines=3, cut="all", every=1):
                 out.append([k])
         return [r_ for r_ in out if len(r_) >= 8]
     ra_, rb_ = runs_of(miss), runs_of(extra)
-    moved, used = [], set()
+    moved, used, within = [], set(), []
     for rd in rb_:
         cd_ = collections.Counter(mb[j] for j in rd)
         best = None
@@ -2151,6 +2266,9 @@ def regions(A, B, min_lines=3, cut="all", every=1):
         if best:
             used |= set(best[1])
             oi = [i for q in best[1] for i in ra_[q]]
+            if sorted({reg_of[i] for i in oi}) == [breg[rd[0]]]:
+                within.append(breg[rd[0]])      # the same code in another order inside one region: not a move
+                continue                        # between regions (its lines are that region's own differences)
             moved.append(dict(draft_region=breg[rd[0]], draft_at=where(B, rd[0]), draft_n=len(rd),
                               orig_regions=sorted({reg_of[i] for i in oi}), orig_at=where(A, oi[0]), orig_n=len(oi),
                               common=round(best[0], 2), _a=oi, _b=list(rd),
@@ -2213,7 +2331,7 @@ def regions(A, B, min_lines=3, cut="all", every=1):
         i0 = min(h[0][0], len(A) - 1)
         out.append(dict(region=reg_of[i0] if reg_of else 0, orig_at=where(A, i0), lines=lines,
                         missing=sum(1 for m in h if m[1] == 0), extra=sum(1 for m in h if m[1] == 1)))
-    return dict(rows=rows, hunks=out, n=nreg, same=nreg - len(rows), paired=len(pairs), missing=len(miss),
+    return dict(rows=rows, hunks=out, n=nreg, same=nreg - len(rows), paired=len(pairs), missing=len(miss), repaired=repaired, within=within,
                 extra=len(extra), sizes=[len(A), len(B)], reg_of=reg_of, breg=breg, pairs=pairs, unpaired=unpaired, swaps=swaps,
                 in_place=len(pairs), in_place_of=len(A), in_place_share=round(len(pairs) / len(A), 4) if len(A) else 1.0,
                 moved=[{k: v for k, v in m_.items() if k[0] != "_"} for m_ in moved],
@@ -2318,6 +2436,12 @@ def show_regions(r, top=30, min_lines=3):
               "here. They are the operand-order class, not structure: `addrwhy.py SRC --func F --asm-vs ORIG.s`, "
               "c2force `swap`" % (len(sw), sw[0][2], sw[0][3], sw[0][0], sw[0][1], ", .." if len(sw) > 1 else ""))
     span = lambda v: "%d" % v[0] if len(v) == 1 else "%d-%d" % (v[0], v[-1])
+    if r.get("repaired"):
+        print("  %d of the paired instructions were paired across a region border (the same code in region K of one "
+              "side and K-1 or K+1 of the other, or in two regions the pairing left without a partner)" % r["repaired"])
+    if r.get("within"):
+        print("  region(s) %s: a block of the region stands at another place inside the same region (its lines are "
+              "listed with the region, not as `moved:`)" % ", ".join(str(q) for q in sorted(set(r["within"]))))
     for m in r.get("moved", []):
         print(("  moved: draft region %d (%d instructions only in the draft, at %s) = original region%s %s (%d only in "
                "the original, from %s; %d%% of the masked instructions in common). The same code at another place: "
@@ -2368,7 +2492,7 @@ def first_tag(d):
     return ("counts: " if d.startswith(("opcode counts", "operations that read a frame slot")) or
             " more store(s) to frame slots" in d else
             "values: " if " reads memory through a pointer " in d else
-            "counts: " if d.startswith("multiplies: ") else
+            "counts: " if d.startswith(("multiplies: ", "byte stores, ")) else
             "" if d.startswith(("case bodies in another order:", "switch: ")) else "frame: ") + d
 
 
@@ -2418,6 +2542,15 @@ def count_lines(fa, fb):
                    "one use; the other side has them in registers (scalars or locals it could enregister)")
     ml = member_line(fa, fb)
     out += [ml] if ml else []
+    sa, sb = fa.get("bstore") or {}, fb.get("bstore") or {}
+    if any(sa.get(k_, 0) != sb.get(k_, 0) for k_ in ("imm", "reg", "setcc")):
+        out.append("byte stores, original vs draft: of an immediate %d vs %d, of a register %d vs %d, of a setcc "
+                   "result %d vs %d. `*p = a && b;` builds the value in a register and stores it once (setcc for one "
+                   "comparison; for two conditions `mov r, 1` on one path and `xor r, r` on the other, then "
+                   "`mov [p], r8`); `if (a && b) *p = 1; else *p = 0;` stores an immediate on each path. One "
+                   "comparison alone (`if (c > d) *p = 1; else *p = 0;`) is a setcc store either way (compiled: cl "
+                   "14.00 /O2)" % (sa.get("imm", 0), sb.get("imm", 0), sa.get("reg", 0), sb.get("reg", 0),
+                                   sa.get("setcc", 0), sb.get("setcc", 0)))
     ds, dl = fb["stores"] - fa["stores"], fb["loads"] - fa["loads"]
     if abs(ds) >= 3 and 10 * abs(ds) >= max(fa["stores"], fb["stores"]) and (ds > 0) == (dl >= 0) or \
             abs(dl) >= 3 and 10 * abs(dl) >= max(fa["loads"], fb["loads"]) and (dl > 0) == (ds >= 0):
@@ -2430,18 +2563,41 @@ def count_lines(fa, fb):
     return out
 
 
+# a memory operand at a fixed address (a float constant's: `[__real@3f800000]`, `[0x13f26dc]`), no register in it
+CONST_OPERAND = re.compile(r"\[\s*(?!(?:e[a-ds][xip]|e[sd]i|r[a-ds]x|r[sd]i|r[sb]p|r\d+)\b)[\w@?$]+(?:\s*[+-]\s*(?:0x[0-9a-f]+|\d+))?\s*\]")
+PREFIXES = ("rep", "repe", "repne", "repz", "repnz", "lock")
+
+
 def frame_facts(lst):
     """What a listing says about its function's frame: gs (a /GS cookie), eh (an EH registration through fs:[0]),
     align (N of `and esp, -N` in the prologue, 0 without), frame (sub esp, N), taken / sites (distinct local slots whose
     address is taken with lea, and the lea instructions that do it; x86, None when the depth walk fails)."""
-    f = dict(gs=False, eh=False, align=0, frame=None, taken=None, sites=0, x87=0, sse=0, sse2=0, x87ops=0, sseops=0,
+    f = dict(gs=False, eh=False, align=0, frame=None, taken=None, sites=0, x87=0, sse=0, sse2=0, x87ops=0, sseops=0, mulc=0, bstore=collections.Counter(),
              mn=collections.Counter(), memsrc=collections.Counter(), member=collections.Counter(), stores=0, loads=0)
     try:
         ct = tsweep.cs_text(lst)
     except Exception:
         return f
+    dec = getattr(lst, "decoded", None)
+    dec = dec if dec is not None and len(dec) == len(ct) else None
+    kreg = set()
+    setreg = None
     for k, ((mn, ops), raw) in enumerate(zip(ct, lst)):
+        if dec and dec[k][0] == "db" or mn.lower() in ("db", "dd", "dw", ".byte"):
+            continue                            # data inside the procedure (a jump table's entries): no instruction
+        if mn in PREFIXES and ops:              # `rep movsd ..` is one mnemonic however the input splits it (an
+            w = ops.split(None, 1)              # orig.s line gives `rep` + `movsd ..`, an object `rep movsd`)
+            mn, ops = mn + " " + w[0], w[1] if len(w) > 1 else ""
         f["mn"][mn] += 1
+        if mn.startswith("set") and len(mn) <= 5:   # setcc: its result stored as a byte (to memory, or r8 then stored)
+            setreg = None if "[" in ops else (ops.strip(), k)
+            f["bstore"]["setcc"] += "[" in ops
+        elif mn == "mov" and ops.startswith("byte ptr ["):
+            src_ = ops.rsplit(", ", 1)[-1]
+            kind_ = "imm" if re.fullmatch(r"-?(?:0x[0-9a-f]+|\d+)", src_) else "reg"
+            if kind_ == "reg" and setreg and setreg[0] == src_ and k - setreg[1] <= 6:
+                kind_, setreg = "setcc", None
+            f["bstore"][kind_] += 1
         if not FRAME_MOVE.match(mn) and mn not in ("lea", "push", "pop") and "," in ops and \
                 FRAME_SLOT.search(ops.split(", ", 1)[1]):
             f["memsrc"][mn] += 1                # an operation that reads a frame slot as its operand (a folded load)
@@ -2459,6 +2615,16 @@ def frame_facts(lst):
             f["sse"] += 1
             f["sse2"] += mn.endswith("sd") or "sd2" in mn
             f["sseops"] += bool(re.match(r"(add|sub|mul|div|sqrt)s[sd]$", mn))
+            o2 = ops.split(", ", 1)[-1]
+            f["mulc"] += bool(mn in ("mulss", "mulsd") and (CONST_OPERAND.search(o2) or o2 in kreg))
+        if "xmm" in ops:                        # which xmm registers hold a constant loaded from a fixed address
+            o = ops.split(", ", 1)
+            if mn in ("movss", "movsd") and len(o) == 2 and CONST_OPERAND.search(o[1]):
+                kreg.add(o[0])
+            elif not mn.startswith(("comis", "ucomis")):
+                kreg.discard(o[0])
+        if mn == "call" or mn.startswith("j") or mn.startswith("ret"):
+            kreg.clear()                        # (per straight run: no flow analysis)
         text = ops + " " + " ".join(str(x) for x in raw if isinstance(x, str))
         if "security_check_cookie" in text or "security_cookie" in text or mn == "xor" and (
                 re.fullmatch(r"[er]ax, [er]sp", ops) or k < 16 and ops == "eax, ebp"):
@@ -2523,9 +2689,9 @@ def frame_lines(fa, fb):
     if out:
         out[-1] += ". Fix this first: every later class is measured through it"
     out += [fl] if fl and "/arch" not in fl else []
-    ma, mb = (f["mn"]["mulss"] + f["mn"]["mulsd"] for f in (fa, fb))
+    ma, mb = (f.get("mulc", 0) for f in (fa, fb))       # multiplies by a constant only: the others say nothing here
     if fa["sse"] and fb["sse"] and ma != mb:
-        out.append("multiplies: %d mulss / mulsd in the original, %d in the draft. Under /fp:fast two float constants "
+        out.append("multiplies: %d mulss / mulsd by a constant in the original, %d in the draft. Under /fp:fast two float constants "
                    "in one expression fold into one multiply (`x * (1/255.f) * 2.0f` is one mulss by 2/255); one "
                    "statement per step (`t = x * (1/255.f); t = t * 2.0f;`) keeps two. %s (docs/c2/x87.md 13 rule 5; "
                    "a multiply by zero never folds: rule 4)" % (
@@ -2619,6 +2785,20 @@ def addend_values(res, orig_lst, draft_lst):
     except Exception:
         rows = []
     res["addends"] = rows
+    # one symbol's fields that read the same offsets on both sides, only at other places (the loads in another order):
+    # no wrong member, so no `values` line; a symbol counts when one side reads an offset the other reads another
+    # number of times
+    by = collections.defaultdict(list)
+    for r in rows:
+        by[r[0]].append(r)
+    order_only = {n for n, rs in by.items() if all(r[4] is not None for r in rs) and
+                  collections.Counter(r[3] for r in rs) == collections.Counter(r[4] for r in rs)}
+    if order_only:
+        res["addends_order_only"] = sorted(order_only)
+        rows = [r for r in rows if r[0] not in order_only]
+        res.setdefault("notes", []).append(
+            "%d symbol(s) whose fields are read at the same offsets on both sides, at other places (the loads in "
+            "another order; no wrong member): %s" % (len(order_only), ", ".join(sorted(order_only)[:4])))
     if not rows or res["class"] == "structure":
         return
     n = len({r[1] for r in rows})
@@ -3251,7 +3431,9 @@ def main(argv=None):
                                      "without a /FAsc compile or a script of your own (neartriage.md 1.3)")
         ap.add_argument("obj", help="an object, or a source file (.c .cpp .cc .cxx): compiled first with the flags "
                         "after `--` (`listing SNIPPET.cpp --func F --c2 BUILD -- /O2 /arch:SSE`: try a shape)")
-        ap.add_argument("--func", help="decorated name or a part of one (default: the largest function)")
+        ap.add_argument("--func", help="decorated name or a part of one (default: the largest function); `all`, or "
+                        "a regular expression (one with | * ^ ( [ or a backslash in it; `?` of a decorated name is "
+                        "written `\\?`): every function it matches, each under a `; NAME` line")
         ap.add_argument("-o", help="write to this file instead of stdout")
         flags = flag_args if flags else []          # (what followed `--`, taken out above)
         a = ap.parse_args(argv[1:])
@@ -3272,6 +3454,28 @@ def main(argv=None):
                     " ".join(flags or ["/O2"])))
                 return 2
             a.obj = obj
+        multi = a.func == "all" or bool(a.func and re.search(r"[|*^(\[\\]", a.func))
+        if multi:                               # several functions of one compile, each under a `; NAME` header
+            import coff
+            try:
+                pat = re.compile("" if a.func == "all" else a.func)
+            except re.error as e:
+                ap.error("--func %s: not a regular expression (%s)" % (a.func, e))
+            names = [f[0] for f in coff.Object(a.obj).functions if pat.search(f[0])]
+            if not names:
+                sys.stderr.write("neartriage listing: no function of %s matches %s\n" % (a.obj, a.func))
+                return 2
+            parts = []
+            for n_ in names:
+                ls_, nm_ = obj_listing(a.obj, n_)
+                parts.append("; %s\n" % nm_ + "".join(x + "\n" for x in ls_))
+            text = "\n".join(parts)
+            if a.o:
+                open(a.o, "w").write(text)
+                sys.stderr.write("neartriage: %d function(s) -> %s\n" % (len(names), a.o))
+            else:
+                sys.stdout.write(text)
+            return 0
         lines, name = obj_listing(a.obj, a.func)
         text = "".join(x + "\n" for x in lines)
         if a.o:
@@ -3283,8 +3487,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(usage=__doc__.split("\n\n")[1][len("usage: "):],
                                  description="docs/c2/neartriage.md; batch / perturb: `neartriage.py batch --help`")
     ap.add_argument("files", nargs="+", help="ORIG DRAFT, or DRAFT with --image")
-    ap.add_argument("--image", help="the original's image: with --va and --size in place of ORIG; next to ORIG with "
-                    "--by-case, to read the jump tables from")
+    ap.add_argument("--image", help="the original's image: with --va and --size in place of ORIG; next to ORIG (any mode: "
+                    "the verdict, --regions, --region, --by-case) to read the jump tables and constants from")
     ap.add_argument("--cold", help="VA:SIZE[,VA:SIZE ..] of the function's cold parts, with --va and --size")
     ap.add_argument("--by-case", action="store_true", help="one row per switch case, paired by the case values")
     ap.add_argument("--regions", action="store_true",
@@ -3313,8 +3517,8 @@ def main(argv=None):
     else:
         if len(a.files) != 2:
             ap.error("give ORIG DRAFT")
-        if a.image and not a.by_case or a.cold:
-            ap.error("--image and --cold go with one DRAFT, --va and --size (--image also with --by-case)")
+        if a.cold:
+            ap.error("--cold goes with --image, one DRAFT, --va and --size")
         orig_path, draft = a.files
         orig = read_orig(orig_path, func=a.func)
     try:
@@ -3389,7 +3593,7 @@ def main(argv=None):
             r["in_place_share"] = share
         except Exception as e:
             r["notes"].append("the case-order / in-place check failed (%s)" % e)
-    if a.image and not X64 and r["class"] != "match":
+    if a.image and a.va and a.size and not X64 and r["class"] != "match":
         import rettype                          # what the original's callers do with eax against the draft's declaration
         h = rettype.hint(a.image, int(a.va, 16), int(a.size, 0), f)
         r["notes"] += [h] if h else []

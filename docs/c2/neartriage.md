@@ -135,6 +135,9 @@ symbol each relocation names in place of the relocated field: `call ?use@@YAXABU
 jump tables behind the code and the fill before them are left out, and only the hot part of a split function is
 printed. Every tool that takes a draft listing takes the object directly; this is for reading the draft beside the
 original, for diffing, and for scripts that want names. Without `--func`: the object's largest function.
+`--func all`, or a regular expression (a `--func` with `|`, `*`, `^`, `(`, `[` or a backslash in it; the `?` of a
+decorated name is written `\?`), prints every function it matches, each under a `; NAME` line: several shapes of
+one compile in one run (`--func 'shape_a|shape_b'`).
 
 A source file in place of the object is compiled first, with the flags after `--`: the way to try a shape (what does
 cl make of this expression with these flags?) in one command:
@@ -291,6 +294,29 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
 - `--region K` with `--image EXE --va VA --size N` (x86): a float instruction of the original that reads a constant
   at an absolute address gets its value after the line, 4 bytes as a float and 8 as a double by the operand's size
   (`mulss xmm0, dword ptr [A]   ; [0x13f26dc] = 0.00392156886f`).
+- `counts:` reads instructions only, on every input: a prefix and its instruction are one mnemonic (`rep movsd`,
+  `lock inc`) however the input splits them; a data row of the draft (a table entry in a /FAsc listing) is none; a
+  jump table's bytes decoded as instructions (`add byte ptr [eax], al`, `xchg`, `out`) are cut. Where the table's
+  address is not one of the listing's (the offset form `+0xOFF`, a field no relocation filled in) it is placed by
+  position: the last 4-aligned place after an instruction nothing falls through that leaves room for the entries
+  the bounds check lets through; the note says `N row(s) from X on are read as the function's jump table(s)`.
+  `#table` lines say it exactly.
+- `counts: byte stores, original vs draft: of an immediate 0 vs 4, of a register 3 vs 0, of a setcc result 1 vs 1`
+  (when the kinds differ): `mov byte ptr [m], imm`, `mov byte ptr [m], r8`, and a `setcc` to memory or to a
+  register stored within the next instructions. Compiled (cl 14.00 /O2): `*p = a && b;` builds the value in a
+  register (`mov r, 1` on one path, `xor r, r` on the other) and stores it once; `if (a && b) *p = 1; else *p = 0;`
+  stores an immediate on each path; one comparison alone is a setcc store in both spellings.
+- `counts: multiplies:` counts `mulss` / `mulsd` by a constant only: a memory operand at a fixed address
+  (`[__real@..]`, `[0x13f26dc]`) or an xmm register loaded from one in the same straight run.
+- `biased pointer` lines: at most three, those with the most displacement sites (`[N displacement site(s)]`), and
+  none with one site when another has two or more; the others are one `N more biased-pointer candidate(s)` line.
+- The headline's `--image EXE` may stand next to ORIG in every mode (the verdict, `--regions`, `--region K`,
+  `--by-case`): the jump tables and float constants are read from it.
+- `--regions` pairs once more across the regions' borders: what stayed unpaired on both sides between two runs of
+  paired instructions is aligned again whatever region it fell into, and taken when it pairs 4 instructions more
+  (`N of the paired instructions were paired across a region border`). A region end one side lacks (a call the
+  draft does not make) no longer leaves its code `only in the original` in region K and `only in the draft` in
+  K+1. A block that stands elsewhere inside its own region is not a `moved:` line.
 - `--regions --region K` prints that region only: the function-wide `frame:` / `counts:` first lines come with the
   run without `--region`.
 - An object as the draft, without `--func`: with one function it is taken; with several, the one named after the
@@ -324,9 +350,11 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   wrong field in the source, so read it before any motion or register class. Not listed, since another finding
   explains them: a site whose pointer one side moved by another constant before it (`lea r, [x+K]`, `add r, K`: a
   biased pointer, also where the `biased pointer` line did not catch it), a difference equal to a reported bias, a
-  `lea`, each side's displacement read by the other side too within 16 instructions (the same fields in another
-  operand order: `[ebp+0x34]` against `[ebp+0x2c]` where both sides read 0x2c, 0x30 and 0x34), an exchanged
-  base / index. What is left must recur with the same displacement pair or stand where the instructions before and
+  `lea`, a pair whose two displacements are each read through a pointer as often in the original as in the draft
+  over the whole function (the same fields in another order: `[ebp+0x34]` against `[ebp+0x2c]` where both sides
+  read 0x2c, 0x30 and 0x34 once each; a wrong field is an offset one side never reads, or reads another number of
+  times), an exchanged base / index. The same for a symbol's relocated fields: when its rows read the same offsets
+  on both sides at other places, a `note:` names the symbol and nothing counts as `values`. What is left must recur with the same displacement pair or stand where the instructions before and
   after it are each other's pairs.
 - `the draft has N more store(s) to frame slots and M more load(s) from them`: moves (`mov`, `movss`, `movaps`,
   `fstp`, `fld` ..) to and from `[esp+..]` / `[ebp-..]`. A value stored and read back is an object on that side (a

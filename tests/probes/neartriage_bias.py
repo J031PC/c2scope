@@ -315,7 +315,7 @@ def neartriage_mul_fold_tests():
                         os.path.join(D, "mul_draft.s")], capture_output=True, text=True, cwd=HERE).stdout
     check("neartriage: more mulss in the original than in the draft: a `counts: multiplies` first line with the "
           "/fp:fast folding rule and which way to write it",
-          ("counts: multiplies: 4 mulss / mulsd in the original, 2 in the draft" in r,
+          ("counts: multiplies: 4 mulss / mulsd by a constant in the original, 2 in the draft" in r,
            "The original has more: write its steps as separate statements" in r, "x87.md 13 rule 5" in r),
           (True, True, True))
 
@@ -344,3 +344,70 @@ def neartriage_float_const_tests():
 
 
 neartriage_float_const_tests()
+
+
+def neartriage_round7_tests():
+    # tests/data/neartriage_tab: p.cpp (cl 14.00 /O2 /TP) and listings made from its object: sw.s (`neartriage.py
+    # listing`: tables left out, relocation names), lin.s (a linear disassembly at 0x401000 with the jump table's
+    # bytes decoded as instructions), lin_off.s (the same in the offset form `+0xOFF`), st_and.s / st_if.s
+    if X64 or ARCH:
+        return
+    import neartriage as NT
+    D = os.path.join(HERE, "tests", "data", "neartriage_tab")
+    nt = os.path.join(HERE, "tools", "neartriage.py")
+    run = lambda *a: subprocess.run([sys.executable, nt] + list(a), capture_output=True, text=True, cwd=HERE)
+    ff = {n: NT.frame_facts(NT.read_orig(os.path.join(D, n))) for n in ("sw.s", "lin.s", "lin_off.s")}
+    check("neartriage counts: a jump table decoded as instructions is cut on every input (addresses, the offset form "
+          "placed by position): the same opcode counts as the listing without the table",
+          (sum(ff["sw.s"]["mn"].values()), ff["lin.s"]["mn"] == ff["sw.s"]["mn"], ff["lin_off.s"]["mn"] == ff["sw.s"]["mn"]),
+          (81, True, True))
+    a_ = NT.frame_facts([("rep", "movsd dword ptr es:[edi], dword ptr [esi]"), ("lock", "inc dword ptr [eax]")])["mn"]
+    b_ = NT.frame_facts([("rep movsd", "dword ptr es:[edi], dword ptr [esi]"), ("lock inc", "dword ptr [eax]")])["mn"]
+    check("neartriage counts: a prefix and its instruction are one mnemonic however the input splits them",
+          (dict(a_), a_ == b_), ({"rep movsd": 1, "lock inc": 1}, True))
+    lst = NT.tsweep.Instrs([("mov", "eax, 1"), ("DD", "$LN4@f"), ("ret", "")])
+    lst.listing, lst.decoded = False, [("mov", "eax, 1", False, False), ("db", "00000000", False, False), ("ret", "", False, False)]
+    check("neartriage counts: a data row of the draft (a table entry in a listing) is no instruction",
+          dict(NT.frame_facts(lst)["mn"]), {"mov": 1, "ret": 1})
+    r = run(os.path.join(D, "sw.s"), os.path.join(D, "lin.s"), "--regions", "--image", os.path.join(D, "no_such.exe"))
+    check("neartriage ORIG DRAFT --regions --image EXE is accepted (no usage error)",
+          (r.returncode, "usage:" in r.stderr, "in place: 81 of 81" in r.stdout), (0, False, True))
+    r = run(os.path.join(D, "st_and.s"), os.path.join(D, "st_if.s")).stdout
+    check("neartriage counts: byte stores by kind (immediate / register / setcc result) when they differ",
+          "counts: byte stores, original vs draft: of an immediate 0 vs 4, of a register 3 vs 0, of a setcc result 1 vs 1"
+          in r, True)
+    check("neartriage counts: no byte-store line when the kinds are equal",
+          "byte stores" in run(os.path.join(D, "st_if.s"), os.path.join(D, "st_if.s")).stdout, False)
+    # multiplies by a constant only
+    d = tempfile.mkdtemp(prefix="ntmul_")
+    body = lambda n: ("00000000 movss xmm0, dword ptr [esi + 4]\n00000005 movss xmm1, dword ptr [esi + 8]\n" +
+                      "".join("%08x mulss xmm0, xmm1\n" % (0x10 + 4 * k) for k in range(n)) +
+                      "00000040 mulss xmm0, dword ptr [__real@3f000000]\n00000048 movss dword ptr [esi], xmm0\n00000050 ret\n")
+    for n, k in (("o.s", 4), ("d.s", 1)):
+        open(os.path.join(d, n), "w").write(body(k))
+    check("neartriage: more mulss of two variables on one side is no `multiplies` (constant folding) line",
+          "multiplies:" in run(os.path.join(d, "o.s"), os.path.join(d, "d.s")).stdout, False)
+    # --regions: a region end one side lacks (a call the draft does not make): the code behind it pairs across the border
+    regs, ops = ["eax", "ecx", "edx"], ["add", "sub", "xor", "and", "or", "imul"]
+
+    def listing(skip):
+        rows = ["push esi", "mov esi, ecx"]
+        for q in range(6):
+            rows += ["%s %s, dword ptr [esi + 0x%x]" % (ops[(q * 7 + k * 3) % 6], regs[(q + k) % 3], 4 * ((q * 5 + k) % 23))
+                     for k in range(14)]
+            rows += [] if skip and q == 2 else ["push eax", "call 0x40%d000" % (q + 2), "add esp, 4"]
+        return "".join("%08x %s\n" % (0x401000 + 4 * k, x) for k, x in enumerate(rows + ["pop esi", "ret"]))
+    open(os.path.join(d, "bo.s"), "w").write(listing(False))
+    open(os.path.join(d, "bd.s"), "w").write(listing(True))
+    r = run(os.path.join(d, "bo.s"), os.path.join(d, "bd.s"), "--regions").stdout
+    check("neartriage --regions: code in region K of the original and K+1 of the draft is paired across the border, "
+          "not `only in the original` plus `moved:`",
+          (bool(re.search(r"103 instruction\(s\) paired, 3 only in the original, 0 only in the draft", r)),
+           "paired across a region border" in r, "moved:" in r), (True, True, False))
+    # listing: several functions in one run
+    A, B = NT.read_orig(os.path.join(D, "sw.s")), NT.read_orig(os.path.join(D, "lin_off.s"))
+    check("neartriage: the offset-form listing says where its table was cut",
+          "are read as the function's jump table(s)" in (getattr(B, "dropped", None) or ""), True)
+
+
+neartriage_round7_tests()

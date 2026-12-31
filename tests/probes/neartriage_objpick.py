@@ -37,5 +37,11 @@ def neartriage_objpick_tests():
     check(what + ": with --func the verdict is line one and the name goes to stderr",
           (rc, "draft function: ?small2@@YAHH@Z" in e, "draft function" in o), (0, True, False))
 
+    o, e, rc = run("listing", obj, "--func", "all")
+    o2, e2, rc2 = run("listing", obj, "--func", r"small1|small2")
+    check("neartriage listing --func all / a regular expression: every matching function under a `; NAME` line",
+          (rc, len(re.findall(r"^; \?", o, re.M)), rc2, re.findall(r"^; \?(\w+)@@", o2, re.M)),
+          (0, 3, 0, ["small1", "small2"]))
+
 
 neartriage_objpick_tests()
