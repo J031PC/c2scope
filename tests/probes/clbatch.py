@@ -3,6 +3,7 @@
 
 def clbatch_probe():
     import tempfile, shutil, time
+    from unittest import mock
     from coff import parse_coff
     import ccache, clbatch, msvc, w8_score
     from c2build import name as c2build_name
@@ -78,17 +79,16 @@ def clbatch_probe():
               (cached, [k for k, (x, y) in enumerate(zip(one, hits)) if x != y]), ([k not in (24, 25, 26) for k in range(len(tasks))], []))
         os.environ["CCACHE"] = "0"
         if not msvc.NATIVE:
-            tmp = os.path.join(d, "slow.sh")
-            with open(tmp, "w") as f:
+            slow = os.path.join(d, "slow")
+            os.mkdir(slow)
+            with open(os.path.join(slow, "wine"), "w") as f:
                 f.write("#!/bin/sh\nsleep 987 &\necho $! > %s\nwait\n" % os.path.join(d, "pid"))
-            os.chmod(tmp, 0o755)
-            try:
-                msvc.run_tree([tmp], dict(os.environ), subprocess.DEVNULL, 1)
-                ended = None
-            except subprocess.TimeoutExpired:
-                time.sleep(.2)
-                ended = subprocess.run(["ps", "-o", "stat=", "-p", open(os.path.join(d, "pid")).read().strip()],
-                                       capture_output=True, text=True).stdout.strip()[:1] in ("", "Z")
+            os.chmod(os.path.join(slow, "wine"), 0o755)
+            with mock.patch.dict(os.environ, {"PATH": slow + os.pathsep + os.environ["PATH"], "MSVC_ENSURE_WINE": "0", "MSVC_REMOTE": "0"}):
+                rc, _text = msvc.run("cl", [], capture=True, timeout=1)
+            time.sleep(.2)
+            ended = rc == -9 and subprocess.run(["ps", "-o", "stat=", "-p", open(os.path.join(d, "pid")).read().strip()],
+                                                capture_output=True, text=True).stdout.strip()[:1] in ("", "Z")
             check("clbatch: a compile over its time limit ends with everything below it", ended, True)
         check("clbatch: nothing starts after the deadline", clbatch.compile_many(tasks[:3], time.time() - 1), [None] * 3)
         texts = ["int FUN_%d(int a) { return a * %d; }" % (k, k) for k in range(40)]

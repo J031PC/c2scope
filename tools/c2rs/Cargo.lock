@@ -51,6 +51,7 @@ dependencies = [
  "sched",
  "slots",
  "symkeys",
+ "toolchain",
  "trace",
 ]
 
@@ -58,11 +59,13 @@ dependencies = [
 name = "c2scope-py"
 version = "0.1.0"
 dependencies = [
+ "c2core",
  "c2force",
  "metrics",
  "pyo3",
  "pyo3-build-config",
  "serde_json",
+ "toolchain",
  "trace",
 ]
 
@@ -138,6 +141,8 @@ checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
 dependencies = [
  "equivalent",
  "hashbrown",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -482,6 +487,20 @@ name = "target-lexicon"
 version = "0.12.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
+
+[[package]]
+name = "toolchain"
+version = "0.1.0"
+dependencies = [
+ "c2core",
+ "iced-x86",
+ "indexmap",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "trace",
+]
 
 [[package]]
 name = "trace"

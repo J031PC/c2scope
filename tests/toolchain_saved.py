@@ -215,6 +215,8 @@ def unit_answers():
             ran = os.environ.pop("C2TRACE_FUNC", None)
             if old is not None:
                 os.environ["C2TRACE_FUNC"] = old
+            if isinstance(m, str):
+                argv = None                  # (a refusal ends the tool: what is left of its command line is nobody's)
             sub = json.loads(json.dumps([argv, m if isinstance(m, str) else m and m["parts"], ran]).replace(d, "D"))
             out["argv " + name] = digest(plain(sub))
         U.ACTIVE = act
@@ -255,7 +257,8 @@ def tc_answers():
                 got += [e["INCLUDE"], e["LIB"], e.get("WINEPATH")]
             s = json.dumps(got).replace(root, "R").replace(json.dumps("Z:" + root.replace("/", "\\"))[1:-1], "ZR")
             # (vc/bin and VC/Bin are one directory on a case-insensitive disk)
-            out["dirs " + name] = digest(s.lower() if name == "lower" else s.replace(json.dumps("Z:" + HERE.replace("/", "\\"))[1:-1], "H"))
+            s = s.replace(json.dumps("Z:" + HERE.replace("/", "\\"))[1:-1], "H")
+            out["dirs " + name] = digest(s.lower() if name == "lower" else s)
         f = os.path.join(td, "x y.cpp")
         open(f, "w").close()
         args = ["/nologo", "/c", f, "/I" + td, "/i/usr", "/Fo" + td + "/", "/OUT:" + td + "/a/../b.dll", "/libpath:/usr", "/", "rel.c",

@@ -1,7 +1,15 @@
+"""tools/msvc.py (the Rust engine's msvc.rs and wine.rs): where a toolchain's programs are, the environment they run in, and
+how the Wine prefix's server is started, kept, reset and ended. A `wine` of the test's own on PATH stands for Wine, and a
+socket for its server, so nothing here touches the project's prefix."""
+import contextlib
 import os
+import shutil
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -40,315 +48,263 @@ class MsvcPortabilityTests(unittest.TestCase):
             root = Path(td)
             (root / "VC" / "Bin").mkdir(parents=True)
             (root / "Common7" / "IDE").mkdir(parents=True)
-            with mock.patch.object(msvc, "TC", root), mock.patch.object(msvc, "NATIVE", False):
-                expected = [msvc.winpath(root / "VC" / "Bin"), msvc.winpath(root / "Common7" / "IDE")]
+            expected = [msvc.winpath(root / "VC" / "Bin"), msvc.winpath(root / "Common7" / "IDE")]
+            with mock.patch.object(msvc, "TC", root):
                 e = msvc.env()
-                self.assertEqual(e["WINEPATH"], ";".join(expected))
-            with mock.patch.object(msvc, "TC", root), mock.patch.object(msvc, "NATIVE", True):
-                expected = [msvc.winpath(root / "VC" / "Bin"), msvc.winpath(root / "Common7" / "IDE")]
-                e = msvc.env()
+            if msvc.NATIVE:
                 self.assertTrue(e["PATH"].startswith(os.pathsep.join(expected) + os.pathsep))
+            else:
+                self.assertEqual(e["WINEPATH"], ";".join(expected))
 
-    @unittest.skipIf(os.name == "nt", "no wineserver on Windows")
-    def test_server_alive_finds_the_socket_of_each_wine_build(self):
-        import socket
+    def test_the_dll_finds_the_fault_handler_at_run_time(self):
+        src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "c2trace_dll.c")
+        with open(src_path, "r", encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn('GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddVectoredExceptionHandler")', txt)
+        self.assertNotIn("AddVectoredExceptionHandler(1, fault_log)", txt)
+
+    @unittest.skipUnless(os.name == "nt", "the start without file virtualisation is Windows' own")
+    def test_run_gives_the_status_and_the_output_on_windows(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "VC" / "Bin").mkdir(parents=True)
+            shutil.copy(os.path.join(os.environ["SystemRoot"], "System32", "where.exe"), Path(td) / "VC" / "Bin" / "cl.exe")
+            with mock.patch.object(msvc, "TC", Path(td)), mock.patch.dict(os.environ, {"MSVC_REMOTE": "0"}):
+                rc, text = msvc.run("cl", ["cmd.exe"], capture=True)
+            self.assertEqual((rc, "cmd.exe" in text.lower()), (0, True))
+
+
+# wine, wineserver and wineboot of a FakeWine: each call is a line in `calls`. `wine cmd /c exit` (the health check) and
+# `wine TOOL.exe ..` take their answers from files; `wine cmd /c ping` (the keeper) stays a while, as the real one does.
+FAKE = r"""#!/bin/sh
+D="%s"
+case "$(basename "$0") $*" in
+"wine cmd /c exit"*)
+    echo health >> "$D/calls"
+    [ -f "$D/appears" ] && cp "$D/appears" "$WINEPREFIX/wineserver"
+    exit "$(cat "$D/health")" ;;
+"wine cmd /c ping"*)
+    echo "keeper $$ $5" >> "$D/calls"
+    exec sleep 20 ;;
+"wineserver"*|"wineboot"*)
+    echo "$(basename "$0") $*" >> "$D/calls" ;;
+"pgrep"*)
+    cat "$D/pgrep" 2>/dev/null ;;
+*)
+    echo "run" >> "$D/calls"
+    n=$(grep -c '^run$' "$D/calls")
+    cat "$D/out$n"
+    st=$(cat "$D/rc$n")
+    [ "$st" -lt 0 ] && kill -9 $$
+    exit "$st" ;;
+esac
+"""
+
+
+class FakeWine:
+    def __init__(self, td):
+        self.d, self.prefix, self.keeper = Path(td), Path(td) / "p", Path(td) / "p.keeper"
+        self.prefix.mkdir()
+        (self.d / "tc" / "VC" / "Bin").mkdir(parents=True)
+        (self.d / "bin").mkdir()
+        for n in ("wine", "wineserver", "wineboot", "pgrep"):
+            f = self.d / "bin" / n
+            f.write_text(FAKE % td)
+            f.chmod(0o755)
+        self.health(0)
+        st = self.prefix.stat()
+        self.server = "server-%x-%x" % (st.st_dev, st.st_ino)
+
+    def health(self, rc):
+        (self.d / "health").write_text(str(rc))
+
+    def calls(self, keepers=None):
+        """The words of each call. keepers: how many keepers are expected (a keeper is not waited for: it can log late)."""
+        end = time.time() + 10
+        while True:
+            f = self.d / "calls"
+            got = [ln.split() for ln in f.read_text().splitlines()] if f.exists() else []
+            if keepers is None or sum(c[0] == "keeper" for c in got) >= keepers > 0 or time.time() > end:
+                return got
+            if not keepers:                    # (none expected: a while for one that should not come)
+                end = min(end, time.time() + 0.3)
+            time.sleep(0.02)
+
+    @contextlib.contextmanager
+    def listening(self, visible=True):
+        """A server that accepts. visible: Wine has written its place into the prefix; else a health check does that."""
+        (self.d / "wine-AbC" / self.server).mkdir(parents=True)
+        (self.prefix / "wineserver" if visible else self.d / "appears").write_text("wine-AbC")
+        with socket.socket(socket.AF_UNIX) as s:
+            s.bind(str(self.d / "wine-AbC" / self.server / "socket"))
+            s.listen(16)
+            yield
+
+    def end(self):
+        for c in self.calls():
+            if c[0] == "keeper":
+                with contextlib.suppress(OSError):
+                    os.kill(int(c[1]), signal.SIGKILL)
+
+
+@unittest.skipIf(os.name == "nt", "no wineserver on Windows")
+class WineTests(unittest.TestCase):
+    @contextlib.contextmanager
+    def wine(self, **env):
         with tempfile.TemporaryDirectory(dir="/tmp") as td:      # (a socket's path is limited to about 100 characters)
-            prefix = Path(td) / "p"
-            prefix.mkdir()
-            st = prefix.stat()
-            name = "server-%x-%x/socket" % (st.st_dev, st.st_ino)
-            with mock.patch.object(msvc, "PREFIX", prefix), mock.patch.dict(os.environ, {"TMPDIR": td}):
-                self.assertEqual(msvc.server_sockets(), ["/tmp/.wine-%d/%s" % (os.getuid(), name),
-                                                         "/run/user/%d/wine/%s" % (os.getuid(), name)])
-                self.assertFalse(msvc.server_alive())
-                (prefix / "wineserver").write_text("wine-AbCdEf")
-                path = Path(td) / "wine-AbCdEf" / name
-                self.assertEqual(msvc.server_sockets()[2], str(path))
-                path.parent.mkdir(parents=True)
-                with socket.socket(socket.AF_UNIX) as s:
-                    s.bind(str(path))
-                    s.listen(1)
-                    self.assertTrue(msvc.server_alive())
-                self.assertFalse(msvc.server_alive())            # the file is there, nobody listens
+            td = os.path.realpath(td)
+            w = FakeWine(td)
+            env = {"PATH": "%s/bin:%s" % (td, os.environ["PATH"]), "TMPDIR": td, "VS8_PREFIX": str(w.prefix), "WINEPREFIX": str(w.prefix),
+                   "MSVC_ENSURE_WINE": "1", "MSVC_REMOTE": "0", "WINE_KEEP": "1", "C2_NO_LOCAL": "0", **env}
+            with mock.patch.dict(os.environ, env), mock.patch.object(msvc, "TC", w.d / "tc"):
+                try:
+                    yield w
+                finally:
+                    w.end()
 
-    @unittest.skipIf(os.name == "nt", "no wineserver on Windows")
+    def test_server_is_found_at_the_socket_of_each_wine_build(self):
+        with self.wine(WINE_KEEP="0") as w:
+            msvc.ensure_wine(msvc.env())                          # no server: it is started
+            self.assertEqual(w.calls(), [["health"]])
+            with w.listening():
+                msvc.ensure_wine(msvc.env())
+                self.assertEqual(w.calls(), [["health"]])         # there: nothing to do
+            msvc.ensure_wine(msvc.env())                          # the file is there, nobody listens
+            self.assertEqual(w.calls(), [["health"]] * 2)
+
+    def test_upstream_wine_has_its_socket_in_tmp(self):
+        with self.wine(WINE_KEEP="0") as w:
+            base = Path("/tmp/.wine-%d" % os.getuid())
+            made = not base.exists()
+            d = base / w.server
+            d.mkdir(parents=True)
+            try:
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.bind(str(d / "socket"))
+                    s.listen(4)
+                    msvc.ensure_wine(msvc.env())
+                self.assertEqual(w.calls(), [])
+            finally:
+                shutil.rmtree(d)
+                if made:
+                    base.rmdir()
+
     def test_ensure_wine_starts_no_second_keeper(self):
-        # (server_alive before the start, after it, keeper running) -> keepers started
+        # (server alive before the start, after it, keeper running) -> keepers started
         for before, after, keeper, want in ((False, True, 0, 1), (False, True, 7, 1), (False, False, 0, 1),
                                             (False, False, 7, 0), (True, True, 0, 1), (True, True, 7, 0)):
-            with self.subTest(before=before, after=after, keeper=keeper), tempfile.TemporaryDirectory() as td, \
-                    mock.patch.object(msvc, "PREFIX", Path(td)), mock.patch.object(msvc, "NATIVE", False), \
-                    mock.patch.object(msvc, "KEEP", True), mock.patch.dict(os.environ, {"MSVC_ENSURE_WINE": "1"}), \
-                    mock.patch.object(msvc, "server_alive", side_effect=[before, after]), \
-                    mock.patch.object(msvc, "keeper_pid", return_value=keeper), \
-                    mock.patch.object(msvc, "keeper_old", return_value=False), \
-                    mock.patch.object(msvc, "server_answers", return_value=True), \
-                    mock.patch.object(msvc, "stop_keeper"), mock.patch.object(msvc, "end_lost_servers"), \
-                    mock.patch.object(msvc.subprocess, "run"), mock.patch.object(msvc, "start_keeper") as start:
-                msvc.ensure_wine({})
-                self.assertEqual(start.call_count, want)
-                os.unlink(td + ".lock")
+            with self.subTest(before=before, after=after, keeper=keeper), self.wine() as w:
+                old = subprocess.Popen(["sleep", "20"]) if keeper else None
+                try:
+                    if old:
+                        w.keeper.write_text(str(old.pid))
+                    with w.listening(visible=before) if after else contextlib.nullcontext():
+                        msvc.ensure_wine(msvc.env())
+                    self.assertEqual(sum(c[0] == "keeper" for c in w.calls(want)), want)
+                    self.assertTrue(old is None or old.poll() is None)      # (a pid that is no keeper's is not signalled)
+                finally:
+                    if old:
+                        old.kill()
+                        old.wait()
 
-    @unittest.skipIf(os.name == "nt", "no wineserver on Windows")
     def test_keeper_ends_by_itself_and_a_compile_renews_an_old_one(self):
-        with tempfile.TemporaryDirectory() as td:
-            prefix, keeper = Path(td) / "wineprefix", Path(td) / "wineprefix.keeper"
-            prefix.mkdir()
-            with mock.patch.object(msvc, "PREFIX", prefix), mock.patch.object(msvc, "KEEPER", keeper), \
-                 mock.patch.object(msvc, "NATIVE", False), mock.patch.object(msvc, "KEEP", True), \
-                 mock.patch.dict(os.environ, {"MSVC_ENSURE_WINE": "1"}), \
-                 mock.patch.object(msvc, "server_alive", return_value=True), \
-                 mock.patch.object(msvc.subprocess, "Popen", return_value=mock.Mock(pid=os.getpid())) as popen:
-                msvc.ensure_wine({})
-                self.assertEqual(popen.call_args[0][0][-2], str(msvc.KEEP_SECS))
-                self.assertLessEqual(msvc.KEEP_SECS, 3600)
-                msvc.ensure_wine({})                              # a young keeper stays
-                self.assertEqual(popen.call_count, 1)
-                old = os.stat(keeper).st_mtime - msvc.KEEP_SECS / 2
-                os.utime(keeper, (old, old))
-                msvc.ensure_wine({})
-                self.assertEqual(popen.call_count, 2)
+        with self.wine() as w, w.listening():
+            msvc.ensure_wine(msvc.env())
+            life = int(w.calls(1)[0][2])
+            self.assertLessEqual(life, 3600)
+            msvc.ensure_wine(msvc.env())                          # a young keeper stays
+            self.assertEqual(len(w.calls(0)), 1)
+            old = os.stat(w.keeper).st_mtime - life / 2
+            os.utime(w.keeper, (old, old))
+            msvc.ensure_wine(msvc.env())
+            self.assertEqual(len(w.calls(2)), 2)
 
-    @unittest.skipIf(os.name == "nt", "no wineserver on Windows")
     def test_end_lost_servers_ends_only_this_prefix_server(self):
-        with tempfile.TemporaryDirectory() as td:
-            mine, other = Path(td) / "server-mine", Path(td) / "server-other"
-            mine.mkdir(), other.mkdir()
+        with self.wine(WINE_KEEP="0") as w:
+            mine, other = w.d / "wine-AbC" / w.server, w.d / "wine-AbC" / "server-other"
+            mine.mkdir(parents=True), other.mkdir()
+            (w.prefix / "wineserver").write_text("wine-AbC")
             ps = [subprocess.Popen(["sleep", "60"], cwd=d) for d in (mine, other)]
-            real = subprocess.run
-            fake = lambda cmd, **k: mock.Mock(stdout="%d\n%d\n" % (ps[0].pid, ps[1].pid)) if cmd[0] == "pgrep" \
-                else real(cmd, **k)
             try:
-                with mock.patch.object(msvc, "server_sockets", return_value=[str(mine / "socket")]), \
-                     mock.patch.object(msvc.subprocess, "run", side_effect=fake):
-                    msvc.end_lost_servers()
+                (w.d / "pgrep").write_text("%d\n%d\n" % (ps[0].pid, ps[1].pid))
+                w.health(1)                                       # no client reaches the server
+                msvc.ensure_wine(msvc.env())
                 self.assertEqual(ps[0].wait(10), -15)
                 self.assertIsNone(ps[1].poll())
+                self.assertEqual(w.calls(), [["health"], ["wineserver", "-k"], ["health"]])
             finally:
                 for p in ps:
                     p.kill()
                     p.wait()
 
-    def test_run_no_uac_virt_fallback_executes_command(self):
-        with tempfile.TemporaryFile() as out, mock.patch.object(msvc, "_get_win_token_apis", return_value=False):
-            rc = msvc.run_no_uac_virt([sys.executable, "-c", "print('ok')"], stdout=out)
-            out.seek(0)
-            self.assertEqual(rc, 0)
-            self.assertEqual(out.read().decode().strip(), "ok")
-
-    def test_run_no_uac_virt_windows_api_sequence(self):
-        calls = []
-
-        class FakeHandle:
-            def __init__(self, value=None):
-                self.value = value
-
-        class FakeDword:
-            def __init__(self, value=0):
-                self.value = value
-
-        class FakeWintypes:
-            HANDLE = FakeHandle
-            DWORD = FakeDword
-
-        class FakeProc:
-            _handle = 123
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-            def wait(self, timeout=None):
-                calls.append(("wait", timeout))
-                return 0
-
-            def kill(self):
-                calls.append(("kill",))
-
-        def fake_open(hproc, access, out_tok):
-            calls.append(("open", hproc.value, access))
-            out_tok["ref"].value = 456
-            return True
-
-        def fake_set(htok, cls, buf, size):
-            calls.append(("set", htok.value, cls, buf["ref"].value, size))
-            return True
-
-        def fake_close(htok):
-            calls.append(("close", htok.value))
-            return True
-
-        def fake_resume(hproc):
-            calls.append(("resume", hproc.value))
-            return 0
-
-        class FakeCtypes:
-            @staticmethod
-            def byref(obj):
-                return {"ref": obj}
-
-            @staticmethod
-            def sizeof(_obj):
-                return 4
-
-        apis = (FakeCtypes, FakeWintypes, fake_open, fake_set, fake_close, fake_resume)
-        with mock.patch.object(msvc, "_get_win_token_apis", return_value=apis), \
-             mock.patch.object(subprocess, "Popen", return_value=FakeProc()):
-            rc = msvc.run_no_uac_virt(["cl.exe"], timeout=30)
-        self.assertEqual(rc, 0)
-        self.assertEqual(
-            calls,
-            [
-                ("open", 123, msvc._WIN_TOKEN_ADJUST_DEFAULT),
-                ("set", 456, msvc._WIN_TOKEN_VIRTUALIZATION_ENABLED, 0, 4),
-                ("close", 456),
-                ("resume", 123),
-                ("wait", 30),
-            ],
-        )
-
-    def test_run_no_uac_virt_resume_failure_kills_and_raises(self):
-        killed = []
-
-        class FakeHandle:
-            def __init__(self, value=None):
-                self.value = value
-
-        class FakeDword:
-            def __init__(self, value=0):
-                self.value = value
-
-        class FakeWintypes:
-            HANDLE = FakeHandle
-            DWORD = FakeDword
-
-        class FakeProc:
-            _handle = 123
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *exc):
-                return False
-
-            def wait(self, timeout=None):
-                return 0
-
-            def kill(self):
-                killed.append(True)
-
-        class FakeCtypes:
-            @staticmethod
-            def byref(obj):
-                return {"ref": obj}
-
-            @staticmethod
-            def sizeof(_obj):
-                return 4
-
-        apis = (FakeCtypes, FakeWintypes, lambda *a: False, lambda *a: True, lambda *a: True, lambda *a: -1)
-        with mock.patch.object(msvc, "_get_win_token_apis", return_value=apis), \
-             mock.patch.object(subprocess, "Popen", return_value=FakeProc()):
-            with self.assertRaises(OSError):
-                msvc.run_no_uac_virt(["cl.exe"])
-        self.assertTrue(killed)
-
-    @unittest.skipIf(os.name == "nt", "fcntl is POSIX")
     def test_ensure_wine_recovers_a_prefix_whose_server_is_gone(self):
-        calls = []
-        with tempfile.TemporaryDirectory() as td:
-            prefix = Path(td) / "wineprefix"
-            prefix.mkdir()
-            with mock.patch.object(msvc, "NATIVE", False), mock.patch.object(msvc, "PREFIX", prefix), \
-                 mock.patch.object(msvc, "KEEP", True), \
-                 mock.patch.object(msvc, "server_alive", return_value=False), \
-                 mock.patch.object(msvc, "recover_wine", side_effect=lambda e: calls.append("recover")), \
-                 mock.patch.object(msvc, "start_keeper", side_effect=lambda e: calls.append("keeper")), \
-                 mock.patch.dict(os.environ, {"MSVC_ENSURE_WINE": "1"}):
-                msvc.ensure_wine({})
-        self.assertEqual(calls, ["recover", "keeper"])
+        with self.wine() as w:
+            keeper = subprocess.Popen(["bash", "-c", "exec -a 'wine cmd /c ping' sleep 20"])
+            try:
+                w.keeper.write_text(str(keeper.pid))
+                w.health(1)                                       # a keeper without a server under it
+                msvc.ensure_wine(msvc.env())
+                self.assertEqual([c[0] for c in w.calls(1)], ["health", "health", "wineserver", "health", "keeper"])
+                self.assertEqual(keeper.wait(10), -15)
+            finally:
+                keeper.kill()
+                keeper.wait()
+
+    def _run_with(self, results, answers=True, tool="cl", **more):
+        """msvc.run with a tool giving `results` ((status, output) per run) in turn, and the health check `answers`
+        -> (msvc.run's answer, the calls made)."""
+        with self.wine(WINE_KEEP="0") as w, w.listening():
+            w.health(0 if answers else 1)
+            for k, (rc, text) in enumerate(results, 1):
+                (w.d / ("rc%d" % k)).write_text(str(rc))
+                (w.d / ("out%d" % k)).write_bytes(text)
+            r = msvc.run(tool, ["/c", "x.c"], capture=True, **more)
+            return r, [c[0] for c in w.calls()]
+
+    RESET = ["health", "wineserver", "health"]                    # (the prefix started again, when a client fails in it)
 
     def test_run_retries_once_after_a_stale_server_port(self):
-        resets, runs = [], []
-
-        def fake_run(cmd, env_, out, timeout):
-            runs.append(cmd)
-            if len(runs) == 1:
-                out.write(b"wine: cannot find the server port: 0x0000044e\n")
-                return 1
-            out.write(b"ok\n")
-            return 0
-
-        with mock.patch.object(msvc, "NATIVE", False), \
-             mock.patch.object(msvc, "run_remote", return_value=None), \
-             mock.patch.object(msvc, "env", return_value={}), \
-             mock.patch.object(msvc, "ensure_wine", side_effect=lambda e, reset=False: resets.append(reset)), \
-             mock.patch.object(msvc, "tc", return_value=Path("cl.exe")), \
-             mock.patch.object(msvc, "convert", side_effect=lambda a: a), \
-             mock.patch.object(msvc, "run_tree", side_effect=fake_run):
-            rc, text = msvc.run("cl", ["/c", "x.c"], capture=True)
-        self.assertEqual((rc, text), (0, "ok\n"))
-        self.assertEqual(resets, [False, True])
-        self.assertEqual(len(runs), 2)
-
-    def _run_with(self, results, answers=True, tool="cl"):
-        """msvc.run with run_tree giving `results` ((rc, output) per compile) in turn, and the health check
-        `answers`. -> (msvc.run's answer, the compiles run, ensure_wine's reset arguments)."""
-        resets, runs = [], []
-
-        def fake_run(cmd, env_, out, timeout):
-            rc, text = results[len(runs)]
-            runs.append(cmd)
-            out.write(text)
-            return rc
-
-        with mock.patch.object(msvc, "NATIVE", False), \
-             mock.patch.object(msvc, "run_remote", return_value=None), \
-             mock.patch.object(msvc, "env", return_value={}), \
-             mock.patch.object(msvc, "ensure_wine", side_effect=lambda e, reset=False: resets.append(reset)), \
-             mock.patch.object(msvc, "server_answers", return_value=answers) as health, \
-             mock.patch.object(msvc, "tc", return_value=Path("cl.exe")), \
-             mock.patch.object(msvc, "convert", side_effect=lambda a: a), \
-             mock.patch.object(msvc, "run_tree", side_effect=fake_run):
-            r = msvc.run(tool, ["/c", "x.c"], capture=True)
-        self.health = health.call_count
-        return r, len(runs), resets
+        self.assertEqual(self._run_with([(1, b"wine: cannot find the server port: 0x0000044e\n"), (0, b"ok\n")], answers=False),
+                         ((0, "ok\n"), ["run"] + self.RESET + ["run"]))
 
     def test_run_retries_a_silent_failure_without_a_reset_when_the_server_answers(self):
-        self.assertEqual(self._run_with([(2, b""), (0, b"x.c\n")]), ((0, "x.c\n"), 2, [False]))
+        self.assertEqual(self._run_with([(2, b""), (0, b"x.c\n")]), ((0, "x.c\n"), ["run", "health", "run"]))
 
     def test_run_resets_the_server_only_when_it_does_not_answer(self):
-        self.assertEqual(self._run_with([(2, b"\r\n"), (0, b"x.c\n")], answers=False), ((0, "x.c\n"), 2, [False, True]))
+        self.assertEqual(self._run_with([(2, b"\r\n"), (0, b"x.c\n")], answers=False),
+                         ((0, "x.c\n"), ["run", "health"] + self.RESET + ["run"]))
 
     def test_run_retries_a_silent_failure_once_only(self):
-        self.assertEqual(self._run_with([(2, b""), (2, b"")]), ((2, ""), 2, [False]))
+        self.assertEqual(self._run_with([(2, b""), (2, b"")]), ((2, ""), ["run", "health", "run"]))
 
     def test_run_shows_the_error_the_retry_prints(self):
         err = b"x.c(1) : error C2059: syntax error\n"
-        self.assertEqual(self._run_with([(2, b""), (2, err)]), ((2, err.decode()), 2, [False]))
+        self.assertEqual(self._run_with([(2, b""), (2, err)]), ((2, err.decode()), ["run", "health", "run"]))
 
     def test_run_never_retries_a_real_error_a_signal_or_another_tool(self):
         for rc, text, tool in ((2, b"x.c(1) : error C2059: syntax error\n", "cl"),
                                (2, b"x.c(1) : fatal error C1083: Cannot open include file: 'a.h': No such file or "
                                    b"directory\n", "cl"),
                                (-9, b"", "cl"), (0, b"", "cl"), (1, b"", "undname")):
-            self.assertEqual(self._run_with([(rc, text)], tool=tool), ((rc, text.decode()), 1, [False]))
-            self.assertEqual(self.health, 0)
+            self.assertEqual(self._run_with([(rc, text)], tool=tool), ((rc, text.decode()), ["run"]))
 
-    def test_server_answers(self):
-        with mock.patch.object(subprocess, "run", return_value=mock.Mock(returncode=0)):
-            self.assertTrue(msvc.server_answers({}))
-        with mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("wine", 120)):
-            self.assertFalse(msvc.server_answers({}))
+    def test_a_run_over_its_limit_ends_with_everything_it_started(self):
+        with self.wine(WINE_KEEP="0", MSVC_ENSURE_WINE="0") as w:
+            (w.d / "bin" / "wine").write_text("#!/bin/sh\necho so far\nsleep 987 &\necho $! > %s/pid\nwait\n" % w.d)
+            rc, text = msvc.run("cl", ["/c", "x.c"], capture=True, timeout=1)
+            self.assertEqual((rc, text), (-9, "so far\n\nTIMEOUT: cl ran over 1 s\n"))
+            pid = (w.d / "pid").read_text().strip()
+            stat = "?"
+            for _ in range(100):
+                stat = subprocess.run(["ps", "-o", "stat=", "-p", pid], capture_output=True, text=True).stdout.strip()[:1]
+                if stat in ("", "Z"):
+                    break
+                time.sleep(0.05)
+            self.assertIn(stat, ("", "Z"))
 
-    def test_c2trace_uses_dynamic_add_vectored_exception_handler(self):
-        src_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools", "c2trace.py")
-        with open(src_path, "r", encoding="utf-8") as f:
-            txt = f.read()
-        self.assertIn('GetProcAddress(GetModuleHandleA("kernel32.dll"), "AddVectoredExceptionHandler")', txt)
-        self.assertNotIn("AddVectoredExceptionHandler(1, fault_log)", txt)
+    def test_no_local_starts_nothing(self):
+        with self.wine(C2_NO_LOCAL="1") as w:
+            self.assertEqual(msvc.run("cl", ["/c", "x.c"], capture=True)[0], 97)
+            self.assertEqual(w.calls(), [])
 
 
 if __name__ == "__main__":

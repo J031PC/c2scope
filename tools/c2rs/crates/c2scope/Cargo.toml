@@ -24,3 +24,4 @@ sched.workspace = true
 inlinefind.workspace = true
 opsites.workspace = true
 c2force.workspace = true
+toolchain.workspace = true

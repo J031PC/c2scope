@@ -25,10 +25,14 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("vs2008sp1", "15.00.30729.1"), ("30729", "15.00.30729.1"),
     ("17.00", "17.00.61030-x64"), ("17.00-x64", "17.00.61030-x64"), ("vs2012", "17.00.61030-x64"),
     ("vc11", "17.00.61030-x64"), ("61030", "17.00.61030-x64"),
+    ("17.00-rtm", "17.00.50727-x64"), ("vs2012rtm", "17.00.50727-x64"), ("50727-x64", "17.00.50727-x64"),
+    ("17.00-x86", "17.00.61030-x86"), ("vs2012-x86", "17.00.61030-x86"), ("vc11-x86", "17.00.61030-x86"),
     ("9044", "13.00.9044"), ("13.00", "13.00.9044"), ("vc6pp", "13.00.9044"),
     ("8966", "12.00.8966"), ("12.00", "12.00.8966"), ("vc6stock", "12.00.8966"),
     ("9466", "13.00.9466"), ("vc70", "13.00.9466"), ("vs2002", "13.00.9466"),
     ("8153", "15.00.8153-xbox360"), ("xbox360", "15.00.8153-xbox360"), ("xenon", "15.00.8153-xbox360"),
+    ("6251", "14.00.6251-xbox360"), ("xbox360-6251", "14.00.6251-xbox360"), ("xenon-6251", "14.00.6251-xbox360"),
+    ("xdk6274", "14.00.6251-xbox360"),
     ("19.16", "19.16.27054-x64"), ("19.16-x64", "19.16.27054-x64"), ("vs2017", "19.16.27054-x64"),
     ("vc15", "19.16.27054-x64"), ("vc141", "19.16.27054-x64"), ("27054", "19.16.27054-x64"),
     ("19.29", "19.29.30159-x64"), ("19.29-x64", "19.29.30159-x64"), ("vs2019", "19.29.30159-x64"),
@@ -152,6 +156,14 @@ pub fn func_match(pat: &str, name: &str) -> bool {
     }
     let p = anon_ns(&func_pat(pat));
     let name = anon_ns(name.trim_matches('"'));
+    // an EH funclet's name (?dtor$14@?0??Parent@@..) contains its parent's: only a pattern that names a funclet selects it
+    static FUNCLET: OnceLock<[Regex; 2]> = OnceLock::new();
+    let [is, asks] = FUNCLET.get_or_init(|| {
+        [r"^\?(?:dtor|catch|fin|filt|catchall|unwind)\$", r"(?:dtor|catch|fin|filt|catchall|unwind)\$"].map(|r| Regex::new(r).unwrap())
+    });
+    if is.is_match(&name) && !asks.is_match(&p) {
+        return false;
+    }
     let (ln, lp) = (name.chars().count(), p.chars().count());
     name.contains(&p) || (ln >= 79 && lp > ln && p.starts_with(&name))
 }

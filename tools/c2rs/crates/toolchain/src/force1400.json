@@ -1,0 +1,235 @@
+{
+ "reg": {
+  "at": "10b14e1a",
+  "gr": "s8",
+  "best": [
+   "ebx",
+   "s4"
+  ],
+  "regavail": "10d0f9f0"
+ },
+ "slot": {
+  "at": "10beb703",
+  "nelem": "10d0faac",
+  "num2sym": "10d0faa4",
+  "lod": "10d0faa0",
+  "colours": "10d0fa9c",
+  "ncolours": "10d0fa98",
+  "func": "10d0d700",
+  "cap": "48",
+  "flags": "ac",
+  "alloca": "100",
+  "nohome": "52",
+  "cookie": "5c",
+  "gscopy": "1",
+  "overlays": "10d0dd38",
+  "colour": "10beb38d",
+  "nparams": "10d0faa8",
+  "step": "s11",
+  "elem": {
+   "at": "10beb766",
+   "sym": "s2",
+   "ret": "s1",
+   "npar": "eax"
+  }
+ },
+ "sched": {
+  "pick": "10c72378",
+  "region": "10c720f6",
+  "ready": "10d0fb78",
+  "entry": "10d0fb5c",
+  "exit": "10d0fb58",
+  "lex": "3a",
+  "unit": "3e",
+  "fl": "40",
+  "bad": "10c60150",
+  "badkind": "0",
+  "speed": "10d0d71c",
+  "last": "0",
+  "unitloc": "esi",
+  "busy": "10d0f810",
+  "busyloc": "ebx",
+  "busyloc2": "-"
+ },
+ "flow": {
+  "tail": [
+   "10b307e0",
+   -1,
+   "ecx",
+   "edx",
+   "-"
+  ],
+  "walk": [
+   "10b30a1f",
+   -1,
+   "s9",
+   "-",
+   "-"
+  ],
+  "size": [
+   "10b30b6a",
+   -1,
+   "ebp",
+   "ebx",
+   "-"
+  ],
+  "copy": [
+   "10b31866",
+   -1,
+   "edi",
+   "eax",
+   "s4"
+  ],
+  "move": [
+   "10b319b0",
+   4,
+   "eax",
+   "edi",
+   "-"
+  ],
+  "jcchead": [
+   "10b2eb00",
+   16,
+   "s1",
+   "-",
+   "-"
+  ],
+  "dohead": [
+   "10b31050",
+   8,
+   "s1",
+   "s2",
+   "-"
+  ],
+  "ftail": [
+   "10b2e1b0",
+   12,
+   "s1",
+   "-",
+   "-"
+  ],
+  "cross": [
+   "10b2e700",
+   4,
+   "s1",
+   "-",
+   "-"
+  ],
+  "cv": [
+   "10b526e0",
+   8,
+   "s1",
+   "s2",
+   "-"
+  ],
+  "cantcse": [
+   "10b518f0",
+   0,
+   "esi",
+   "-",
+   "-"
+  ]
+ },
+ "swap": {
+  "at": "10bb6637",
+  "tup": "ebp",
+  "pre": "10bb6628",
+  "fpcls": "5000"
+ },
+ "spill": {
+  "at": "10b115b2",
+  "web": "eax"
+ },
+ "fpreg": {
+  "at": "10b115b2",
+  "web": "eax",
+  "cls": "s3",
+  "clsbase": "0"
+ },
+ "scratch": {
+  "at": "10bda895",
+  "tmp": "ebp",
+  "leaf": "s10",
+  "regmap": "10d0fd10",
+  "regavail": "10d0f9f0",
+  "conflicts": "10d0fba0",
+  "regsym": "10d09f70",
+  "next": "10d0f854",
+  "list": "10d0cfd0"
+ },
+ "inline": {
+  "top": "10b69110",
+  "sict": "10b69e90",
+  "icgd": "10b6a040",
+  "cc": "10b69860",
+  "cand": "edi",
+  "node": "88",
+  "nfl": "50"
+ },
+ "conv": {
+  "entry": "10b98da0",
+  "end": "10b23a50"
+ },
+ "frame": {
+  "points": [
+   [
+    "10c3e6b3",
+    "esi"
+   ],
+   [
+    "10bed0ca",
+    "edx"
+   ],
+   [
+    "10c54027",
+    "esi"
+   ],
+   [
+    "10c540cf",
+    "edi"
+   ],
+   [
+    "10c585f9",
+    "esi"
+   ]
+  ],
+  "fix": "10c54070",
+  "conv": "s",
+  "data": "g10d0f870",
+  "func7": "s3c",
+  "dda": "s20,s1c,s10|10d195cc+454|10d0dd9c",
+  "layout": [
+   "48",
+   "74",
+   "52",
+   "1",
+   "ac",
+   "800",
+   "88",
+   "b3",
+   "200000",
+   "100000"
+  ],
+  "onoff": {
+   "entry": "10c57f80",
+   "join": [
+    "10c5404a",
+    "esi"
+   ],
+   "undo": [
+    "10c53eb8",
+    "edi",
+    "ecx"
+   ],
+   "aflags": "b0",
+   "abit": "80",
+   "lalign": "20000000",
+   "oy": "10d0d70c",
+   "gates": [
+    "10d0d708",
+    "!10d07a24",
+    "10d0d71c"
+   ]
+  }
+ }
+}

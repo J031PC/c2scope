@@ -3,6 +3,8 @@
 //! (`engine()`), which uses `split` / `split_sval`, the event-line tokenizer every trace parser runs
 //! (tests/test_seqmatch.py, tests/trace_saved.py).
 
+mod toolchain;
+
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyString};
 use std::collections::HashMap;
@@ -253,6 +255,7 @@ fn split_sval(py: Python<'_>, s: &str) -> PyResult<Vec<PyObject>> {
 
 #[pymodule]
 fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    toolchain::add(m)?;
     m.add_function(wrap_pyfunction!(c2force_call, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_minimize, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_drop_worse, m)?)?;

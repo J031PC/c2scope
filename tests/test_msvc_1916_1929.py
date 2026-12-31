@@ -234,7 +234,7 @@ class Msvc1916And1929Tests(unittest.TestCase):
             self.assertTrue(seen[-1][0].endswith("%"))
             self.assertFalse(seen[-1][0].endswith("%+"))
 
-        source = (ROOT / "tools" / "c2trace.py").read_text(encoding="utf-8")
+        source = (ROOT / "tools" / "c2trace_dll.c").read_text(encoding="utf-8")
         self.assertIn('if (t && kindof(t) == 27) { out("L%x", t); return 1; }', source)
         self.assertIn("BYTE q = LQCC >= 0 ? rb(t + LQCC) & 0xf : rb(t + LEXT);", source)
 
