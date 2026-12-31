@@ -335,6 +335,39 @@ def _steps():
             len(_re.findall(r"^step ", f, _re.M)) == 2]
 
 
+def _names():
+    """`names:` (c2force17.names): [cyc5's frame rows without a line (stems, offsets, sizes, indexes), the same under the
+    five slot moves plus a reg line that names nothing and one for a register that does not exist; whether the probe
+    compiles left every function's code as the stock compile's; cm (no frame element): its head line and note, its
+    candidates under `reg s ebp` and `spill i`]."""
+    D = os.path.join(HERE, "tests", "data", "c2f17")
+    env = {x: v for x, v in os.environ.items() if x not in ("C2_BUILD", "C2FORCE", "C2FORCE_MORE")}
+
+    def run(src, fn, *force):
+        k = _tf.mkdtemp(prefix="c2f17_")
+        r = _sp.run([_sys.executable, os.path.join(HERE, "tools", "c2force.py"), "--c2", "17.00-x86", os.path.join(D, src),
+                     "--func", fn, "--force", "names:"] + [y for x in force for y in ("--force", x)] +
+                    ["--keep", k, "--", "/nologo", "/GS-", "/O2"], capture_output=True, text=True, cwd=HERE, env=env)
+        t = r.stdout + r.stderr
+        fr = [(x[1].split("$")[0], int(x[2]), x[3], x[4]) for x in (y.split() for y in t.splitlines()) if x[:1] == ["frame"]]
+        ca = [x.split()[1:] for x in t.splitlines() if x.startswith("cand ")]
+        return k, t, fr, ca
+    k, t0, f0, c0 = run("cyc.c", "cyc5")
+    code = ("import sys; sys.path.insert(0, 'tools'); import c2force17\n"
+            "a, b, c = [c2force17.functions(sys.argv[1] + '/' + w + '/cyc.obj') for w in ('base', 'names', 'names2')]\n"
+            "print(a == b == c and len(a) > 2)")
+    same = _sp.run([_sys.executable, "-c", code, k], capture_output=True, text=True, cwd=HERE,
+                   env=dict(env, C2_BUILD="17.00-x86")).stdout.strip()
+    _k, t1, f1, c1 = run("cyc.c", "cyc5", "slot:b=-4", "slot:c=-8", "slot:a=-12", "slot:e=-16", "slot:d=8",
+                         "reg:nosuchvar=esi", "reg:n=nosuch")
+    _k, t2, f2, c2 = run("f.cpp", "cm", "reg:s=ebp", "spill:i")
+    return [sorted(f0), sorted(f1), same, len(c0) == len(c1) > 5 and all(len(x) == 6 for x in c0),
+            "# SUMMARY: 5 applied, 1 refused, 1 not reached" in t1,
+            [x for x in t2.splitlines() if x.startswith("# names ")],
+            "# note: no frame list" in t2, [(x[0], x[4], x[5]) for x in c2 if x[0] in ("_s$1", "_i$1", "t173")],
+            [x[1:4] for x in c2 if x[0] == "_s$1"]]
+
+
 def _many():
     """tests/data/c2f17/many.py on every x86 row: a batch against single compiles."""
     k = os.path.join(_tf.mkdtemp(prefix="c2f17_"), "rows.json")
@@ -373,6 +406,16 @@ def c2force17_tests():
           "a line that did nothing", _steps(),
           [[2, 0, 4, 0, 10, 11], ("21", "15"), ["step", "pieces", "now", "step", "now"], [("_a$1.13", "eax")],
            [_R12, _R12 + [("edx", "_x$1.12")]], True])
+    check("c2force17 17.00-x86 names: every frame element (name, offset after the lines' slot moves, size, index) and every "
+          "register candidate (web, tuples, register or spilled, #k), also with a refused and an unreached line and in a "
+          "function without frame elements; the probe compiles change no code", _names(),
+          [[("_a", -8, "4", "@3"), ("_b", 8, "4", "@0"), ("_c", -4, "4", "@4"), ("_d", -16, "4", "@1"), ("_e", -12, "4", "@2"),
+            ("_n", 8, "4", "@5")],
+           [("_a", -12, "4", "@3"), ("_b", -4, "4", "@0"), ("_c", -8, "4", "@4"), ("_d", 8, "4", "@1"), ("_e", -16, "4", "@2"),
+            ("_n", 8, "4", "@5")],
+           "True", True, True, ["# names _cm: 0 frame element(s), 7 register candidate(s); webs and tuples in hex"], True,
+           [("_s$1", "ebp", "#1"), ("_i$1", "spilled", "#1"), ("_i$1", "esi", "#2"), ("t173", "eax", "#1")],
+           [["1", "5", "3d"]]])
     jobs = [(c, t) for c, b in (("17.00-x86", 86), ("17.00", 64)) for t in _F17 if t[5] in (0, b)]
     with _cf.ThreadPoolExecutor(int(os.environ.get("C2F17_JOBS", "4"))) as ex:
         for (c, t), (got, n, same) in zip(jobs, ex.map(_f17, jobs)):

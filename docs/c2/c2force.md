@@ -4274,6 +4274,38 @@ Names: on x86 `s` and `_s` are the same variable; a C++ callee of an `inline` li
 value's name, temporaries included. A region that asks for a register again after `spill` took it away keeps it (its
 instruction cannot do without one; denying it twice crashed c2).
 
+### `names`: every name a line can use, in a fixed form (2026-12-30)
+
+A header that changes renumbers the front end's names in every later function (`_old$1$3617` becomes `$3639`, `t307`
+becomes `t339`), and a directive file then names things that are gone. `names` lists what the lines of one function can
+name, for the build the other lines give, so the names of two builds can be paired by position, web and tuple range:
+
+    uv run tools/c2force.py --c2 17.00-x86 SRC --func F --force names: [--directives FILE] -- FLAGS
+    uv run tools/prove_layout.py 0xVA [0xVA ..] --names          # a `forced` marker's own order and lines
+
+    # names _cyc5: 6 frame element(s), 20 register candidate(s); webs and tuples in hex
+    frame _b$2999 8 4 @0                 frame NAME OFFSET SIZE @INDEX
+    cand _n$1 1 5 e ecx #1               cand NAME WEB FIRST LAST REG|spilled #K
+
+`frame`: one row per stack element the frame packer placed, in its element order (`@INDEX` is what a slot line's
+`@IDX` takes); NAME as `slot`, `sswap` and `corder` take it; OFFSET after the lines' own slot moves; two elements may
+share an offset. `cand`: one row per region NColor allocated, in the order it took them; NAME as `reg`, `spill` and
+`prio` take it; WEB is the lifetime's number, FIRST and LAST the region's first and last tuple; the register is the
+one the region had after the lines' own `reg` and `spill` lines (a later step, NColTryToImproveAllocation, may still
+move it); `#K` is the row's place among the rows of that name, as `reg F NAME#K REG` counts. A lifetime in several
+regions (a split, or the rest of a spilled value) has several rows with one web. The head line always comes; an empty
+list comes with a `# note:` that says why (`no frame list`: the packer placed no element, so no slot line can name
+one). A refused or unreached line among the others changes nothing.
+
+It is not a kind of the DLL: `c2force17.names(fn, lines, compile_fn)` adds two lines the DLL refuses before it changes
+anything, `slot F no!such!element 0` (answered with the element list) and `reg F * no!such` (answered once per
+region no other reg line named; the regions a marker's own `reg * ecx` takes are read from that line's events, which
+is where a scrape of `reg * esi` came back empty), and, when the frame has elements, compiles once more with
+`slot F @K OFFSET-IT-HAS` per element (answered `same`, with the size). The probe compiles' code is the code of the
+lines alone (tests/probes/c2force17.py `_names`). Not listed: parameters the packer does not place, constants' `k`
+names (a constant's row has its temporary's name), block and scheduling numbers. With 512 reg lines or more (the DLL's
+limit) only the candidates they name are listed.
+
 ### Several files in one process: `compile_many` (x86, 2026-12-22)
 
 One traced compile is mostly start-up (wine, Python, cl, the compiler DLLs). For a search that compiles one source with 50 to

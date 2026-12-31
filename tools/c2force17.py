@@ -14,7 +14,8 @@ usage: c2force.py --c2 17.00|17.00-x86 SRC --func F [--force KIND:ARGS ...] [--l
           size or speed for the register allocator NColor alone, with or without the on|off); what the whole link decides (x86):
           frame:align=on|off|pad|pad+callee|pad-callee; where the prolog saves callee-saved registers (x86): shrinkwrap:off|on,
           shrinkwrap:REG=entry; lists only: blocks: flowlog: inlinelog: countslog: ncolsteps: (read by ncolsteps.py) ncollog: (NColor's regions: name,
-          constant, register, benefit, cost)
+          constant, register, benefit, cost) names: (every frame element and register candidate of the build the
+          other lines give, in a fixed form: `frame NAME OFFSET SIZE @INDEX`, `cand NAME WEB FIRST LAST REG|spilled #K`)
   --line  a line of the C2FORCE file as it is ('.' for FUNC: the function)"""
 import argparse
 import collections
@@ -34,7 +35,7 @@ import msvc  # noqa: E402
 ONE = ("csplit", "spill", "unspill", "swap")                              # KIND:ARG -> KIND FUNC ARG
 TWO = ("reg", "slot", "cwidth", "cjoin", "prio", "fpreg", "inline", "tailmerge", "codemotion", "blockmove", "headmerge",
        "ftail", "crossjump", "copyprop", "cse", "frame", "recalc", "recalcload")   # KIND:A=B -> KIND FUNC A B
-LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap", "ncollog", "ncolsteps")   # nothing forced
+LISTS = ("blocks", "flowlog", "inlinelog", "countslog", "countsmap", "ncollog", "ncolsteps", "names")   # nothing forced
 PROFILE = ("layout", "speed", "counts")
 KINDS = ONE + TWO + LISTS + PROFILE + ("scratch", "corder", "order", "hold", "conv", "sswap", "shrinkwrap")
 X64_DRIVER = {"reg", "slot", "corder", "cwidth", "inline", "inlinelog"}   # c2force.main64's own kinds
@@ -493,6 +494,90 @@ def expand_sswaps(lines, src, cl, keep, fn, compile_fn=None):
     return out
 
 
+NAMES_PROBE = "no!such!element"     # (no frame element has this name: the DLL answers a slot line for it with its list)
+NAMES_REG = "no!such"               # (no register has this name: the DLL answers a reg line with the candidate, unchanged)
+NAMES_HEAD = "# names %s: %d frame element(s), %d register candidate(s); webs and tuples in hex"
+MAXFD = 512                         # reg lines the DLL takes (c2trace.py MAXFD)
+
+
+def names(fn, lines, compile_fn):
+    """Every name a c2force line of function fn (c2's name of it) can use, in the build `lines` give (a marker's own
+    lines; none: the stock build) -> (frame rows, candidate rows, notes).
+      frame row  (NAME, OFFSET, SIZE, INDEX)   one per stack element the frame packer placed, in the packer's element
+                 order (INDEX: a slot line's @INDEX); NAME as a slot / sswap / corder line takes it; OFFSET after the
+                 lines' own slot moves
+      candidate  (NAME, WEB, FIRST, LAST, REG, K)   one per region NColor allocated, in the order it took them: NAME as a
+                 reg / spill / prio line takes it, WEB the lifetime's number, FIRST and LAST the region's tuple numbers
+                 (three hex strings), REG the register it had after the lines' own reg / spill lines ("spilled": none),
+                 K its place among the rows of that NAME (`reg FUNC NAME#K REG`)
+    compile_fn(lines, tag) -> the traced log of one forced compile. Nothing is forced beyond `lines`: the two probe
+    lines are refused by the DLL before it changes anything (a slot line for an element that does not exist, a reg line
+    for a register that does not exist), and the second compile's slot lines name each element's own offset (`same`).
+    One compile, two when the frame has elements (their sizes). A refused line among `lines` changes nothing here."""
+    def mine(x):
+        return x == fn or x == "_" + fn or "_" + x == fn
+    notes = []
+    asked = [x for x in lines if x.split()[:1] != ["names"]]
+    probe = asked + ["slot %s %s 0" % (fn, NAMES_PROBE)]
+    star = sum(x.split()[:1] == ["reg"] for x in asked) < MAXFD
+    if star:
+        probe.append("reg %s * %s" % (fn, NAMES_REG))
+    else:
+        notes.append("%d reg lines or more: only the candidates they name are listed" % MAXFD)
+    log = compile_fn(probe, "names")
+    slot = re.compile(r"^# c2force \d+ (applied|same|refused) (\S+) (\S+) elem (\d+) size (-?\d+) (-?\d+)(?: -> (-?\d+))?", re.M)
+
+    def sizes(text, size, moved):
+        for st, f, _nm, e, sz, _off, to in slot.findall(text):
+            if mine(f):
+                size[int(e)] = int(sz)
+                if st == "applied" and to:
+                    moved[int(e)] = int(to)
+    frame, size, moved = [], {}, {}
+    m = next((x for x in re.finditer(r"^# c2force \d+ refused (\S+) %s elem -1: missing \(no frame element of that name; "
+                                     r"the (\d+) elements: (.*)\)$" % re.escape(NAMES_PROBE), log, re.M) if mine(x.group(1))), None)
+    if not m:
+        notes.append("no frame list: c2's frame packer placed no element for this function (every value is in a "
+                     "register, a parameter read where the caller put it, or the packer never ran)")
+    else:
+        at = [x.rpartition("@")[::2] for x in m.group(3).split()]
+        if len(at) != int(m.group(2)):
+            notes.append("the DLL's element list is cut short: %d of %s elements" % (len(at), m.group(2)))
+        sizes(log, size, moved)
+        need = [k for k in range(len(at)) if k not in size]
+        if need:
+            # (after the lines' own: an element one of them moves is answered `duplicate`, with its size)
+            sizes(compile_fn(asked + ["slot %s @%d %s" % (fn, k, at[k][1]) for k in need], "names2"), size, {})
+        frame = [(n, moved.get(k, int(o)), size.get(k), k) for k, (n, o) in enumerate(at)]
+    cands, seen, count = [], {}, collections.Counter()
+    for st, f, var, web, gr, had, to, first, last in re.findall(
+            r"^# c2force \d+ (applied|same|refused) (\S+) (\S+) web ([0-9a-f]+) gr ([0-9a-f]+) #\d+ (\S+)"
+            r"(?: -> (\S+)| want \S+)? avail \S+ tup ([0-9a-f]+) ([0-9a-f]+)", log, re.M):
+        if not mine(f):
+            continue
+        reg = to if st == "applied" and to else had
+        row = [var, web, first, last, "spilled" if reg.startswith("r#") else reg, 0]
+        if (gr, first) in seen:                       # c2 asked again for a region (after a spill line took its register)
+            cands[seen[gr, first]][4] = row[4]
+            continue
+        count[var] += 1
+        row[5] = count[var]
+        seen[gr, first] = len(cands)
+        cands.append(row)
+    if not cands:
+        notes.append("no register candidates: NColor allocated no region in this function (compiled without "
+                     "optimisation, or it has no value to keep in a register)")
+    return frame, [tuple(x) for x in cands], notes
+
+
+def names_text(fn, frame, cands, notes):
+    """The listing `names:` prints: the head line, `frame NAME OFFSET SIZE @INDEX` per element, `cand NAME WEB FIRST LAST
+    REG|spilled #K` per candidate, then `# note: ...` lines. Always the head line, also when both lists are empty."""
+    return ([NAMES_HEAD % (fn, len(frame), len(cands))] +
+            ["frame %s %d %s @%d" % (n, o, "?" if s is None else s, k) for n, o, s, k in frame] +
+            ["cand %s %s %s %s %s #%d" % c for c in cands] + ["# note: " + x for x in notes])
+
+
 def status(kind, es):
     """applied / same / refused / bad / not reached, from the DLL's events for one line (the DLL names the kind instead
     of `applied` for prio, spill and unspill lines: a changed word is an application)."""
@@ -683,6 +768,13 @@ def main(argv):
     if a.directives:
         lines += [re.sub(r"\s#.*", "", x).strip() for x in c2force.file_lines(a.directives)]
     lines = [x for x in lines if x]
+    if any(x.split()[0] == "names" for x in lines):   # the names of the build the other lines give (no DLL kind)
+        lines = [x for x in lines if x.split()[0] != "names"]
+        if any(x.split()[0] == "sswap" for x in lines):
+            lines = expand_sswaps(lines, src, cl, os.path.join(keep, "frame"), fn)
+        print("\n".join(names_text(fn, *names(fn, lines, lambda ls, tag: compile17(src, cl, os.path.join(keep, tag), ls)[0]))))
+        if not lines:
+            return 0
     if not lines:
         sys.exit("c2force: nothing to force on cl 17.00 (--force, --line or --directives; --force blocks: lists a "
                  "function's blocks)")

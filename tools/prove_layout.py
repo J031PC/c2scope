@@ -13,6 +13,11 @@
   tools/prove_layout.py 0xVA --with KIND:ARGS [--with ...]    search the order with these lines in every compile (`frame:align=pad`,
                                            a register); --with lines:PATH takes a directives file of the project, as a
                                            marker's `lines PATH` does; byte-exact with them alone: proven without an order
+  tools/prove_layout.py 0xVA [...] --names   every name a c2force line of the function can use, in the build its marker
+                                           proves (a `forced` marker's order and lines, plus --with / --force lines;
+                                           else the plain build): `frame NAME OFFSET SIZE @INDEX` per stack element,
+                                           `cand NAME WEB FIRST LAST REG|spilled #K` per register candidate. Always
+                                           both lists, also when a line is refused (docs/c2/c2force.md "names")
   options: --repo DIR (default ../MSVC-2012-Decomp), --jobs N (3), --json FILE, --keep DIR
 
 The order is read off the original: the project's own comparison walks both versions from the entry and pairs their
@@ -682,6 +687,32 @@ def force(image, repo, va, path, keep, texts, record=False):
     return 0
 
 
+def names_of(image, repo, va, path, keep, given, texts=(), withs=()):
+    """--names: the text of c2force17.names for one function, built as `prove` builds a `forced` marker (its order, its
+    lines, the --with lines) or with the --force lines `texts` instead of the marker's."""
+    f = image.by_va[va]
+    _, o = compile_(repo, path, [], os.path.join(keep, "base"))
+    code = check.pick(image, o, f)
+    if not code:
+        return ["# 0x%08x %s: compiles no function that stands for it" % (va, path)]
+    lines = []
+    for x in withs:
+        lines += given_lines(repo, code.name, ["lines " + x[6:]]) if x.startswith("lines:") else [c2force17.line_of(x, code.name)]
+    if texts:
+        lines = [c2force17.line_of(x, code.name) for x in texts if x.split(":")[0] != "names"] + lines
+    elif given:
+        parts = markers.forced_parts(given)
+        if parts is None:
+            return ["# 0x%08x %s: the project's markers.py cannot read this marker (%s)" % (va, path, given)]
+        lines = (["layout %s %s" % (code.name, parts[0])] if parts[0] else []) + given_lines(repo, code.name, parts[1]) + lines
+    run = lambda ls, tag: compile_(repo, path, ls, os.path.join(keep, tag))[0]     # noqa: E731
+    if any(x.startswith("sswap ") for x in lines):
+        lines = c2force17.expand_sswaps(lines, os.path.join(repo, path), cl_flags(repo, path), os.path.join(keep, "frame"),
+                                        code.name, compile_fn=lambda ls, k: compile_(repo, path, ls, k))
+    return ["# 0x%08x %s  %d line(s) of the build: %s" % (va, path, len(lines), "; ".join(marker_text(x) for x in lines)[:300])] + \
+        c2force17.names_text(code.name, *c2force17.names(code.name, lines, run))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("va", nargs="*")
@@ -694,6 +725,8 @@ def main():
                     "order. A `forced` marker is checked with its lines and these (c2count.py counts: the counters' "
                     "places in a byte-exact build, --with countsmap: --with speed:off)")
     ap.add_argument("--record", action="store_true")
+    ap.add_argument("--names", action="store_true", help="list the frame elements and register candidates of each "
+                    "function's proof build, in a fixed form; nothing is proven or recorded")
     ap.add_argument("--json")
     ap.add_argument("--keep")
     a = ap.parse_args()
@@ -702,6 +735,13 @@ def main():
     image, (marks, _p) = target.Image(), markers.read()
     want = [int(x, 16) for x in a.va] or sorted(v for v, m in marks.items() if m[0] in ("layout", "forced"))
     keep = a.keep or tempfile.mkdtemp(prefix="prove_layout_")
+    if a.names:
+        if not a.va or (a.force and len(want) != 1) or any(v not in marks for v in want):
+            sys.exit("prove_layout: --names takes addresses that have a marker in src/ (one with --force)")
+        for v in want:
+            print("\n".join(names_of(image, repo, v, marks[v][2], os.path.join(keep, "%x" % v),
+                                     marks[v][1] if marks[v][0] == "forced" else "", a.force, a.withs)), flush=True)
+        return 0
     if a.force:
         if len(want) != 1 or want[0] not in marks:
             sys.exit("prove_layout: --force takes one address that has a marker in src/")
