@@ -348,6 +348,14 @@ def main():
             note = "" if c_o == c_d else fewer_note(c_o, c_d, ns, have)
             more = []
             if len(ns) > 1:
+                # the draft's own count per name stays visible: one of the names may be calls the original expands
+                per = "%s: %s in the draft, %d in the original" % (
+                    ", ".join(ts), " + ".join("%s %d" % (n, nd[n]) for n in ns), c_o)
+                eq = [n for n in ns if nd[n] == c_o]
+                if c_o != c_d and len(eq) == 1:
+                    per += " (%s alone has the original's count: the original probably expands, or lacks, the %d " \
+                           "call(s) of %s)" % (eq[0], c_d - c_o, " / ".join(n for n in ns if n != eq[0]))
+                note, more = "", [per] + [note] * bool(note)
                 more.append("%d draft names at one address of the original, counted as one callee (identical functions "
                             "folded by the linker, or one function under two names)" % len(ns))
             if len(ts) > 1:

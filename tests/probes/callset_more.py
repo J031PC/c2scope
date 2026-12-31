@@ -31,6 +31,13 @@ def callset_more_tests():
            bool(re.search(r"\?\?0Vector3@@QAE@ABU0@@Z = 0x4098a0\s+2\s+2\s+paired by --names", out)),
            bool(re.search(r"\?one@@YAXH@Z / \?uno@@YAXH@Z = 0x500100 \[\?one@@YAXH@Z\]\s+2\s+2 .*paired by the names file", out)),
            "unrelated" in out), (True, True, True, False))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "callset.py"), os.path.join(D, "fold_orig.s"),
+                        os.path.join(D, "fold_draft.s")], capture_output=True, text=True, cwd=HERE).stdout
+    check("callset: two draft names merged at one address of the original keep their own counts in the row (a "
+          "constructor the original expands is not hidden in the sum)",
+          bool(re.search(r"\?\?0Entry@@QAE@XZ / \?DoInsertValue@@QAEXH@Z = 0x476fe0\s+3\s+4\s+0x476fe0: "
+                         r"\?\?0Entry@@QAE@XZ 2 \+ \?DoInsertValue@@QAEXH@Z 2 in the draft, 3 in the original; draft \+1", r)),
+          True)
     out = run("--sequence")
     sq = out.split("call sequence:")[-1]
     check("callset --sequence: the ordered call lists aligned; a call that moved is one - and one +, each with its address",

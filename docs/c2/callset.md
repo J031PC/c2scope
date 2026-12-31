@@ -35,6 +35,9 @@ Reading it:
 - Several draft names for one address (`?one@@.. / ?uno@@.. = 0x500100`): one row, the calls summed. The linker folds
   identical functions into one address, and one function can be declared under two names in a draft; counted apart,
   each name would be a row with another count.
+  The row keeps the draft's count per name (`0x476fe0: ??0Entry.. 2 + ?DoInsertValue.. 2 in the draft, 3 in the
+  original`): when the sums differ, one of the names may be calls the original expands inline (a constructor), which
+  the sum alone hides; a name whose own count equals the original's is said.
 - `compiler-inserted helpers ...`: `__security_check_cookie`, `__chkstk` / `__alloca_probe*`, `_ftol2*`, `__EH_prolog*`,
   `___CxxFrameHandler*`, `__RTC_*` on one side only (or another number of times) are a flag or a frame property, said
   per helper, not an inlining difference; they stand in their own section and are not paired with a call of the
