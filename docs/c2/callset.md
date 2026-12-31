@@ -24,6 +24,11 @@ Reading it:
   so its row says `N site(s) merged or missing in the draft (the callee is external: no body to expand)`: two identical
   call sequences tail-merged on one side (`c2trace.py merges`), or code one side lacks; `--sequence` shows where.
   With two bare listings the tool cannot tell and says both (`expands .., or they are merged / missing`).
+- An import is `call dword ptr [0x13cc2bc]` in the original (the import table's slot) and `__imp__NAME` in the
+  draft. Both are counted as direct calls and usually paired by the alignment. When they are not, neither row says
+  `expands` (nothing to expand), and the two are suggested as one callee when their counts are equal: by the places
+  of their calls in the two sequences, or, failing that, as the only slot and the only `__imp_` name with that count
+  (`probably one import each`). A `--names-file` row with the slot's address (`13cc2bc HeapAlloc`) pairs them.
 - An address never aligned: ours expands every site of that callee (or has it under a name the alignment never met).
   A name never aligned: the original expands every site.
 - Several addresses for one name: overloads behind one alignment, or a misalignment; read those rows by hand.

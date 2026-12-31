@@ -1,0 +1,10 @@
+00401000 push 0x10
+00401002 call dword ptr [0x13cc2bc]
+00401008 push esi
+00401009 mov esi, eax
+0040100b call 0x402000
+00401010 push 0x20
+00401012 call dword ptr [0x13cc2bc]
+00401018 call 0x403000
+0040101d pop esi
+0040101e ret

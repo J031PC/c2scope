@@ -113,3 +113,25 @@ def callset_external_tests():
 
 
 callset_external_tests()
+
+
+def callset_import_tests():
+    # an import: `call dword ptr [0xSLOT]` in the original, `__imp__NAME` in the draft (imp2_*.s, written by hand)
+    D = os.path.join(HERE, "tests", "data", "callset")
+    run = lambda *a: subprocess.run([sys.executable, os.path.join(HERE, "tools", "callset.py"),
+                                     os.path.join(D, "imp2_orig.s"), os.path.join(D, "imp2_draft.s")] + list(a),
+                                    capture_output=True, text=True, cwd=HERE).stdout
+    out = run()
+    check("callset: an import table slot and an `__imp_` symbol that the alignment does not pair: neither row says "
+          "`expands`, and the two are suggested as one with the --names line",
+          ("an import table slot, or a function pointer global): nothing to expand" in out,
+           "an import: nothing to expand" in out,
+           "dword ptr [0x13cc2bc] and __imp__HeapAlloc@12, 2 call(s) each: --names 13cc2bc=__imp__HeapAlloc@12" in out),
+          (True, True, True))
+    out = run("--names-file", os.path.join(D, "imp2_names.txt"))
+    check("callset --names-file: a row for the import table slot's address pairs it with the draft's `__imp_` name",
+          bool(re.search(r"__imp__HeapAlloc@12 = dword ptr \[0x13cc2bc\] \[HeapAlloc\]\s+2\s+2\s+paired by the names file",
+                         out)), True)
+
+
+callset_import_tests()

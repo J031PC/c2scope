@@ -359,11 +359,15 @@ def main():
             note = "; ".join([note] * bool(note) + more)
         elif ts:
             text = tname(ts[0]) + " (never aligned with a draft call)"
-            note = "ours expands every site, or calls it under another name"
+            note = ("a call through an absolute address (an import table slot, or a function pointer global): "
+                    "nothing to expand; ours calls it under another name (an `__imp_` symbol), or lacks these calls"
+                    if "[" in ts[0] else "ours expands every site, or calls it under another name")
             lone_o.append(ts[0])
         else:
             text = ns[0] + " (never aligned)"
-            note = "the original expands these sites, or calls it under another address"
+            note = ("an import: nothing to expand; the original calls it under another address (its import table "
+                    "slot, `call dword ptr [0x..]`), or lacks these calls" if "__imp_" in ns[0] else
+                    "the original expands these sites, or calls it under another address")
             lone_d.append(ns[0])
         for x in ts:
             canon[("o", x)] = text
@@ -381,6 +385,15 @@ def main():
     sd = [(canon[("d", n)], n, "+0x%x" % d.addrs[j]) for j, n in cd]
     suggest = [(t, n, no[t]) for t, n in suggestions(so, sd, [(canon[("o", t)], t) for t in lone_o],
                                                      [(canon[("d", n)], n) for n in lone_d])]
+    # an import on both sides under two spellings: a call through an absolute address (the IAT slot) in the original,
+    # an `__imp_` symbol in the draft, the same number of calls, and no other such pair with that number
+    imports = []
+    slot = [t for t in lone_o if "[" in t and addr_of(t) is not None and not any(t == x[0] for x in suggest)]
+    imps = [n for n in lone_d if "__imp_" in n and not any(n == x[1] for x in suggest)]
+    for t in slot:
+        same = [n for n in imps if nd[n] == no[t]]
+        if len(same) == 1 and sum(1 for u in slot if no[u] == no[t]) == 1:
+            imports.append((t, same[0], no[t]))
     diff = [r for r in rows if r[1] != r[2]]
     print("direct calls: original %d to %d callees, draft %d to %d; %d callee(s) with another count" % (
         len(co), len(no), len(cd), len(nd), len(diff)))
@@ -398,6 +411,12 @@ def main():
         for t, n, c in suggest:
             ad = addr_of(t)
             print("  %s and %s, %d call(s) each: --names %s=%s" % (tname(t), n, c, "%x" % ad if ad is not None else t, n))
+    if imports:
+        print("\nprobably one import each (a call through an absolute address in the original, the import table's "
+              "slot, and an `__imp_` symbol in the draft, the same number of calls; a suggestion, counted as different "
+              "callees until you confirm it; a --names-file row `SLOTADDR NAME` does the same):")
+        for t, n, c in imports:
+            print("  %s and %s, %d call(s) each: --names %x=%s" % (tname(t), n, c, addr_of(t), n))
     if io != idr:
         print("\nindirect calls by form (original / draft):")
         for f in sorted(set(io) | set(idr), key=lambda f: -abs(io[f] - idr[f])):
@@ -440,6 +459,7 @@ def main():
             json.dump(dict(rows=[dict(callee=r[0], original=r[1], draft=r[2], note=r[3]) for r in rows],
                            helpers=[dict(callee=r[0], original=r[1], draft=r[2], note=r[3]) for r in helpers],
                            suggest=[dict(original=t, draft=n, calls=c) for t, n, c in suggest],
+                           imports=[dict(original=t, draft=n, calls=c) for t, n, c in imports],
                            sequence=seq, indirect=dict(original=io, draft=idr)), f, indent=1)
     return 0
 
