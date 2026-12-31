@@ -140,6 +140,16 @@ So the form of the temporary (default argument, written out, inside an inline he
 Which temporaries share is the packer's ordinary rule (section 1) on their lifetimes; this probe says nothing about
 longer functions.
 
+### 1c. A result assigned to a declared variable against a declaration with an initializer **[C]**
+
+Compiled with cl 14.00 and 15.00, `/O2 /EHsc` (tests/data/slotwant/init.cpp, init_orig.cpp; a class with a
+destructor, an inline helper `V mk(const V&)` called twice with a temporary argument). `V v; .. v = mk(V(..));`
+makes a temporary for the call's result that is copied to `v`; the two calls' argument temporaries then share one
+slot and the result temporary has its own. `V v = mk(V(..));` builds the result in `v`: one element fewer, and the
+two argument temporaries each get a slot (the frame is 84 bytes both ways). `slotwant.py` has it as the lever
+`init:V` for a want that names a temporary of such a statement. Without the destructor (no EH frame) the argument
+temporaries shared one slot in both spellings.
+
 ## 2. Probe addresses per build (hooks key `slots`)
 
 `c2trace.py slots` uses 18 hooks, in the order of `c2slots.ROLES`; 14.00's are `c2slots.HOOKS`, the others are

@@ -78,6 +78,7 @@ Two consequences the tool's "why" line prints when they apply:
    | `widen:X@L` | the declaration (builtin or array type, no initializer) moved to the function body's first line | conf+ |
    | `share:X,Y` | Y's declaration blanked, its uses renamed X, X declared in the block holding both (same type) | with:X,Y |
    | `size:X@L=N` | the array's dimension for N bytes | size: |
+   | `init:V@L` | for a want (`apart:` / `with:`) that names a compiler temporary of the statement `V = EXPR;` at L, V declared `T V;` before it in the same block and not mentioned in between: `T V = EXPR;` (the result built in V, no temporary copied to it; the arguments of an inlined call in EXPR get other slot partners; slots.md 1c) | one element fewer |
 
    plus narrow / narrow-late / widen for every named element of the unmet wants (the model cannot see a scope
    change's effect on LiveOnDef exactly: these are tried anyway). Scope levers are made only for address-taken

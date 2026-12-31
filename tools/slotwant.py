@@ -48,6 +48,9 @@ our listing: any other element lives from its definitions to its uses whatever i
                an address-taken X then lives from the start                                          -> conf+:X,*
   share:X,Y    one variable for both: Y's declaration deleted and its uses renamed to X, X widened to the block that
                holds both (same declared type)                                                      -> one element
+  init:V       for a want that names a compiler temporary of the statement `V = EXPR;`, V declared `T V;` before
+               it: `T V = EXPR;` (the result built in V, no temporary copied to it: the expression's temporaries,
+               the arguments of an inlined call, get other partners)                       -> one element fewer
   size:X=N     an array's dimension changed (X's type is the original's: check it against what the code needs)
 uses:/pos: edits have no catalogue lever (a use count is the number of frame operands in the final code); they are
 printed as the model's answer only.
@@ -806,6 +809,37 @@ def lever_narrow(src, d, late=False):
     return Edit(("narrow-late:" if late else "narrow:") + "%s@L%d" % (d.name, src.line_of(d.st)), what, reps)
 
 
+def lever_init(src, body, line):
+    """The statement on source line `line` is `NAME = EXPR;` and NAME was declared `T NAME;` earlier in the same
+    block, with no mention in between: the declaration deleted and the statement written `T NAME = EXPR;`. The
+    result of EXPR is then built in NAME instead of in a temporary that is copied to it: one frame element fewer,
+    and the temporaries of the expression (the arguments of an inlined call) get other partners in the packer."""
+    o, c = body
+    for bo, bc in src.blocks(o, c):
+        sts = src.statements(bo, bc)
+        for st, en in sts:
+            seg = src.m[st:en]
+            lead = len(seg) - len(seg.lstrip())
+            if src.line_of(st + lead) != line:
+                continue
+            mm = re.match(r"\s*([A-Za-z_]\w*)\s*=(?!=)", seg)
+            if not mm or mm.group(1) in KEYWORDS:
+                continue
+            name = mm.group(1)
+            d = find_decl(src, body, name, line)
+            if not d or d.init or d.multi or d.dims or d.block != (bo, bc) or d.st >= st:
+                continue
+            if any(src.ident_at(name, s2, e2) for s2, e2 in sts if d.en <= s2 < st):
+                continue
+            pos = st + mm.start(1)
+            return Edit("init:%s@L%d" % (name, line),
+                        "`%s %s = ..;` at L%d: the declaration of L%d and the assignment as one statement" % (
+                            d.type, name, line, src.line_of(d.st + len(src.text[d.st:d.en]) -
+                                                            len(src.text[d.st:d.en].lstrip()))),
+                        [(d.st, src.text[d.st:d.en], _blank(src.text[d.st:d.en])), (pos, "", d.type + " ")])
+    return None
+
+
 def lever_widen(src, body, d):
     if d.init or d.multi or not (d.dims or base_type_builtin(d.type)):
         return None
@@ -967,6 +1001,12 @@ def levers_for(src, body, s, model_rows, wants, focus, addr=None):
                     if scoped(w.a if d is da else w.b):
                         add(lever_narrow(src, d), w.label(s))
                         add(lever_narrow(src, d, late=True), w.label(s))
+    for w in wants:                         # a compiler temporary of the want: the statement it belongs to
+        if w.kind in ("apart", "with"):
+            for i in (w.a, w.b):
+                L = s["listing"].get(i) or {}
+                if (L.get("lname") or "").startswith(("$T", "tv")) and L.get("line"):
+                    add(lever_init(src, body, L["line"]), w.label(s))
     for i in sorted(focus, key=lambda i: -E[i]["size"]):
         d = decl(i) if scoped(i) else None
         if d:

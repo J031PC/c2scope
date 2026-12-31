@@ -98,3 +98,31 @@ def slotwant_compile_tests():
 
 
 slotwant_compile_tests()
+
+
+def slotwant_init_tests():
+    """init.cpp / init_orig.cpp (/O2 /EHsc, a class with a destructor): `V v; .. v = mk(V(..));` against
+    `V v = mk(V(..));`. The original keeps the two calls' argument temporaries apart; the lever init: gives that."""
+    D = os.path.join(HERE, "tests", "data", "slotwant")
+    d = tempfile.mkdtemp()
+    sw = [sys.executable, os.path.join(HERE, "tools", "slotwant.py")]
+    kd = os.path.join(d, "o")
+    subprocess.run(sw + [os.path.join(D, "init_orig.cpp"), "--func", "f", "--diag", "--keep", kd, "--", "/O2", "/EHsc"],
+                   capture_output=True, text=True, cwd=HERE)
+    asm = os.path.join(kd, "base", "init_orig.asm")
+    if not os.path.exists(asm):
+        check("slotwant init.cpp: the original's compile", False, True)
+        return
+    o = orig_from_listing(asm, "?f@@YAXH@Z", os.path.join(d, "orig.s"))
+    r = subprocess.run(sw + [os.path.join(D, "init.cpp"), "--func", "f", "--orig", o, "--keep", os.path.join(d, "k"),
+                             "--jobs", "2", "--", "/O2", "/EHsc"], capture_output=True, text=True, cwd=HERE).stdout
+    if VERBOSE:
+        print(r[-3000:])
+    top = re.findall(r"^  \[\d+\] (\S+)\s+(WANT|better|no|worse)", r, re.M)
+    check("slotwant init.cpp: the want `apart:` of two argument temporaries is derived; the lever init:v (declaration "
+          "and assignment as one statement) is compiled and gives the original's packing",
+          (bool(re.search(r"from apart:\$T\d+,\$T\d+", r)), top[0] if top else None,
+           "-> V v = mk(V(src(n + 2), u.y, u.z, 3));" in r), (True, ("init:v@L10", "WANT"), True))
+
+
+slotwant_init_tests()
