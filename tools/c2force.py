@@ -6465,6 +6465,68 @@ def report_regs(dirs, ev, echo, fn0, fn1, fname, asm_vs, asm0, xdirs, dead, base
     _rows_out(json.loads(m.c2force("regs", text)), base, dead, counts)
 
 
+def report_regs64_py(dirs, ev, echo, fname, rec0, rec1, dead, base, counts):
+    """One line per x64 reg directive (index k) and its events; counts and dead are added to."""
+    final = {c["name"]: c for c in (rec1 or {}).get("cands", [])}
+    for k, (f, v, r) in enumerate(dirs):
+        es = ev.get(k, [])
+        head = "  reg %-12s %-6s" % (v, r)
+        if echo.get(k) in ("unsupported", "bad"):
+            print(head + " BAD directive (the DLL could not read it)")
+            counts["bad"] += 1
+            dead.add(base + k)
+            continue
+        if not es:
+            print(head + " not reached: " + not_reached64(rec0 if f == fname else None, v))
+            counts["not reached"] += 1
+            dead.add(base + k)
+            continue
+        for e in es:
+            if e["what"] in ("applied", "same"):
+                c = final.get(e["var"])
+                fin = [x for x in (c or {}).get("final") or [] if x != "-"]
+                undone = ""
+                if fin and master64(e["want"]) not in {master64(x) for x in fin}:
+                    undone = "; UNDONE later: final %s%s" % (",".join(fin), " (given back by NColPostspill)" if any(
+                        master64(g) == master64(e["want"]) for g in (rec1 or {}).get("given", [])) else "")
+                if e["what"] == "applied":
+                    print(head + " applied  %s region #%d %x..%x: %s -> %s%s%s" % (
+                        e["var"], e["nth"], e["first"], e["last"], e["had"], e["want"],
+                        "; a partial cover, as NColBestCoverage takes one (%s)" % e["why"][len("partial ("):-1]
+                        if (e.get("why") or "").startswith("partial (") else "", undone))
+                else:
+                    print(head + " applied  %s region #%d %x..%x: already %s (the compiler's own choice)%s" % (
+                        e["var"], e["nth"], e["first"], e["last"], e["had"], undone))
+            else:
+                why = e["why"] or "?"
+                if why.startswith("interferes"):
+                    why = "interferes: " + holder64(rec1, e)
+                print(head + " REFUSED  %s region #%d %x..%x: kept %s; %s; useable %s" % (
+                    e["var"], e["nth"], e["first"], e["last"], e["had"], why, ",".join(e["avail"])))
+        kinds = {e["what"] for e in es}
+        counts["refused" if kinds == {"refused"} else "applied"] += 1
+        if kinds == {"refused"}:
+            dead.add(base + k)
+
+
+def _rec64(rec):
+    """The part of an NColor record report.rs reads."""
+    if rec is None:
+        return None
+    return {"cands": [{"name": c["name"], "regions": [{k: r.get(k) for k in ("reg", "first", "last")} for r in c.get("regions", [])],
+                       "final": c.get("final") or []} for c in rec.get("cands", [])], "given": list(rec.get("given", []))}
+
+
+def report_regs64(dirs, ev, echo, fname, rec0, rec1, dead, base, counts):
+    try:
+        rows = _rs_report_rows("regs64", dirs, base, ev, echo, fname=fname, rec0=_rec64(rec0), rec1=_rec64(rec1))
+    except (TypeError, ValueError, KeyError, AttributeError):
+        rows = None
+    if rows is None:
+        return report_regs64_py(dirs, ev, echo, fname, rec0, rec1, dead, base, counts)
+    _rows_out(rows, base, dead, counts)
+
+
 def report_swaps(xdirs, base, ev, echo, dead=None, fev=None, fn0=None, fn1=None, bev=None, pev=None, gev=None, dev=None):
     """One line per swap / fpreg / spill / prio directive (index base + k); -> Counter of outcomes."""
     dead = set() if dead is None else dead
@@ -8734,46 +8796,7 @@ def main64(argv):
                                                           "  (derived)" if derived is not None else ""))
     counts = collections.Counter()
     dead, base = set(), 0                       # directives that did nothing: left out of --write-directives
-    final = {c["name"]: c for c in (rec1 or {}).get("cands", [])}
-    for k, (f, v, r) in enumerate(dirs):
-        es = ev.get(k, [])
-        head = "  reg %-12s %-6s" % (v, r)
-        if echo.get(k) in ("unsupported", "bad"):
-            print(head + " BAD directive (the DLL could not read it)")
-            counts["bad"] += 1
-            dead.add(base + k)
-            continue
-        if not es:
-            print(head + " not reached: " + not_reached64(rec0 if f == fname else None, v))
-            counts["not reached"] += 1
-            dead.add(base + k)
-            continue
-        for e in es:
-            if e["what"] in ("applied", "same"):
-                c = final.get(e["var"])
-                fin = [x for x in (c or {}).get("final") or [] if x != "-"]
-                undone = ""
-                if fin and master64(e["want"]) not in {master64(x) for x in fin}:
-                    undone = "; UNDONE later: final %s%s" % (",".join(fin), " (given back by NColPostspill)" if any(
-                        master64(g) == master64(e["want"]) for g in (rec1 or {}).get("given", [])) else "")
-                if e["what"] == "applied":
-                    print(head + " applied  %s region #%d %x..%x: %s -> %s%s%s" % (
-                        e["var"], e["nth"], e["first"], e["last"], e["had"], e["want"],
-                        "; a partial cover, as NColBestCoverage takes one (%s)" % e["why"][len("partial ("):-1]
-                        if (e.get("why") or "").startswith("partial (") else "", undone))
-                else:
-                    print(head + " applied  %s region #%d %x..%x: already %s (the compiler's own choice)%s" % (
-                        e["var"], e["nth"], e["first"], e["last"], e["had"], undone))
-            else:
-                why = e["why"] or "?"
-                if why.startswith("interferes"):
-                    why = "interferes: " + holder64(rec1, e)
-                print(head + " REFUSED  %s region #%d %x..%x: kept %s; %s; useable %s" % (
-                    e["var"], e["nth"], e["first"], e["last"], e["had"], why, ",".join(e["avail"])))
-        kinds = {e["what"] for e in es}
-        counts["refused" if kinds == {"refused"} else "applied"] += 1
-        if kinds == {"refused"}:
-            dead.add(base + k)
+    report_regs64(dirs, ev, echo, fname, rec0, rec1, dead, base, counts)
     kecho = {k: echo.get(len(dirs) + len(live) + k) for k in range(len(kdirs))}   # before the slot lines' renumbering
     if sdirs:
         sev0, sev = slot_log(log1), {}

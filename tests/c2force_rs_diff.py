@@ -645,6 +645,45 @@ def row_report_cases():
     return n, bad
 
 
+def regs64_cases():
+    """The x64 reg report rows (report.rs regs64) against the Python, on made-up NColor records and events."""
+    import contextlib, io, random
+    R = random.Random(64)
+    n = bad = 0
+    regs = ["rax", "rbx", "r8", "r12d", "esi", "xmm0", "xmm7", "dxmm3", "-"]
+    for _ in range(500):
+        def rec():
+            return {"cands": [{"name": nm, "regions": [{"reg": R.choice(regs), "first": a_, "last": a_ + R.randint(0, 40)}
+                                                       for a_ in R.sample(range(0, 200), R.randint(0, 3))],
+                               "final": R.choice([None, [], ["-"], [R.choice(regs)], ["rbx", "-"]])}
+                              for nm in R.sample(["p$1", "p$2", "q", "tv64", "i$3", "x"], R.randint(0, 5))],
+                    "given": R.sample(regs, R.randint(0, 2))}
+        rec0, rec1 = R.choice([None, rec()]), R.choice([None, rec()])
+        dirs, ev, echo = [], {}, {}
+        for k in range(R.randint(1, 4)):
+            v = R.choice(["p", "p$1", "q", "q#1", "q#9", "nosuch", "tv64"])
+            dirs.append((R.choice(["F", "F", "G"]), v, R.choice(["rbx", "r12", "xmm6"])))
+            if R.random() < 0.7:
+                ev[k] = [dict(what=R.choice(["applied", "same", "refused"]), func="F", var=R.choice(["p$1", "q", "tv64", "zz"]), web=5,
+                              nth=R.randint(1, 3), had=R.choice(regs), want=R.choice(regs[:8] + ["weird"]), avail=["rbx", "rsi"],
+                              first=R.randint(0, 100), last=R.randint(100, 240),
+                              why=R.choice([None, "interferes", "partial (rbx over 10..20)", "byte"])) for _k in range(R.randint(1, 2))]
+            if R.random() < 0.1:
+                echo[k] = "bad"
+        res = []
+        for py in (True, False):
+            dead, counts, buf = set(), collections.Counter(), io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                (C.report_regs64_py if py else C.report_regs64)(dirs, ev, echo, "F", rec0, rec1, dead, 0, counts)
+            res.append((buf.getvalue(), sorted(dead), dict(counts)))
+        n += 1
+        if res[0] != res[1]:
+            bad += 1
+            if bad <= 3:
+                print("DIFF report regs64 %s\n  py %r\n  rs %r" % (dirs, res[0], res[1]))
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -769,6 +808,8 @@ def main():
         mn, mbad = plain_report_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = row_report_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = regs64_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0
