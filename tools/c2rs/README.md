@@ -16,7 +16,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/sched` | lib | the scheduler replays: c2sched_x64.py's `simulate` / `check` (K8, Atom), schedwant.py's `analyse` (x86 Region with the P6 / P5 / shortcut replay, x64 Region17 with replay17), c2sched.py on a kept log (parse, `--verify`, report) |
 | `crates/trace` | lib | reading c2trace.dll's logs: c2trace._split (the event-line tokenizer), c2regs.parse + export (`c2scope trace regs LOG --export PATH`), a JSON value with Python's key order and `json.dumps` text |
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
-| `crates/inlinefind` | lib | the engine of tools/inlinefind.py: machine code as values (codeflow.py), the image index, the search for inlined functions, the project library: `c2scope inlinefind index`, `lib`, `scan` |
+| `crates/inlinefind` | lib | tools/inlinefind.py: machine code as values, the image index, the search for inlined functions, the project library, the lists: `c2scope inlinefind index`, `lib`, `scan`, `find`, `leads`, `expanded` |
 | `crates/c2scope` | bins `c2scope`, `rasim` | the command line |
 | `crates/pyext` (package `c2scope-py`) | cdylib `c2scope_py` | the in-process fast paths tools/x64metrics.py and tools/c2trace.py load (pyo3, abi3) |
 
@@ -71,11 +71,10 @@ it, which runs when the engine is not built.
   c2regs' values); `c2trace.py regs --log LOG --export PATH --export-only` runs `c2scope trace regs`.
   `tools/ncolsim.py prio | replay | sim | ilin` run `c2scope ncolsim` (whatif and the il* commands are Python only).
   tests/trace_saved.py holds saved answers of the first, tests/ncolsim_rs_diff.py diffs the second with its Python; docs/c2/tracer.md "Rust: the trace reader", docs/c2/ncolor.md section 14.
-- `c2scope inlinefind-dump` prints what `crates/inlinefind` computes; tests/inlinefind_rs_diff.py holds it against
-  tools/codeflow.py and judge.py: random expressions, opcodes, cases, objects, an image and its index (`image EXE LIST`
-  takes any image; Mount & Blade's 4,080 functions in about 20 s). A change to codeflow.py or to judge.py's
-  constructors has to be made in the crate too.
-- For the tools with Python code beside the engine (slots, scheduler, ncolsim, inlinefind), `C2SCOPE_PY=1` picks it. The
+- `tools/inlinefind.py` starts `c2scope inlinefind`; in Python are only the compile of `lib`'s units and, for
+  `leads --image --drafts`, neartriage's alignment of each draft. `c2scope inlinefind-dump` prints what
+  `crates/inlinefind` computes; tests/inlinefind_saved.py holds saved answers of it and of every command.
+- For the tools with Python code beside the engine (slots, scheduler, ncolsim), `C2SCOPE_PY=1` picks it. The
   outputs are the same: `tests/slots_rs_diff.py` and `tests/sched_rs_diff.py` diff the two on every snapshot, export and
   kept trace on disk (`slots_sched_rs_tests` runs their `--smoke` subsets).
 - symkeys' text constants (the constructs behind an edit, a temporary's creator) are in `crates/symkeys/src/text.rs`.

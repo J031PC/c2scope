@@ -29,8 +29,9 @@ again and no longer reported, the draft has it now, or not known because the row
 A line of `--drafts`: `{"va", "obj", "func", "ob0", "unit"}`. `ob0` is the unit's /Ob0 object: from it the scan reads what the
 draft's *source* calls, so that a helper the source has is no lead. `{"va", "unit", "error"}` for a draft that does not compile.
 
-The search runs in Rust (`tools/c2rs`, `c2scope inlinefind`); without that binary, or with `C2SCOPE_PY=1`, the Python engine in
-inlinefind.py gives the same hits some 50 times slower. A LIB belongs to the engine that made it.
+The tool is Rust (`tools/c2rs/crates/inlinefind`, `c2scope inlinefind`) and needs the engine built; `inlinefind.py` starts it,
+compiles the units of `lib`, and for `leads --image --drafts` aligns each draft with the original (`neartriage.py`). A LIB made
+by an earlier version is refused: run `lib` again.
 
 `--functions` is the image's function list: `VA SIZE [NAME]` lines, a CSV with a header, or JSONL (a `corpus.py` corpus
 works). The first use builds an index of the image under `work/inlinefind` (0.2 s for 4,000 functions).
@@ -45,13 +46,13 @@ Two sources; either works alone (`--no-image-helpers`, or no `--lib`).
   static function a unit calls gets a body of its own; no appendix that takes addresses is needed (which cannot name
   private members, constructors or overloads). An /Ob0 body still *calls* the inline functions it uses, and in the
   original those calls are gone too. So each candidate exists twice: as compiled, and with those calls replaced by the
-  callee's instructions (`codeflow.splice`: at machine level the arguments already lie where the callee reads them).
+  callee's instructions (`splice`, crates/inlinefind/src/code.rs: at machine level the arguments already lie where the callee reads them).
 
 When both have the function (the same name, or the same code) the hit shows the address and the source name.
 
 ## 2. The representation, and why
 
-Each function becomes **values** (`tools/codeflow.py`): every compare, store, call and result as an expression over the
+Each function becomes **values** (crates/inlinefind/src/flow.rs): every compare, store, call and result as an expression over the
 function's inputs, with blocks joined by their branches. Registers, frame slots, spills, copies, instruction choice and
 the order inside a block are gone, and those are what an inlined copy changes. What was considered:
 
@@ -62,7 +63,7 @@ the order inside a block are gone, and those are what an inlined copy changes. W
 - *lift2il.py / il2c_lift.py*: aim at IL and C++ that recompiles; far more machinery per function, and code the lifter
   refuses would hide the function.
 - *judge.py*: the right kind of value, for two whole functions that are meant to be equal. It stops at an instruction
-  it does not know and names every value anew at a block's start. codeflow uses judge's expression algebra (sums, masks,
+  it does not know and names every value anew at a block's start. The analysis uses judge.py's expression algebra (sums, masks,
   canonical compares), follows values across blocks and loops, gives an unknown instruction's result a fresh name and
   goes on.
 
@@ -121,7 +122,7 @@ With `--draft`, each hit ends with what the draft has: the same code (inlined or
 ## 5. Measured
 
 **Generated programs** (`tests/inlinefind_truth.py`): random helpers and callers compiled with /Ob0 and with /Ob2; a callee
-called in the first and not in the second was inlined (this agrees with c2's own log, `c2force --force inlinelog:`, on
+called in the first and not in the second was inlined; the search runs on a PE image made of the /Ob2 object (this agrees with c2's own log, `c2force --force inlinelog:`, on
 30 of 30 callers checked, 13.10.3052 and 14.00). Half as many helpers again are never called, as decoys. Seeds 101 to 104, not used
 while the rules were made; 13.10.3052, 14.00, 15.00, 17.00 x86 and x64 together, per caller and callee:
 
@@ -233,13 +234,12 @@ Mount & Blade, 281 open rows: 18 places in 14 rows, in 2 s. Its request.
 - `x < 1` and `x <= k` of a bare register or slot keep the form they were compiled to, and `esi` counts as unknown behind a
   `rep stos`: a copy that differs in one of these is missed.
 - **Work is bounded**: 3,000,000 steps per function (stretches walked, stores and calls compared) and 30,000 per candidate in it, the
-  same count in both engines. A search that hits a limit says so (`LIMIT` in the text, `limited` and `cut_short` in the JSON): on
+  same count on every machine. A search that hits a limit says so (`LIMIT` in the text, `limited` and `cut_short` in the JSON): on
   Mount & Blade 11 of 4,080 functions stopped early and 51 had a candidate cut short.
 - **Cost** (Rust, 10 cores shared with other work): Mount & Blade's image (2.4 MB, 4,080 functions, 8,000 candidates) indexed in
   0.2 to 0.4 s, searched whole in 45 to 60 s with 225 MB; one function in 0.7 s with 175 MB, 2 to 3 s with the count over the
-  whole image. Spore (89,000 functions) indexed in 4.4 s. The Python engine takes about 1.1 s per function on average, and minutes for
-  the first use.
+  whole image. Spore (89,000 functions) indexed in 4.4 s.
 
-The Rust engine is checked against the Python one by `tests/inlinefind_find_diff.py` (`programs`, `image`, `scans`) and
-`tests/inlinefind_rs_diff.py` (the analysis): every field of every hit equal on all 4,080 Mount & Blade functions (6,224 hits),
-on 103 of its open rows with their drafts (852 hits) and, after the fix for globals, on 68 (580 hits), on 600 Spore functions (116 hits) and on generated programs of five builds.
+`tests/inlinefind_saved.py` holds the answers on cl 13.10, 14.00, 15.00 and 17.00 x64: the analysis of fixtures, every hit of
+scans with and without drafts, `leads` and `expanded`. They were recorded from the Python engine the tool had before, which gave
+every field of every hit equal also on all 4,080 Mount & Blade functions (6,224 hits), 600 Spore functions and generated programs.

@@ -1,4 +1,4 @@
-// The forms of code the analysis has to read (tests/inlinefind_rs_diff.py fixtures): a jump table, imports, float
+// The forms of code the analysis has to read (tests/inlinefind_saved.py fixtures): a jump table, imports, float
 // constants and compares, bit fields, wide products and divisions, struct copies, string instructions, tail calls.
 #include <string.h>
 struct Big { int v[24]; };

@@ -1,6 +1,4 @@
-//! The search (inlinefind.py's Matcher, Walk, Search and Finder.find): a candidate's pattern walked in step with the
-//! caller's code from every place where it could begin. The rules are the Python's, statement for statement:
-//! tests/inlinefind_rs_diff.py compares the two.
+//! The search: a candidate's pattern walked in step with the caller's code from every place where it could begin.
 use crate::expr::{cc_neg, cc_swap, Arena, Arg, Id, Key, Node};
 use crate::index::{ccname, subexprs, Ctx, FKey, Feature, Stats, CAP};
 use crate::pattern::{by_name, coef_of, events_features, is_var, kinds, term_features, tokens, Helper, Item, Kind, Names, PSeg, PTerm, Source};

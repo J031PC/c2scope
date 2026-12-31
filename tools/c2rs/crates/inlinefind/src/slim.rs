@@ -1,11 +1,11 @@
-//! An analysed function: codeflow.Slim. Its expressions are `Id`s of the `Arena` it was made in or read into.
+//! An analysed function, without the analysis's own state. Its expressions are `Id`s of the `Arena` it was made in or read into.
 use crate::expr::{json_text, Arena, Arg, Id, Key, Node};
 use crate::sym::Sym;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-/// Where a value was put: codeflow's third element of `vals`.
+/// Where a value was put: the third element of `vals`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Place {
     None,

@@ -1,5 +1,6 @@
-//! Decoding: tools/codeflow.py's `decode`, `image_insns`, `Obj` and `splice` (x86 and x64). The mnemonics and operands
-//! are spelled as capstone spells them, because the analysis and the Python go by those names.
+//! Decoding (x86 and x64): the instructions of bytes, of an image's function and of an object's, and `splice`, which puts
+//! callees' instructions at their calls. The mnemonics and operands are spelled as capstone spells them: the analysis goes
+//! by those names.
 use crate::expr::{Arena, Id, Key, Node};
 use crate::image::Img;
 use crate::slim::Arch;
@@ -498,7 +499,7 @@ pub fn is_object(path: &str) -> Result<bool, String> {
 /// A COFF object's functions, the relocated fields as symbols, and the constants they name.
 pub struct Obj {
     pub arch: Arch,
-    /// (name, section, offset, size); of functions with one name the last one's place, as in the Python dict
+    /// (name, section, offset, size); of functions with one name the last one's place
     pub fns: Vec<(Sym, usize, u32, u32)>,
     /// symbol -> the bytes of its section from it on (constants)
     pub data: HashMap<Sym, Vec<u8>>,
@@ -675,7 +676,7 @@ impl Obj {
 
 /// The instructions of `name` with each direct call of a function `inlinable(sym)` replaced by that function's own
 /// (machine level: the arguments are where the call put them, the return address keeps its slot), and the names of the
-/// functions put in. Addresses of copies are offset. (The Python's defaults: depth 5, most 3000.)
+/// functions put in. Addresses of copies are offset. (The callers use depth 5, most 3000.)
 pub fn splice<'a>(
     ar: &mut Arena,
     get: &dyn Fn(Sym) -> Option<&'a Insns>,
