@@ -82,11 +82,7 @@ fn pyrx(p: &str) -> Regex {
 }
 
 fn njobs(a: &Args) -> usize {
-    if cfg!(windows) {
-        1
-    } else {
-        a.jobs.filter(|&j| j > 0).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))
-    }
+    a.jobs.filter(|&j| j > 0).unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()).min(8))
 }
 
 fn par_map<T: Send, U: Send>(items: Vec<T>, jobs: usize, f: impl Fn(T) -> U + Sync + Send) -> Vec<U> {
