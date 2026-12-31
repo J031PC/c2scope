@@ -111,6 +111,11 @@ frame 16 when they share and 64 when not) and seen in `c2trace.py slots` as `con
    members all conflict with each other. Elements whose address is not taken (a spilled value) are not in the set
    [C, not probed].
 
+A third cause, reported from a 15.00 function and not probed here **[I]**: the address-taken temporaries and
+locals of several inlined copies of one helper each get their own slots (each copy's symbols are distinct and all
+are in the address-taken set); when the copies write one object the caller owns (the helper takes a reference to
+it instead of building its own local), there is one element and nothing to share.
+
 Not causes, checked on 15.00 **[M]**: the number of temporaries, braces around the arms, a plain global store.
 `/EHsc` and `/EHa` change the conflict sets through `_BvCantPackInScope` (frame.md 4.3) but add an EH frame, so
 they are told apart by the prologue. `neartriage.py` prints both causes under `frame-size` when one side's frame

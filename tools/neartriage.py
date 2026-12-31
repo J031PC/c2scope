@@ -2331,6 +2331,7 @@ def first_tag(d):
     return ("counts: " if d.startswith(("opcode counts", "operations that read a frame slot")) or
             " more store(s) to frame slots" in d else
             "values: " if " reads memory through a pointer " in d else
+            "counts: " if d.startswith("multiplies: ") else
             "" if d.startswith(("case bodies in another order:", "switch: ")) else "frame: ") + d
 
 
@@ -2485,6 +2486,14 @@ def frame_lines(fa, fb):
     if out:
         out[-1] += ". Fix this first: every later class is measured through it"
     out += [fl] if fl and "/arch" not in fl else []
+    ma, mb = (f["mn"]["mulss"] + f["mn"]["mulsd"] for f in (fa, fb))
+    if fa["sse"] and fb["sse"] and ma != mb:
+        out.append("multiplies: %d mulss / mulsd in the original, %d in the draft. Under /fp:fast two float constants "
+                   "in one expression fold into one multiply (`x * (1/255.f) * 2.0f` is one mulss by 2/255); one "
+                   "statement per step (`t = x * (1/255.f); t = t * 2.0f;`) keeps two. %s (docs/c2/x87.md 13 rule 5; "
+                   "a multiply by zero never folds: rule 4)" % (
+                       ma, mb, "The original has more: write its steps as separate statements" if ma > mb else
+                       "The draft has more: the original had the constants in one expression"))
     share = sharing_line(fa, fb)
     if fa.get("frame") is not None and fb.get("frame") is not None and fa["frame"] != fb["frame"]:
         d = fb["frame"] - fa["frame"]
@@ -2524,7 +2533,8 @@ def float_line(fa, fb):
                 "under /arch:SSE a float expression is SSE and anything that touches a double is x87 (docs/c2/x87.md "
                 "10, rule 6; crit1500-values.md T4): a `1.0` literal, sqrt() or another double function, a double "
                 "local or parameter in the expression on %s's side (`1.0f`, sqrtf, a float temporary keep it in "
-                "SSE)" % (more[0], more[1]["x87ops"], less[0], less[1]["x87ops"], more[0]))
+                "SSE). Also x87 inside SSE code: a 32-bit unsigned converted to float (fild; the chain after it "
+                "stays x87, and two constants in it fold into one fmul under /fp:fast: x87.md 13 rule 5)" % (more[0], more[1]["x87ops"], less[0], less[1]["x87ops"], more[0]))
     return None
 
 
@@ -2537,12 +2547,14 @@ def sharing_line(fa, fb):
         if big["frame"] >= small["frame"] + 64 and 2 * big["frame"] >= 3 * small["frame"] and \
                 big["taken"] >= small["taken"] + 3 and 2 * big["taken"] >= 3 * small["taken"]:
             return ("slot sharing is off in %s: frame 0x%x against 0x%x, %d address-taken local slots (%d places take "
-                    "one) against %d (%d places). c2 has no per-function switch for this; two causes are known "
+                    "one) against %d (%d places). c2 has no per-function switch for this; three causes are known "
                     "(docs/c2/slots.md 1a): (1) class temporaries written in the function's own body get one slot "
                     "each, the same expressions inside inline helpers or as named block locals share: write them where "
                     "%s has them; (2) cl 14.00 / 15.00: one access to a volatile object anywhere in the function (a "
                     "volatile global or member, also inside an inlined helper such as a reference count) gives every "
-                    "address-taken local its own slot" % (
+                    "address-taken local its own slot; (3) reported, not probed: several inlined copies of one "
+                    "helper each bring their own address-taken temporaries and locals; copies that write one object "
+                    "the caller owns (the helper takes a reference) have one element between them" % (
                         who, big["frame"], small["frame"], big["taken"], big["sites"], small["taken"], small["sites"],
                         who))
     return None

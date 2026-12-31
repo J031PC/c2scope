@@ -303,3 +303,21 @@ def neartriage_probe_frame_tests():
 
 
 neartriage_probe_frame_tests()
+
+
+def neartriage_mul_fold_tests():
+    # mul_orig.s / mul_draft.s: `stores` and `store` of mul.cpp there (cl 15.00 /O2 /arch:SSE /fp:fast): the steps
+    # in separate statements keep two mulss, one expression folds its two constants into one
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "mul_orig.s"),
+                        os.path.join(D, "mul_draft.s")], capture_output=True, text=True, cwd=HERE).stdout
+    check("neartriage: more mulss in the original than in the draft: a `counts: multiplies` first line with the "
+          "/fp:fast folding rule and which way to write it",
+          ("counts: multiplies: 4 mulss / mulsd in the original, 2 in the draft" in r,
+           "The original has more: write its steps as separate statements" in r, "x87.md 13 rule 5" in r),
+          (True, True, True))
+
+
+neartriage_mul_fold_tests()
