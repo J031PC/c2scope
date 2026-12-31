@@ -5307,14 +5307,14 @@ def untraced_tests():
                "      from: scratch pick" in out), (1, True, True, True))
     # base/index order inside an address and two nearby instructions issued the other way round are not register votes
     sys.path.insert(0, os.path.join(HERE, "tools"))
-    import regmap
-    rb, fl = regmap.addr_order("dword ptr [edi + edx + 0x30], eax", "dword ptr [edx + edi + 0x30], eax",
-                               ["edx", "edi", "eax"])
+    import c2regs
+    rb, fl = c2regs.rust("addr_order", ours="dword ptr [edi + edx + 0x30], eax", orig="dword ptr [edx + edi + 0x30], eax",
+                         regs=["edx", "edi", "eax"])
     ours = [("mov", "ebx, dword ptr [esp + 0x58]"), ("fmul", "dword ptr [esp + 0x30]"), ("mov", "eax, dword ptr [esp + 0x24]")]
     orig = [ours[2], ours[1], ours[0]]
     check("regmap: base/index order counted as agreeing; a load pair issued the other way round paired crosswise",
-          (rb, sorted(fl), regmap.reorder([(0, 0), (1, 1), (2, 2)], ours, orig, [])), (["edi", "edx", "eax"],
-           ["edi", "edx"], [(0, 2), (1, 1), (2, 0)]))
+          (rb, sorted(fl), c2regs.rust("reorder", pairs=[(0, 0), (1, 1), (2, 2)], ours=ours, orig=orig, window=4)),
+          (["edi", "edx", "eax"], ["edi", "edx"], [[[0, 2], [1, 1], [2, 0]], [0]]))
     # 4. a reader that goes away: no panic, no traceback (status 141 / SIGPIPE)
     bad = []
     for cmd in ([rasim, "scratch", rsnap, "-v"], [rasim, "need", snap, "reg:k=esi"],
@@ -7088,6 +7088,12 @@ def symkeys17_rs_tests():
         print(r.stdout[-3000:], r.stderr[-2000:])
     check("trace logs: the saved values, regs snapshots and symkeys exports (tests/trace_saved.py; every build's logs)",
           (m.group(1) == m.group(2) and int(m.group(2)) >= 10) if m else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "regs_saved.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^regs_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    if VERBOSE or not m or m.group(1) != m.group(2):
+        print(r.stdout[-3000:], r.stderr[-2000:])
+    check("regs, scratch, regmap: the saved reports, snapshots and records (tests/regs_saved.py; nine builds)",
+          (m.group(1) == m.group(2) and int(m.group(2)) > 600) if m else r.stderr[-300:], True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "c2force_saved.py")], capture_output=True, text=True,
                        cwd=HERE)
     m = re.search(r"^c2force_saved: (\d+) of (\d+) the same", r.stdout, re.M)

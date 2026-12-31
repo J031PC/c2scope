@@ -188,7 +188,7 @@ def case_answers(c):
         yield "riscify", rc
         yield "origins", c2scratch.origins(body, final, named, rc)
         yield "color", [s["color"] for s in segs]
-        yield "picks", [[dict(n=p["n"], tmp=p["tmp"], cur=p["cur"], pref=p["pref"], instr=p["instr"], text=p["text"], rot=p["rot"],
+        yield "picks", [[dict(n=p["n"], tmp=p["tmp"], cur=p["cur"], pref=p["pref"] or "", instr=p["instr"], text=p["text"], rot=p["rot"],
                               reg=p["reg"], how=c2scratch._how(p), op=list(c2scratch._instr(p))) for p in s["picks"]] for s in segs]
         if c["kind"] == "scratch":
             F = ["--func", c["func"]]

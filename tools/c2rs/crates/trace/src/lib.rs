@@ -12,6 +12,7 @@
 pub mod api;
 pub mod cmd;
 pub mod events;
+pub mod final_il;
 pub mod pyjson;
 pub mod regs;
 pub mod regs_fp;
@@ -19,6 +20,13 @@ pub mod regs_hooks;
 pub mod regs_missing;
 pub mod regs_report;
 pub mod regs_snapshot;
+pub mod regmap;
+pub mod regmap_report;
+pub mod scratch;
+pub mod scratch_origin;
+pub mod scratch_phase;
+pub mod scratch_report;
+pub mod x86reg;
 
 pub use cmd::run;
 

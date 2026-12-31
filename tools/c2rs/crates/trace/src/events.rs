@@ -38,6 +38,13 @@ impl Serialize for Addr {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for Addr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Addr, D::Error> {
+        let s = <String as serde::Deserialize>::deserialize(d)?;
+        crate::py_hex(&s).map(Addr).ok_or_else(|| serde::de::Error::custom(format!("not an address: {s:?}")))
+    }
+}
+
 /// A number the tracer logged, or `?` where it could not read the memory (also in JSON).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Num {
