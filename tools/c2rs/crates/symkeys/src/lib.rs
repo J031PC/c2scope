@@ -1,8 +1,8 @@
 //! symkeys: the symbol-key model of tools/symkeys.py in Rust (docs/c2/symkeys.md sections 3-6, 10, 12).
 //!
 //! `c2scope symkeys CMD --from EXPORT.json [args as symkeys.py]`, CMD one of keys, sites, events, tmps, whatif (with --batch FILE|-), levers
-//! (--var / --match / --site), compare. The output is symkeys.py's, byte for byte (tests/symkeys_rs_diff.py diffs
-//! them); symkeys.py runs this binary for those commands when it is built (C2SCOPE_PY=1 keeps the Python code).
+//! (--var / --match / --site), compare. symkeys.py runs this
+//! binary for them; tests/symkeys_saved.py holds saved answers.
 //! Build parameters (symkeys_init_used, symkeys_nofree) come from the build table, `--c2 BUILD` or `C2_BUILD`.
 
 pub mod cmd;

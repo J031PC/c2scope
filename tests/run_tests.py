@@ -4640,7 +4640,7 @@ derive17_tls_tests()
 
 
 def symkeys_helper_spelling_tests():
-    """levers' `source:` line for an edit inside an inline helper says how many locals it has and needs; Rust = Python."""
+    """levers' `source:` line for an edit inside an inline helper says how many locals it has and needs."""
     if ARCH in ("ppc", "x64"):
         skip("symkeys levers: locals a helper has and needs", "an x86 case")
         return
@@ -4650,22 +4650,20 @@ def symkeys_helper_spelling_tests():
     sk("export", os.path.join(HERE, "tests", "data", "symkeys.cpp"), "--func", "?kinl@@", "--out", x, "--", "/O2", "/TP")
     for k in re.findall(r"^K +(\d+) pass 2", sk("sites", "--from", x, "--func", "?kinl@@", "--pass", "2"), re.M):
         a = ["levers", "--from", x, "--func", "?kinl@@", "--site", "K%s:2nd>1st" % k, "--classes", "frame", "--max", "400", "--top", "30"]
-        r = sk(*a, C2SCOPE_PY="0")
+        r = sk(*a)
         if "in total (parameters" in r:
-            same = [re.sub(r" in [0-9.]+ s\b", "", t) for t in (r, sk(*a, C2SCOPE_PY="1"))]
-            out = [bool(re.search(r"source: `dot` with \d+ initialised locals? more: it has 1 now, \d+ in total", r)), same[0] == same[1]]
+            out = [bool(re.search(r"source: `dot` with \d+ initialised locals? more: it has 1 now, \d+ in total", r))]
             break
-    check("symkeys levers: `dot` has 1 local and needs N in total; Rust = Python", out, [True, True])
+    check("symkeys levers: `dot` has 1 local and needs N in total", out, [True])
     # nothing reachable by frame / tmp / glob keys: a second search with hash, by itself; not when --classes is given
     two = []
     for k in re.findall(r"^K +(\d+) pass 2", sk("sites", "--from", x, "--func", "?kinl@@", "--pass", "2"), re.M):
         a = ["levers", "--from", x, "--func", "?kinl@@", "--site", "K%s:2nd>1st" % k, "--keep-rest", "--max", "2", "--top", "4"]
-        r = sk(*a, C2SCOPE_PY="0")
+        r = sk(*a)
         if "once more with hash" in r:
-            same = [re.sub(r" in [0-9.]+ s\b", "", t) for t in (r, sk(*a, C2SCOPE_PY="1"))]
-            two = [same[0] == same[1], r.count("edit sets satisfy"), "once more" in sk(*(a + ["--classes", "frame"]), C2SCOPE_PY="0")]
+            two = [r.count("edit sets satisfy"), "once more" in sk(*(a + ["--classes", "frame"]))]
             break
-    check("symkeys levers: no answer, so once more with hash; Rust = Python; an explicit --classes is kept to", two, [True, 2, False])
+    check("symkeys levers: no answer, so once more with hash; an explicit --classes is kept to", two, [2, False])
 
 
 symkeys_helper_spelling_tests()
@@ -6616,9 +6614,9 @@ def symkeys_x360_order_tests():
     js = os.path.join(d, "h.json")
     sk(["export", h6, "--func", "callwrap", "--out", js, "--", "/O2"])
     w = ["whatif", "--from", js, "--func", "callwrap", "add:frame@b:4"]
-    rs, py = sk(w)[0], sk(w, C2SCOPE_PY="1")[0]
-    check("symkeys x360 whatif: 4 keys before b flip the call order (b first at 250 / 254, a at 254 / 258); Rust = Python",
-          (call(rs), rs == py), ([("OPADD", "call(b")], True))
+    rs = sk(w)[0]
+    check("symkeys x360 whatif: 4 keys before b flip the call order (b first at 250 / 254, a at 254 / 258)",
+          call(rs), [("OPADD", "call(b")])
     out, err = sk(["whatif", "--from", js, "--func", "callwrap", "add:hash@b:4"], C2_BUILD="14.00")
     check("symkeys --from: an export is replayed under its own build whatever C2_BUILD says; add:hash moves no frame key",
           ("was traced with c2 14.00.6251-xbox360" in err, bool(re.search(r"^# 0 user-visible symbols", out, re.M))), (True, True))
@@ -6765,7 +6763,7 @@ def symkeys17_intrin_tests():
             "B = [e for e in fb.events if e[0] == 'sort' and e[2] == 'OPINTRINSIC']\n"
             "ok = sum(sorted((S.op_weight(o, nk) for o in a[4]), reverse=True) == [o['w'] for o in b[4]] for a, b in zip(A, B))\n"
             "print(ok, len(A), len(B))")
-    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE, env=dict(env, C2SCOPE_PY="1"))
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=HERE, env=env)
     check("symkeys17 intrin: swap:m,a predicts every intrinsic operand weight of the M_FIRST compile (nested sorted)",
           r.stdout.split(), ["9", "9", "9"])
 
@@ -6968,15 +6966,10 @@ def opsites_nary_tests():
     ex = ["--from", os.path.join(kd, "export.json"), "--func", "isum"]
     ks = re.findall(r"^K +(\d+) pass 2 line +\d+ OPADD +1st _\w+ .*\n +2nd _\w+ .*\n +3rd _\w+ ", sk("sites", *ex, "--pass", "2"), re.M)
     a = [ex + ["--site", "K%s:2nd>1st" % ks[0], "--keep-rest", "--classes", "frame,tmp,move", "--top", "5"]] if ks else []
-    out = [sk("levers", *x, C2SCOPE_PY=e) for x in a for e in ("1", "")]
-    mask = [re.sub(r"\d+\.\d s|, \d+ worker", "T", x) for x in out]
+    out = [sk("levers", *x) for x in a]
     check("symkeys levers --site K..:2nd>1st --keep-rest: one order wanted, every other kept, a solution that moves one "
-          "says which (BREAKS)", len(out) == 2 and "other sorts keep their present order (--keep-rest)" in out[0] and
+          "says which (BREAKS)", len(out) == 1 and "other sorts keep their present order (--keep-rest)" in out[0] and
           ("kept BROKEN" in out[0]) == ("BREAKS (kept orders):" in out[0]) and "BREAKS" in out[0], True)
-    if os.path.exists(os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope")):
-        check("symkeys levers --keep-rest: Rust and Python print the same", len(mask) == 2 and mask[0] == mask[1], True)
-    else:
-        skip("symkeys levers --keep-rest: Rust and Python print the same", "c2rs not built")
 
 
 opsites_nary_tests()
@@ -6988,7 +6981,7 @@ def symkeys17_subtree_tests():
     their definition, [t + d] as t's definition, subtrees by their sources) that reproduces the recorded hash at every
     node. Exports of tests/data/symkeys.cpp and tests/data/symkeys17_subtree/sub.cpp (base / PAD = 30 dead locals
     before v, `add:frame@v:30`), no compile."""
-    env = dict(os.environ, C2_BUILD="17.00", C2SCOPE_PY="1")
+    env = dict(os.environ, C2_BUILD="17.00")
     T = os.path.join("tests", "data", "symkeys17_subtree")
     code = ("import sys, json, collections; sys.path.insert(0, 'tools'); import symkeys as S\n"
             "def F(p): return S.from_json(json.load(open(p)))\n"
@@ -7060,7 +7053,7 @@ def symkeys_subtree_x86_tests():
     got = []
     for b in ("14.00", "15.00", "13.10.3077", "13.10.3052", "13.00.9466", "13.00.9044"):
         r = subprocess.run([sys.executable, "-c", code, b], capture_output=True, text=True, cwd=HERE,
-                           env=dict(os.environ, C2_BUILD=b, C2SCOPE_PY="1"))
+                           env=dict(os.environ, C2_BUILD=b))
         got.append(r.stdout.split())
     check("symkeys x86 subtree: every pass-2 weight tree ok; add:frame@_v:30 predicts every PAD sort weight "
           "(14.00, 15.00, 13.10.3077, 13.10.3052, 13.00.9466, 13.00.9044)", got,
@@ -7071,19 +7064,16 @@ symkeys_subtree_x86_tests()
 
 
 def symkeys17_rs_tests():
-    """The Rust engines (tools/c2rs, docs/c2/symkeys.md 12) against the Python code they replace, no compile:
-    tests/symkeys_rs_diff.py --quick (keys, whatif --batch, levers --var / --match / --site, compare on the symkeys17
-    fixtures: every output equal); the saved answers of opsites, the
-    trace readers and c2force."""
+    """The Rust engines (tools/c2rs, docs/c2/symkeys.md 12) against saved answers, no compile: symkeys, opsites, the trace
+    readers, c2force; and `c2scope rasim`."""
     rs = os.path.join(HERE, "tools", "c2rs", "target", "release", "c2scope") + (".exe" if os.name == "nt" else "")
     if not os.path.exists(rs):
-        skip("symkeys: Rust engine = Python; saved answers (4 checks)", "tools/c2rs not built")
+        skip("symkeys, opsites, trace, c2force: saved answers; rasim (5 checks)", "tools/c2rs not built")
         return
-    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "symkeys_rs_diff.py"), "--quick"], capture_output=True,
-                       text=True, cwd=HERE)
-    m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
-    check("symkeys: c2scope symkeys prints what symkeys.py prints (fixture cases)",
-          (m.group(1) == m.group(2) and int(m.group(2)) > 100) if m else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "symkeys_saved.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^symkeys_saved: (\d+) of (\d+) the same", r.stdout, re.M)
+    check("symkeys: the saved answers of every command (tests/symkeys_saved.py: exports of 17.00 x64 and six x86 builds)",
+          (m.group(1) == m.group(2) and int(m.group(2)) > 1000) if m else r.stderr[-300:], True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "opsites_saved.py")], capture_output=True, text=True, cwd=HERE)
     m = re.search(r"^opsites_saved: (\d+) of (\d+) the same", r.stdout, re.M)
     check("opsites: the saved records, specs, tally and report (tests/opsites_saved.py: bundles of 13.10, 14.00, "

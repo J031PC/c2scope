@@ -53,6 +53,8 @@ pub struct AOp {
 pub enum ORef {
     Orig(usize),
     Ins(Cls),
+    /// `name:`: the value of this temporary (sym index) kept in a named local: a frame key, hashed as a named symbol.
+    Named(usize),
 }
 
 /// SymInit + SymAlloc + SymFree state.
@@ -151,8 +153,9 @@ pub fn gk(s: &Sym, key: i64) -> Option<i64> {
     }
 }
 
-/// A key map: dense, NONE = absent (Python: a dict id(sym) -> key).
-pub struct NK(pub Vec<i64>);
+/// A key map: dense, NONE = absent; and the temporaries a `name:` edit keeps in a named local (their key hashes as a
+/// named symbol's).
+pub struct NK(pub Vec<i64>, pub Vec<usize>);
 
 impl NK {
     #[inline]
@@ -164,6 +167,12 @@ impl NK {
     pub fn or(&self, i: usize, d: i64) -> i64 {
         let v = self.0[i];
         if v == NONE { d } else { v }
+    }
+    /// `gk` of symbol i with its key here.
+    #[inline]
+    pub fn gk(&self, i: usize, s: &Sym) -> Option<i64> {
+        let k = self.or(i, s.key);
+        if self.1.contains(&i) { Some(h16(k)) } else { gk(s, k) }
     }
 }
 
@@ -250,6 +259,16 @@ impl<'a> Model<'a> {
                 st.step(&self.p, op.alloc, op.cls, self.key_of_op(op), op.key)
             }
             ORef::Ins(c) => st.step(&self.p, true, Some(c), None, 0),
+            ORef::Named(s) => st.step(&self.p, true, Some(Cls::Frame), Some(self.f.syms[s].key), 0),
+        }
+    }
+
+    /// The symbol an op allocates.
+    fn sym_of(&self, r: ORef) -> Option<usize> {
+        match r {
+            ORef::Orig(i) => self.ops[i].sym,
+            ORef::Ins(_) => None,
+            ORef::Named(s) => Some(s),
         }
     }
 
@@ -272,20 +291,20 @@ impl<'a> Model<'a> {
     pub fn keys_after(&self, ed: &[ORef]) -> NK {
         let mut out = vec![NONE; self.f.syms.len()];
         let mut st = St::init(&self.p);
-        for r in ed {
-            if let Some(k) = self.step_ref(&mut st, *r) {
-                if let ORef::Orig(i) = r {
-                    if let Some(s) = self.ops[*i].sym {
-                        out[s] = k;
-                    }
-                }
+        let mut named = vec![];
+        for &r in ed {
+            if let (Some(k), Some(s)) = (self.step_ref(&mut st, r), self.sym_of(r)) {
+                out[s] = k;
+            }
+            if let ORef::Named(s) = r {
+                named.push(s);
             }
         }
-        NK(out)
+        NK(out, named)
     }
 
     pub fn base_keys(&self) -> NK {
-        NK(self.f.syms.iter().map(|s| s.key).collect())
+        NK(self.f.syms.iter().map(|s| s.key).collect(), vec![])
     }
 
     // ------------------------------------------------------------ names
@@ -502,6 +521,7 @@ impl<'a> Model<'a> {
         static RE1: OnceLock<Regex> = OnceLock::new();
         static RES: OnceLock<Regex> = OnceLock::new();
         static RED: OnceLock<Regex> = OnceLock::new();
+        static REN: OnceLock<Regex> = OnceLock::new();
         let re1 = rx(&RE1, r"^([+-])(frame|tmp|glob|other|hash)@(#?)(.+?)(?::(\d+))?$");
         let res = rx(&RES, r"^swap:(.+),(.+)$");
         let red = rx(&RED, r"^-(.+)$");
@@ -517,6 +537,20 @@ impl<'a> Model<'a> {
                     moved.insert(iv);
                     ins.push((iw, vec![ORef::Orig(iv)]));
                 }
+                continue;
+            }
+            if let Some(m) = rx(&REN, r"^name:(\$[^@]+)@(.+)$").captures(&e0) {
+                // the value of an optimiser temporary kept in a named local with two definitions: a frame key at its
+                // first reference, and the temporary is not made
+                let sv = self.find(&m[1])?;
+                if self.f.syms[sv].phase != "opt" {
+                    return Err(Exit(format!("{}: not an optimiser temporary", e0)));
+                }
+                let iw = self.pos[self.find(&m[2])?].ok_or_else(|| Exit("KeyError".into()))?;
+                let iv = self.pos[sv].ok_or_else(|| Exit("KeyError".into()))?;
+                ins.push((iw, vec![ORef::Named(sv)]));
+                drop.insert(iv);
+                moved.insert(iv);
                 continue;
             }
             let mut e = e0.clone();
@@ -710,6 +744,7 @@ impl<'a> Model<'a> {
             }
         }
         let mut out = vec![NONE; self.f.syms.len()];
+        let mut named = vec![];
         let mut left = fk.ndeps;
         let (p, ed) = match fast {
             Some((p, _, _)) => (p, None),
@@ -728,14 +763,15 @@ impl<'a> Model<'a> {
         let mut st = snap.copy();
         let mut visit = |r: ORef, st: &mut St| -> bool {
             let key = self.step_ref(st, r);
-            if let (Some(key), ORef::Orig(i)) = (key, r) {
-                if let Some(s) = self.ops[i].sym {
-                    if fk.deps[s] && out[s] == NONE {
-                        out[s] = key;
-                        left -= 1;
-                        if left == 0 {
-                            return true;
-                        }
+            if let (Some(key), Some(s)) = (key, self.sym_of(r)) {
+                if fk.deps[s] && out[s] == NONE {
+                    out[s] = key;
+                    if let ORef::Named(_) = r {
+                        named.push(s);
+                    }
+                    left -= 1;
+                    if left == 0 {
+                        return true;
                     }
                 }
             }
@@ -759,7 +795,7 @@ impl<'a> Model<'a> {
             }
             _ => unreachable!(),
         }
-        Ok(NK(out))
+        Ok(NK(out, named))
     }
 
     /// _prefix_key: the key of op tidx after n allocations of cls inserted ('+') or removed ('-') at `at`.
@@ -849,7 +885,7 @@ impl<'a> Model<'a> {
             });
         }
         if let Some(t) = &o.tree {
-            let base = NK(vec![NONE; syms.len()]);
+            let base = NK(vec![NONE; syms.len()], vec![]);
             if self.tree_hash(t, &base) == Some(lo) {
                 return Some(match self.tree_hash(t, nk) {
                     Some(h) => hi | h,
@@ -864,7 +900,7 @@ impl<'a> Model<'a> {
             if !matches!(s.cls, Cls::Frame | Cls::Glob) && lo != g0 {
                 return Some(w);
             }
-            let g1 = gk(s, nk.or(si, s.key)).unwrap();
+            let g1 = nk.gk(si, s).unwrap();
             return Some(hi | ((lo - g0 + g1) & 0xffff));
         }
         if o.kind == 6 || o.kind == 13 {
@@ -874,7 +910,7 @@ impl<'a> Model<'a> {
                 if let Some(b) = m2.sym {
                     let bs = &syms[b];
                     if keyed(bs.cls) {
-                        d2 = ((gk(bs, nk.or(b, bs.key)).unwrap() << 8) - (gk(bs, bs.key).unwrap() << 8)) << 1;
+                        d2 = ((nk.gk(b, bs).unwrap() << 8) - (gk(bs, bs.key).unwrap() << 8)) << 1;
                     }
                 }
             }
@@ -882,7 +918,7 @@ impl<'a> Model<'a> {
                 if let Some(b) = m.sym {
                     let bs = &syms[b];
                     if keyed(bs.cls) {
-                        let d = (gk(bs, nk.or(b, bs.key)).unwrap() << 8) - (gk(bs, bs.key).unwrap() << 8);
+                        let d = (nk.gk(b, bs).unwrap() << 8) - (gk(bs, bs.key).unwrap() << 8);
                         return Some(hi | ((lo + d + d2) & 0xffff));
                     }
                 }
@@ -896,16 +932,16 @@ impl<'a> Model<'a> {
                 if let Some(g0) = gk(s, s.key) {
                     let tmp_ok = matches!(s.cls, Cls::Frame | Cls::Glob) || ((lo - g0) & 0xffff) < 0x100;
                     if tmp_ok && o.dsym2.is_none() {
-                        lo = lo - g0 + gk(s, nk.or(si, s.key)).unwrap();
+                        lo = lo - g0 + nk.gk(si, s).unwrap();
                     } else if matches!(s.cls, Cls::Frame | Cls::Glob) {
-                        lo = lo - g0 + gk(s, nk.or(si, s.key)).unwrap();
+                        lo = lo - g0 + nk.gk(si, s).unwrap();
                     }
                 }
             }
             if let Some(s2i) = o.dsym2 {
                 let s2 = &syms[s2i];
                 if matches!(s2.cls, Cls::Frame | Cls::Glob) {
-                    lo = lo - (gk(s2, s2.key).unwrap() << 1) + (gk(s2, nk.or(s2i, s2.key)).unwrap() << 1);
+                    lo = lo - (gk(s2, s2.key).unwrap() << 1) + (nk.gk(s2i, s2).unwrap() << 1);
                 }
             }
             return Some(hi | ((lo + d2) & 0xffff));
@@ -920,6 +956,7 @@ impl<'a> Model<'a> {
             WNode::Sym { s, f } => {
                 let k = nk.or(*s, self.f.syms[*s].key);
                 Some(match f {
+                    _ if nk.1.contains(s) => h16(k),
                     0 => h16(k),
                     1 => (k << 6) & 0xffff,
                     _ => ((k >> 16) ^ k) & 0xffff,
@@ -959,7 +996,7 @@ impl<'a> Model<'a> {
             Tree::Leaf { sym, .. } => {
                 let si = (*sym)?;
                 let s = &self.f.syms[si];
-                gk(s, nk.or(si, s.key))
+                nk.gk(si, s)
             }
             Tree::Node { op, c, args, more, sev, .. } => {
                 if *more || op.is_none() {

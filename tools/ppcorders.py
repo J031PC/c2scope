@@ -428,7 +428,7 @@ def cmd_levers(o, a):
         for i, x in enumerate(pool):
             for y in pool[i + 1:]:
                 ex, ey = x[3][0], y[3][0]
-                if ex.rsplit(":", 1)[0] == ey.rsplit(":", 1)[0] and not ex.startswith(S.PY_EDITS):
+                if ex.rsplit(":", 1)[0] == ey.rsplit(":", 1)[0] and not ex.startswith("name:"):
                     continue
                 if ex.startswith("name:") and ey.startswith(ex.split("@")[0] + "@"):
                     continue            # one temporary, two places

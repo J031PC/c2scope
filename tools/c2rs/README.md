@@ -32,13 +32,11 @@ Every tool that reads a trace log, `c2force.py`, `opsites.py`, `icount.py`'s ali
 scores (bdiff, rdiff, regdiff: every tool that ranks a variant) need the engine: without it they stop and say how to build it. The other tools below still have Python code of their own beside
 it, which runs when the engine is not built.
 
-- `tools/symkeys.py keys (--imm) | sites | events | tmps | whatif | levers | compare` run `c2scope symkeys` with the parsed arguments when the binary
-  exists (a traced source is exported to a temporary file first; stdin and stdout are inherited, so
+- `tools/symkeys.py keys (--imm) | sites | events | tmps | whatif | levers | compare` run `c2scope symkeys` with the parsed arguments (a traced source is exported to a temporary file first; stdin and stdout are inherited, so
   `whatif --batch -` stays a persistent process that ends each answer with `## end`). The trace parser runs in the
   binary too: `symkeys.parse()` hands the log and the build's parameters (hook roles, the image's function table,
   the build table's `symkeys_*` keys) to `c2scope symkeys parse CFG.json` (crates/symkeys/src/parse.rs) and reads the
-  export records back (tests/trace_saved.py: saved logs of nine builds, whole and per `--func`). `name:` edits
-  are Python only.
+  export records back (tests/trace_saved.py: saved logs of nine builds, whole and per `--func`). 
 - `tools/opsites.py` (`symkeys.py sites | levers --asm-vs`, c2force's swap derive): `opsites.analyse()` hands the
   function's export record, its bundle (listing, final / codegen / lowered IL) and the original's rows to
   `c2scope opsites -` (crates/opsites: a value graph over both listings, one typed record per site kind) and reads
@@ -77,12 +75,10 @@ it, which runs when the engine is not built.
   tools/codeflow.py and judge.py: random expressions, opcodes, cases, objects, an image and its index (`image EXE LIST`
   takes any image; Mount & Blade's 4,080 functions in about 20 s). A change to codeflow.py or to judge.py's
   constructors has to be made in the crate too.
-- For the tools with Python code beside the engine, `C2SCOPE_PY=1` picks it. The outputs are the same:
-  `tests/symkeys_rs_diff.py` (every command, fixtures or `--export FILE --c2 BUILD`) diffs the two; tests/run_tests.py
-  runs it (`symkeys17_rs_tests`).
-  `tests/slots_rs_diff.py` and `tests/sched_rs_diff.py` do the same for the slots and scheduler engines on every
-  snapshot, export and kept trace on disk (`slots_sched_rs_tests` runs their `--smoke` subsets).
-- A change to those symkeys commands in symkeys.py has to be made in `crates/symkeys` too (the diff test fails
-  otherwise). Text constants are in `crates/symkeys/src/text.rs`, generated from symkeys.py's tables.
+- For the tools with Python code beside the engine (slots, scheduler, ncolsim, inlinefind), `C2SCOPE_PY=1` picks it. The
+  outputs are the same: `tests/slots_rs_diff.py` and `tests/sched_rs_diff.py` diff the two on every snapshot, export and
+  kept trace on disk (`slots_sched_rs_tests` runs their `--smoke` subsets).
+- symkeys' text constants (the constructs behind an edit, a temporary's creator) are in `crates/symkeys/src/text.rs`.
+  tests/symkeys_saved.py holds the answers of every command.
 
 docs/c2/symkeys.md section 12 has the measured speedups.

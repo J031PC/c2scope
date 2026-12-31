@@ -738,7 +738,7 @@ operand weights of both passes predicted exactly, the nested arms of pass 1 incl
 `swap:m,a` first. On non-intrinsic code nothing changes: no operand of symkeys.cpp, symkeys_nary.cpp or ncol/fp.cpp
 gets a tree (the OPARG temps appear only in intrinsic sorts). Since T33 the weight trees of 10.5 cover these operands
 too (and take precedence when they reproduce the recorded weights); `tree` still names them in `sites` and `compare`. run_tests symkeys17_intrin_tests; the Rust engine has
-the same model (tests/symkeys_rs_diff.py covers the fixtures). Not covered: more than two arguments, a nesting whose
+the same model (tests/symkeys_saved.py covers the fixtures). Not covered: more than two arguments, a nesting whose
 inner intrinsic is the OPARG's source directly (kind 13) rather than through a temp, and naming the intrinsic itself
 (the arm is printed as its leaves, `(m key 9, b key 6)`).
 
@@ -1211,31 +1211,26 @@ the variable's first reference moves it by 1, an optimiser temporary moves by 32
 
 ## 12. The Rust engine (tools/c2rs, `c2scope symkeys`)
 
-`keys`, `whatif` (also `--batch FILE|-`, `--compact`), `levers` (`--var`, `--match`, `--site`) and `compare` have a
-second implementation in Rust: tools/c2rs/crates/symkeys (the replay with the build table's `symkeys_init_used` /
-`symkeys_nofree`, FastKeys snapshots, the edits, OptHashNode `op_weight`, flips and n-ary orders, and levers'
-scoring loop on threads). It reads the export (`--from`); a traced source is exported to a temporary file first.
+Every command but `export` runs in Rust: tools/c2rs/crates/symkeys (the replay with the build table's
+`symkeys_init_used` / `symkeys_nofree`, FastKeys snapshots, the edits, OptHashNode `op_weight`, flips and n-ary orders,
+and levers' scoring loop on threads). It reads the export (`--from`); a traced source is exported to a temporary file
+first.
 
 ```sh
 cargo build --release --manifest-path tools/c2rs/Cargo.toml       # once; tools/c2rs/README.md
 uv run tools/symkeys.py levers --from a.json --site ...           # runs tools/c2rs/target/release/c2scope symkeys ...
-C2SCOPE_PY=1 uv run tools/symkeys.py levers --from a.json ...     # the Python code
 ```
 
-- symkeys.py hands those commands (and `sites`, `events`, `tmps`, `keys --imm` since 2026-12-30) to the binary when it exists (argparse first, then the parsed arguments; stdin
-  and stdout are inherited, so `whatif --batch -` is still a persistent process ending each answer with `## end`).
-  Without a build, or with `C2SCOPE_PY=1`, everything runs in Python as before. The trace parser runs in the binary
-  as well (`c2scope symkeys parse`, since 2026-12-30: `symkeys.parse()` reads its export records; there is no other parser, so a
-  traced source needs the engine; tests/trace_saved.py holds its exports of saved logs of 12.00, 13.00, 13.10, 14.00,
-  15.00, 17.00 x64 and both Xbox 360 builds). `name:` edits are Python only. The `--asm-vs` analysis (section 13, tools/opsites.py) runs in `c2scope opsites`
-  the same way: tests/opsites_saved.py holds its answers on saved bundles.
-- The output is Python's, byte for byte except the timing figures. `tests/symkeys_rs_diff.py` diffs the two per
-  command (stdout, stderr, exit code): 351 of 351 cases on the symkeys17, symkeys17_intrin and symkeys17_subtree
-  fixtures (17.00; run_tests runs the 249 `--quick` ones), 79 of 79 on each tests/data/symkeys_subtree_x86 base
-  export (14.00, 15.00, 13.10.3077, `--match` the PAD one); on work/ exports 13.10 g1310 + mem1310 201 of 201, Fallout 3 0x00806ab0 (best1, `--match jp18`)
-  14 of 14, 0x005c6320 15 of 15, Spore RotateSH 13 of 13, M&B Operation::execute 13 of 13. A change to these commands
-  in symkeys.py has to be made in the crate too; the test fails otherwise. Exceptions, Python only: `name:`
-  edits and everything with an original on an Xbox 360 build (14.7).
+- symkeys.py parses the arguments, traces a source and hands the rest to the binary (stdin and stdout are inherited, so
+  `whatif --batch -` is a persistent process ending each answer with `## end`). Without a build it stops and says how to
+  build it. The trace parser is `c2scope symkeys parse` (`symkeys.parse()` reads its export records). The `--asm-vs`
+  analysis (section 13, tools/opsites.py) is `c2scope opsites`.
+- Until 2026-12-31 symkeys.py had the same commands in Python; before they were deleted both gave the same stdout,
+  stderr and exit status on 1,413 of 1,413 cases (exports of 17.00 x64, 15.00, 14.00, 13.10.3052, 13.10.3077 and both
+  13.00 builds, `name:` edits included). Those cases with their answers are tests/symkeys_saved.py; the parser's are
+  tests/trace_saved.py, opsites' tests/opsites_saved.py.
+- Python code that is left: the key model (replay, edits, flips) under the Xbox 360 orders against an original
+  (tools/ppcorders.py, 14.7), realize.py and sulever.py. A change to the model goes into both.
 - tools/x64metrics.py takes `lev` and the difflib opcodes `metrics()` uses from the extension module `c2scope_py`
   (tools/c2rs/crates/pyext); metrics() is 12.5x faster than with difflib (10.2 s against 0.81 s on 581 pairs).
 
@@ -1464,7 +1459,7 @@ signature difference leaves values unpaired). levers: the pool of pairs is taken
 of edits that each fix nothing alone is not tried (before 2026-12-22 `--asm-keep` counted right orders as sites, and
 the pool filled with edits that change nothing: jp18, 308 of 312 for the empty edit); one fix was needed in levers itself, in Python and in
 the Rust engine: two `swap:` edits were never combined (the "same edit with another n" filter took `swap` for the
-edit's stem), so `swap:b,a swap:y,x` could not be found (tests/symkeys_rs_diff.py 162/162 after it).
+edit's stem), so `swap:b,a swap:y,x` could not be found (fixed in the engine).
 
 ## 14. Base and index of an address (`tools/addrwhy.py`: x64, x86, Xbox 360; 2026-12-20)
 
@@ -1718,7 +1713,7 @@ An operand is identified by the instruction that last wrote its register, a call
 indexed address by addrwhy's pairing (14.4). When no single instruction shows an order it is right if every word of its
 source line is the original's. On 399 matched sources: 1,193 right, 0 WRONG, 83 unread.
 
-Two edits stand for source changes a key count cannot express (`name:` in the Python engine only, section 12):
+Two edits stand for source changes a key count cannot express:
 
 - `move:V,W`: V's declaration statement moves up to just before W's. V's key and the reader's temporaries of its
   initialiser move. Later temporaries keep their place: moving those of V's line as well (inlined callees, value

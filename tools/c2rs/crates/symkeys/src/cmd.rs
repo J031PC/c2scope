@@ -930,7 +930,7 @@ fn key_dependent(m: &Model, o: &Op) -> bool {
     let Some(w) = o.w else { return true };
     let syms = op_syms(o);
     for d in [1, 5, 33, 64, 2049] {
-        let mut nk = NK(vec![NONE; m.f.syms.len()]);
+        let mut nk = NK(vec![NONE; m.f.syms.len()], vec![]);
         for &x in &syms {
             nk.0[x] = m.f.syms[x].key + d;
         }

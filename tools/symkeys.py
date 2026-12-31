@@ -48,7 +48,7 @@ whatif   replay the stream with edits; prints the keys that change and the pass-
                              temporaries for its initialiser
            name:$oN@W        the value of optimiser temporary $oN is kept in a named local with two definitions (a dead
                              initialiser, or the same value assigned again) first referenced just before W: it then has
-                             a frame key and a named symbol's hash (symkeys.md 14.7).  name: runs in Python
+                             a frame key and a named symbol's hash (symkeys.md 14.7)
          V is a symbol as `keys` prints it (`_x`, `_v+4.f4`, `_t@Helper#2`, `$T5944+0.f4@Cls::Fn#2`); when several share
          the name, `NAME@KEY` picks one by its key (`_dir+0@169`).  `e1|e2` is one edit made at several places.
 levers   every single add/sub edit at every first reference of a named symbol (and every inline expansion start) before
@@ -71,7 +71,7 @@ frame only) and are reused first.  The replay is exact for the traced stream; an
 change makes those allocations and no others (the construct table in symkeys.md section 4 says what each construct
 allocates).
 """
-import argparse, collections, json, os, re, sys, time
+import argparse, json, os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace
 
@@ -81,8 +81,6 @@ KIND_CLASS = {0: "tmp", 1: "tmp", 2: "tmp", 3: "tmp", 6: "tmp", 4: "frame", 5: "
               7: "glob", 8: "glob", 9: "other", 10: "other", 11: "other", 15: "hash"}
 # a build whose SymAlloc picks its free lists by other kind ranges (the Xbox 360 c2): {kind: class}
 KIND_CLASS = {int(k): v for k, v in (c2trace.c2build.get("symkeys_kind_class") or {}).items()} or KIND_CLASS
-# SymFree: the free list is picked from (head kind - 3) through the table at 0x10bef44c; kind 6: no list
-FREE_CLASS = {0: "tmp", 1: "frame", 2: "frame", 3: None, 4: "glob", 5: "glob", 6: "other", 7: "other", 8: "other"}
 
 # 14.00.50727.762 hooks, by role (the parser dispatches on the role, not the position).  Another c2 build gives its
 # own in tools/c2builds/<build>.json: "hooks": {"symkeys": {role: hook}} (hex VAs are fine), plus the options below.
@@ -143,7 +141,6 @@ SKIP = c2trace.c2build.get("symkeys_skip", {
     "@SymMakeTmpReg@4": 4, "@SymMakeHashVar@4": 4, "@TupMakeTmpReg@4": 4, "@TupMakeTmpVar@4": 4})
 # "kind": the free probes log the member's kind byte (13.10: kind 3 -> tmp list, anything else -> frame list)
 FREE_BY = c2trace.c2build.get("symkeys_free_by", "headkind")
-FREE_KIND = {3: "tmp"}
 # pool classes that have no free list (14.00/15.00: hash; 13.10: also globals and others)
 NOFREE = set(c2trace.c2build.get("symkeys_nofree", ["hash"]))
 # "kindmap" (17.00 x64): the free probe logs the head's kind byte, mapped by this table (other kinds: the default)
@@ -160,22 +157,6 @@ SORT_DISP = c2trace.c2build.get("symkeys_sort_disp", False)
 INIT_USED = dict(c2trace.c2build.get("symkeys_init_used") or {})
 # the equiv entry's offset is absolute; a 4th value is the root's offset, subtracted (17.00 x64)
 EQUIV_REL = c2trace.c2build.get("symkeys_equiv_rel", False)
-
-
-# the worker pools inherit the loaded snapshot by fork; Windows has no fork, so it runs the edits in one process
-_CAN_FORK = __import__("multiprocessing").get_all_start_methods().count("fork") > 0
-
-def tkind(k):
-    """A logged tuple kind in 14.00's numbering (leaves 1-12, an instruction 13)."""
-    if KIND_SHIFT and k is not None and k >= KIND_SHIFT[0]:
-        return k + KIND_SHIFT[1]
-    return k
-
-
-def shash(sym, key):
-    """The hash a symbol's key gives it as a leaf: 32*key folded for named symbols, 64*key for temporaries and
-    the optimiser's value-numbering temps (when they have several definitions; else their definition's weight)."""
-    return (key << 6) & 0xffff if sym is not None and sym.cls in ("tmp", "hash") else h16(key)
 
 
 def h16(key):
@@ -201,7 +182,6 @@ class Func:
         self.optidx = None    # event index of the first OptFuncExpr
         self.line0 = 0        # source line of the function (FUNC+0x44): line offsets are relative to it
         self.imms = []        # --imm (13.00.9044): ('imm', ...) ('walk', ...) ('gr', ...) events of the immediate table
-        self.orders = []      # role "order" (13.00.9044): OptRebuildTuples' evaluation order of a binary node
 
 
 def parse_params():
@@ -257,25 +237,6 @@ SEEN_NAMES = []         # the function names the log holds, those the DLL droppe
 # kind, key and weight, and a third argument's kind (more than two: not modelled).
 DEF_FIELDS = 18
 HASH_OP0 = int(c2trace.c2build.get("symkeys_hash_op0", "4f6"), 16)   # OptHashNode: + opcode - this per instruction
-
-
-def _opn(op):
-    return OPNAMES.get("%x" % op) if op is not None else None
-
-
-def _leaf(kind, key, w, bykey):
-    """A leaf of a def tree. The source's SYM pointer read through a temp's def can be stale (a later def pointer
-    of an intrinsic's second argument, seen on the probes); the source's own weight is not: a named leaf whose
-    key is not a live symbol of that hash is found by its hash (h16 is one-to-one on 16-bit keys)."""
-    kind = tkind(kind & 0xff) if kind is not None else None
-    if kind not in (1, 2):
-        return dict(key=None, sym=None)
-    s = bykey.get(key) if key is not None else None
-    lo = w & 0xffff if w is not None else None
-    if lo is not None and (s is None or _g(s, s.key) != lo):
-        hit = [x for x in bykey.values() if x.cls in ("frame", "glob") and h16(x.key) == lo]
-        s = hit[0] if len(hit) == 1 else None
-    return dict(key=s.key if s is not None else key, sym=s)
 
 
 def _tkey(t):
@@ -378,124 +339,8 @@ WT_IDX = c2trace.c2build.get("symkeys_wt_idx", "else")
 WT_FN = {"h16": h16, "t6": lambda k: (k << 6) & 0xffff, "fold": lambda k: ((k >> 16) ^ k) & 0xffff}
 
 
-def _s32(x):
-    return x - (1 << 32) if x >= 1 << 31 else x
-
-
 class NamedKey(int):
     """A new key of a temporary that an edit (`name:`) keeps in a named local: it hashes as a named symbol (h16)."""
-
-
-def _wt_leaf(kind, key, skb, w, bykey):
-    """A symbol leaf (OptHashNode 0x100ac914): kind 3 the folded key; a SYM of kind byte 3 (a temporary without a
-    single definition) 64*key; else h16."""
-    s = bykey.get(key) if key is not None else None
-    if s is None:
-        return dict(t="unk", w=w)
-    fn = "fold" if kind == 3 else "t6" if skb is not None and skb & 0xff == 3 else "h16"
-    return dict(t="sym", s=s, f=fn, w=w)
-
-
-def _wt_ref(wrec, ptr, w):
-    """The record of a subtree or definition (logged just before: OptLeftWeightTree recursed into it)."""
-    r = wrec.get(ptr) if ptr else None
-    if r is None or (w is not None and r["w"] != w):
-        return dict(t="unk", w=w)
-    return r
-
-
-def _wt_src(s, wrec, bykey):
-    P, k, pw, popc, key, skb, sdef, _c28, base, bk, bkey, bskb, bsdef, disp, ik, isdef = s
-    k, bk, ik = (tkind(x & 0xff) if x is not None else None for x in (k, bk, ik))   # 14.00's kind numbers
-    if k in (1, 2):
-        return _wt_ref(wrec, sdef, pw) if sdef else _wt_leaf(k, key, skb, pw, bykey)
-    if k == 3:
-        return _wt_leaf(3, key, skb, pw, bykey)
-    if k in (5, 6):
-        if WT_IDX == "both" and bk in (1, 2) and bsdef:
-            # 13.00 (9466 1070eea3, 9044 1071fd83): the base's definition only with no index or a single-def one;
-            # else OptHashNode hashes the base by its definition (not followed here)
-            if ik is None or (ik in (1, 2) and isdef):
-                return _wt_ref(wrec, bsdef, pw)
-            return dict(t="unk", w=pw)
-        if bk in (1, 2) and bsdef:
-            return _wt_ref(wrec, bsdef, pw)
-        if WT_IDX != "both" and ik in (1, 2) and isdef:
-            return _wt_ref(wrec, isdef, pw)
-        if bk in (1, 2, 3) and popc is not None and disp is not None:
-            c = ((_s32(disp) >> 16) ^ (disp & 0xffff)) + (popc & 0xffff) - WT_OP0
-            return dict(t="mem", c=c & 0xffff, a=[_wt_leaf(bk, bkey, bskb, None, bykey)], w=pw)
-        return dict(t="unk", w=pw)
-    if k in (4, 7, 8, 9, 10, 11, 12):
-        return dict(t="fix", w=pw)
-    if k is not None and k >= 13:
-        return _wt_ref(wrec, P, pw)
-    return dict(t="unk", w=pw)
-
-
-def _wt_su(kind, ws):
-    """(SU, count) OptLeftWeightTree gives a node over sources of weights ws (0x100ac075..0x100ac0cd)."""
-    cnt, su = ((ws[0] >> 16) & 0xff) + 1, ws[0] >> 24
-    for x in ws[1:]:
-        cnt += (x >> 16) & 0xff
-        su = max(su, (x >> 24) + 1)
-    su += 7 if kind == 15 else 5 if kind == 19 else 0
-    return su & 0xff, cnt & 0xff
-
-
-def _wt_check(n):
-    """Set n["ok"] (the node reproduces its recorded hash from its sources' recorded ones, and they are ok) and
-    n["kd"] (a symbol key is under it)."""
-    t, w = n["t"], n["w"]
-    if t == "sym":
-        n["ok"], n["kd"] = w is None or WT_FN[n["f"]](n["s"].key) == w & 0xffff, True
-    elif t == "fix":
-        n["ok"], n["kd"] = w is not None, False
-    elif t == "unk":
-        n["ok"], n["kd"] = False, False
-    elif t == "mem":
-        b = n["a"][0]
-        if "ok" not in b:
-            _wt_check(b)
-        n["ok"] = b["ok"] and w is not None and (n["c"] + (WT_FN[b["f"]](b["s"].key) << 8)) & 0xffff == w & 0xffff
-        n["kd"] = b["kd"]
-    else:
-        a = n["a"]
-        ok = not n.get("more") and w is not None and all(x["ok"] and x["w"] is not None for x in a)
-        if ok:
-            h = n["c"]
-            for i, x in enumerate(a):
-                h += (x["w"] & 0xffff) << (i & 7)
-            ok = h & 0xffff == w & 0xffff and (not n["srt"] or all(a[i]["w"] >= a[i + 1]["w"] for i in range(len(a) - 1)))
-        n["ok"], n["kd"] = ok, any(x["kd"] for x in a)
-        n["su"] = w is not None and all(x["w"] is not None for x in a) and \
-            _wt_su(n["k"], [x["w"] for x in a]) == (w >> 24, (w >> 16) & 0xff)
-
-
-def _wt_record(v, wrec, bykey, srt):
-    """One OptLeftWeightTree exit record -> its node (also kept in wrec by tuple pointer), or None."""
-    x = [int(y, 16) if y != "?" else None for y in v[WT_AT:WT_AT + WT_FIELDS]]
-    ptr, opc, kind, w = x[0:4]
-    if not ptr or w is None or kind is None:
-        return None
-    kind = tkind(kind & 0xff)
-    srcs = []
-    for i in range(4):
-        s = x[4 + WT_SRC * i:4 + WT_SRC * (i + 1)]
-        if not s[0]:
-            break
-        srcs.append(s)
-    if kind < 13 or not srcs or opc is None:
-        n = dict(t="unk", w=w)      # a leaf weighed as a node, or no sources (the weight is not recomputed)
-    else:
-        n = dict(t="op", c=((opc & 0xffff) - WT_OP0) & 0xffff, a=[_wt_src(s, wrec, bykey) for s in srcs], w=w,
-                 srt=srt, k=kind, op=opc & 0xffff, more=bool(x[4 + 4 * WT_SRC]))
-        for c in n["a"]:
-            if "ok" not in c:
-                _wt_check(c)
-    _wt_check(n)
-    wrec[ptr] = n
-    return n
 
 
 def wt_hash(n, newkey):
@@ -581,96 +426,6 @@ def is_eval(e):
 
 def is_sort(e):
     return e[0] == "sort" and not e[2].endswith(EVAL)
-
-
-def _rebuild_row(nopt, v, wrec, bykey):
-    """roles "rebuild", "rebuild2" (OptRebuildTuples of 14.00.6251, 0x1087e05b and 0x1087e453): a binary node about to be
-    turned back into tuples.  Its second operand's subtree is emitted (evaluated) first when weight(src0) <
-    weight(src1), unsigned, unless the node's type is of the float class; the operands themselves keep their places.
-    That is the order MscMergeSort would give the pair (descending, stable), so the row is kept as a two-operand sort
-    event `OPCMP/eval` whose first operand is the one evaluated first: whatif, levers, compare and the Rust engine then
-    predict it like a sort.
-    Left out: sorted (commutative) nodes, which have their sort row, float nodes, and nodes with a leaf on either side
-    (nothing of it is emitted)."""
-    x = [int(y, 16) if y != "?" else None for y in v[:8]]
-    op, line, ty, node, k0, w0, k1, w1 = x + [None] * (8 - len(x))
-    n = wrec.get(node)
-    if None in (op, ty, w0, w1) or ty & 0xf000 == FLOAT_CLASS or n is None or n["t"] != "op" or n["srt"] or len(n["a"]) < 2:
-        return None
-    ops = []
-    for kind, w, wt in ((k0, w0, n["a"][0]), (k1, w1, n["a"][1])):
-        if (w >> 16) & 0xff < 2:
-            return None
-        o = dict(kind=tkind(kind & 0xff), w=w, key=None, dkey=None, op=None, sym=None, dsym=None)
-        if wt["w"] == w:
-            o["wt"] = wt
-        call_name(o)
-        ops.append(o)
-    if w0 < w1:
-        ops.reverse()
-    return ("sort", nopt, (_opn(op & 0xffff) or "op%x" % op) + EVAL, (line or 0) & 0xffff, ops)
-
-
-def call_name(o):
-    """Xbox 360: name an operand that is a call's result by the symbols its hash reads (`t75 = call(b key 250)`, the
-    object of a virtual call, the arguments), kept in the operand (`what`, also in the export for the Rust engine)."""
-    n = o.get("wt")
-    if c2trace.c2build.get("arch") != "ppc" or n is None or n["t"] != "op":
-        return
-    seen, at = [], []
-
-    def walk(x, d):
-        if x["t"] == "op" and x.get("k") == 15:
-            at.append(d)
-        for a in x.get("a", ()):
-            walk(a, d + 1)
-    walk(n, 0)
-    if not at and o.get("key") is not None:
-        return
-    for s in wt_leaves(n):
-        if s not in seen:
-            seen.append(s)
-    o["wtsyms"] = seen[:4]
-    o["wtcall"] = "call" if at and at[0] == 0 else "expr"
-
-
-def orddesc(o):
-    w = o["w"] or 0
-    s = o["sym"]
-    what = ("%s (key %d)" % (label(s), s.key) if s is not None and s.cls != "tmp" else
-            "t%d" % o["key"] if o["key"] is not None else LEAFKIND.get(o["kind"], "kind%s" % o["kind"]))
-    if o.get("dop"):
-        args = []
-        for sk, key, sy in o.get("srcs") or []:
-            if key is None:
-                args.append(LEAFKIND.get(sk, "kind%s" % sk) if sk is not None else "?")
-                continue
-            t = "%s(key %d)" % (label(sy), key) if sy is not None and sy.cls != "tmp" else "t%d" % key
-            # the hash such a leaf contributes (11.3): &x its folded key, a named symbol 32*key folded, a temporary
-            # with several definitions 64*key (one with a single definition hashes by it: not modelled here)
-            hh = (key & 0xffff) ^ (key >> 16) if sk == 3 else shash(sy, key)
-            args.append("%s%s h%04x" % ("&" if sk == 3 else "", t, hh))
-        what += " = %s(%s)" % (o["dop"], ", ".join(args)) if args else " = %s(..)" % o["dop"]
-    return "%-40s SU%d n%d h%04x" % (what, w >> 24, (w >> 16) & 0xff, w & 0xffff)
-
-
-def print_orders(f, a, lo, hi):
-    """sites (13.00.9044, role "order"): the binary nodes whose two operands are both subtrees (count >= 2), with
-    the operand OptRebuildTuples evaluates first.  Lines with only leaves or constants on one side are left out
-    (their order does not move code)."""
-    rows = [e for e in f.orders if lo <= e["line"] <= hi and (not a.pass_ or e["npass"] == a.pass_)
-            and all(((o["w"] or 0) >> 16) & 0xff >= 2 for o in e["ops"])]
-    if not rows:
-        return
-    print("#### %s: evaluation order of binary nodes (OptRebuildTuples: the 2nd operand's subtree first when its "
-          "weight is larger)" % f.name)
-    for e in rows:
-        o0, o1 = e["ops"]
-        first, second = (o1, o0) if e["swap"] else (o0, o1)
-        print("pass %d line %4d %-10s first  %s%s" % (e["npass"], e["line"], e["op"], orddesc(first),
-                                                    "   (2nd operand, heavier)" if e["swap"] else
-                                                    "   (1st operand%s)" % (", tie" if o0["w"] == o1["w"] else "")))
-        print("%31s then   %s" % ("", orddesc(second)))
 
 
 TYCLS = {1: "i", 2: "u", 3: "p", 4: "p", 5: "f", 6: "b", 7: "b"}
@@ -922,13 +677,6 @@ def prune_points(f, pts, cls):
     return keep, {id(v[0]): v[1] for v in seen.values()}
 
 
-def check_replay(f):
-    ops = stream(f)
-    got = replay(ops)
-    want = [op[2].key for op in ops if op[0] == "a"]
-    return sum(1 for a, b in zip(got, want) if a == b), len(want)
-
-
 # ---------------------------------------------------------------- reporting
 
 def sort_syms(f):
@@ -952,157 +700,6 @@ def visible(f, s, show_all):
     if show_all:
         return True
     return s.cls in ("frame", "glob") or s.user
-
-
-def print_brief(f, a):
-    """One line: the user-visible symbols in allocation order, name:key, plus per-class allocation counts."""
-    rows = [s for s in f.syms if visible(f, s, False)]
-    n = {}
-    for s in f.syms:
-        if f.optidx is None or s.idx < f.optidx:
-            n[s.cls] = n.get(s.cls, 0) + 1
-    print("%-34s %s   [%s]" % (f.name, " ".join("%s:%d" % (label(s), s.key) for s in rows),
-                               " ".join("%s %d" % (c, n[c]) for c in CLASSES if c in n)))
-
-
-def print_keys(f, a):
-    if a.brief:
-        return print_brief(f, a)
-    ok, n = check_replay(f)
-    print("#### %s  (%d symbols allocated before OptFuncExpr, %d events; replay: %d/%d keys reproduced)" % (
-        f.name, sum(1 for s in f.syms if f.optidx is None or s.idx < f.optidx), len(f.events), ok, n))
-    blocks = [e[1] for e in f.events if e[0] == "pool"]
-    print("# blocks of 32 (first key, in the order taken): %s" % " ".join(str(b) for b in blocks[:64]) +
-          (" ..." if len(blocks) > 64 else ""))
-    print("%5s %-5s %-4s %-28s %-24s %5s %6s %4s %s" % ("key", "class", "kind", "symbol", "inline", "line", "hash",
-                                                       "mod8", "made by"))
-    rx = re.compile(a.grep) if a.grep else None
-    rows = [s for s in f.syms if (visible(f, s, a.all) or (a.phase == "opt" and s.phase == "opt" and a.all))
-            and (a.phase in (None, "all") or s.phase == a.phase)]
-    for s in sorted(rows, key=lambda s: (s.key, s.idx)):
-        line = "%5d %-5s %-4d %-28s %-24s %5d %6s %4d %s%s%s" % (
-            s.key, s.cls, s.kind, s.name, short(s.inl) if s.inl else "", s.line, "%04x" % shash(s, s.key), s.key % 8,
-            s.creator + ("/" + s.hph if s.hph else ""),
-            " (freed)" if s.freed is not None and (f.optidx is None or s.freed < f.optidx) else "",
-            " (optimiser; in operand sorts)" if s.phase == "opt" and id(s) in sort_syms(f) else
-            " (optimiser)" if s.phase == "opt" else "")
-        if rx is None or rx.search(line):
-            print(line)
-    if getattr(a, "imm", False):
-        print_imms(f)
-
-
-def print_imms(f):
-    """--imm: the immediate table (13.00.9044, Globregs).  Integer constants and addresses held in registers are
-    SYMs of kind 0xd that GrgRewriteImmedAsReg makes with getmem, not SymAlloc: they have no key.  What orders their
-    webs is the globreg number: an immediate's own web is numbered at its first reference; webs made after the
-    table walk (variables' webs in 1073053e, Color's split pieces) take freed numbers first, the last freed first.
-    The walk frees unused immediates bucket by bucket (0..63): bucket = value & 63 for a constant, the c1 symbol
-    number (SSR +0x28) & 63 for an address, so a declaration before the function changes the order."""
-    if not f.imms:
-        print("# immediates: none traced (pass --imm; 13.00.9044 and 13.00.9466 only)")
-        return
-    seen = {}
-    for x in f.imms:
-        if x["ev"] == "imm":
-            seen.setdefault((x["kind"], x["what"]), []).append(x)
-    imms = [v[0] for v in seen.values()]
-    for x in imms:
-        x["nref"] = len(seen[(x["kind"], x["what"])])
-    print("# immediates in first-reference order (GrgRewriteImmedAsReg; integer constants and addresses held in registers "
-          "are getmem'd SYMs of kind 0xd: no key): c1 number, bucket, references, web number")
-    print("%-28s %6s %6s %5s %6s %s" % ("immediate", "c1#", "bucket", "refs", "web", "fate"))
-    walk = [x for x in f.imms if x["ev"] in ("walk", "free")]
-    fate, last = {}, None
-    for x in walk:
-        if x["ev"] == "walk":
-            last = x
-        elif last is not None:
-            fate[x["gr"]] = "freed (refs %s)" % last["refs"]
-    order = [x["gr"] for x in walk if x["ev"] == "free"]
-    for x in imms:
-        print("%-28s %6s %6s %5d %6s %s" % (x["what"], x["fe"] if x["fe"] is not None else "", x["bucket"] if x["bucket"]
-                                             is not None else "?", x["nref"], x["gr"] if x["gr"] is not None else "-",
-                                             fate.get(x["gr"], "kept" if x["gr"] is not None else "not enregistered")))
-    if order:
-        print("# freed in bucket order (webs): %s; the free list hands them out last-freed first: %s" % (
-            " ".join(str(g) for g in order), " ".join(str(g) for g in reversed(order))))
-    later = [x for x in f.imms if x["ev"] == "gr"]
-    if later:
-        print("# webs numbered after the walk (variables' webs, Color's split pieces): number (reused = a freed one)")
-        for x in later:
-            k = (x["kind"] or 0) & 0xff
-            if k == 0xd:
-                v = x["val"]
-                what = "piece of %d" % (v - (1 << 32) if v >= 1 << 31 else v) if (x["ikind"] or 0) & 0xff == 7 and \
-                    v is not None else "piece of an address immediate"
-            else:
-                what = x["name"] or ("a temporary's web" if k == 3 else "sym %s (kind %d)" % (x["sym"], k))
-            print("   %-34s web %4s%s" % (what, x["gr"], "  (reused)" if x.get("reused") else ""))
-
-
-def event_text(f, i):
-    """One event as `events` prints it (for `#N` anchors: what event N is)."""
-    e = f.events[i]
-    if e[0] == "alloc":
-        return "alloc %s key %d %s line %d" % (e[1].cls, e[1].key, label(e[1]), e[1].line)
-    if e[0] in ("inl+", "spl+"):
-        return "%s %s (call line %d)" % ("read inlinee" if e[0] == "inl+" else "splice", short("%s#%d" % (e[1], e[2])),
-                                        e[3])
-    if e[0] in ("inl-", "spl-"):
-        return "%s end" % ("read inlinee" if e[0] == "inl-" else "splice")
-    return " ".join(str(x) for x in e[:3])
-
-
-def print_tmps(f, a):
-    """The tmp-class symbols allocated in an event range, grouped by the construct they were made in (the inline
-    expansion, else the function itself) and the source line current then: a `sub:tmp@#N:k` lever needs k of
-    these gone, and this says where they come from."""
-    num = lambda t: int(str(t).lstrip("#")) if t is not None else None
-    hi, lo = num(a.before), num(a.after) or 0
-    hi = len(f.events) if hi is None else hi
-    print("#### %s: tmp allocations in events [%d, %d)" % (f.name, lo, hi))
-    if hi < len(f.events):
-        print("# event #%d = %s" % (hi, event_text(f, hi)))
-    groups = collections.OrderedDict()
-    for i in range(lo, min(hi, len(f.events))):
-        e = f.events[i]
-        if e[0] != "alloc" or e[1].cls != "tmp":
-            continue
-        s = e[1]
-        k = (short(s.inl) if s.inl else "(the function's own code)", s.line)
-        groups.setdefault(k, []).append((i, s))
-    total = sum(len(v) for v in groups.values())
-    print("# %d tmp allocations; by construct and line (line = offset from the function's first line):" % total)
-    for (con, line), v in sorted(groups.items(), key=lambda kv: -len(kv[1])):
-        print("  %4d  %-40s line %4d   events %s%s" % (len(v), con[:40], line, ", ".join("#%d" % i for i, _s in v[:6]),
-                                                       " ..." if len(v) > 6 else ""))
-
-
-def print_events(f):
-    print("#### %s" % f.name)
-    print("# the first column is the event index (add:CLASS@#E); a sort's `K` is its ordinal as `swap FUNC K` takes it")
-    ordk = sort_ordinals(f)
-    for i, e in enumerate(f.events):
-        if e[0] == "alloc":
-            s = e[1]
-            print("%6d alloc %-5s key %5d  %-26s %s line %d" % (i, s.cls, s.key, label(s), s.creator, s.line))
-        elif e[0] == "free":
-            print("%6d free  %-5s key %5d" % (i, e[2] or "-", e[1]))
-        elif e[0] == "sort":
-            print("%6d sort  K %s pass %d line %d %s: %s" % (i, ordk.get(i, "-"), e[1], e[3], e[2], " | ".join(opdesc(o) for o in e[4])))
-        elif e[0] == "pool":
-            print("%6d block %d..%d" % (i, e[1], e[1] + 31))
-        elif e[0] in ("inl+", "spl+"):
-            print("%6d %s %s (call line %d)" % (i, "read inlinee" if e[0] == "inl+" else "splice", short("%s#%d" % (e[1], e[2])), e[3]))
-        elif e[0] in ("inl-", "spl-"):
-            print("%6d %s end" % (i, "read inlinee" if e[0] == "inl-" else "splice"))
-        else:
-            print("%6d -- %s" % (i, e[1]))
-    for e in f.orders:      # role "order" (13.00.9044): not part of the key stream, printed after it
-        o0, o1 = e["ops"]
-        print("order pass %d line %d %s: first %s | then %s" % (e["npass"], e["line"], e["op"],
-              orddesc(o1 if e["swap"] else o0).strip(), orddesc(o0 if e["swap"] else o1).strip()))
 
 
 LEAFKIND = {1: "reg", 2: "sym", 3: "&", 4: "code", 5: "ea", 6: "mem", 7: "iconst", 8: "iconst", 9: "fconst"}
@@ -1161,93 +758,10 @@ def line_note(f):
     return "# line = offset from the function's first line (that line was not traced)"
 
 
-CREATOR_HINT = {"HshInsertEntry": "value-numbering temp: a value the line computes (a repeated one is numbered once)",
-                "TupMakeTmpBinary": "result temp of a binary operation of that line",
-                "TupMakeTmpUnary": "result temp of a unary operation / conversion of that line",
-                "OptRebuildTuples": "temp made rebuilding the tuples of that line (a subtree evaluated first)"}
-
-
-def opt_syms(o):
-    """The optimiser-made (`$o<n>`) symbols an operand reads: leaf, first / second source, memory bases."""
-    out = op_syms(o)
-    seen = []
-    for x in out:
-        if x.phase == "opt" and x not in seen:
-            seen.append(x)
-    return seen
-
-
-def first_line(f, src):
-    """The source line of the function's first line: traced (FUNC+0x44), else the first line of `src` that declares
-    its undecorated name (the offsets `sites` prints count from there)."""
-    if f.line0:
-        return f.line0
-    m = re.match(r"\??(?:\?\?\w)?([^@?]+)@", f.name or "")
-    if m and src:
-        rx = re.compile(r"(?<![\w:])(?:\w+::)?%s\s*\(" % re.escape(m.group(1)))
-        for i, ln in enumerate(src):
-            if rx.search(ln):
-                return i + 1
-    return 0
-
-
-def prov(f, o, src=None):
-    """Where an optimiser temporary of this operand comes from: the c2 step that made it and the source line it
-    was made for (the line offset is the one `--line` takes; `src` = the source file's lines, when known)."""
-    out = []
-    for x in opt_syms(o):
-        mk = re.sub(r"^@|@\d+$", "", re.sub(r"/\w+$", "", x.creator or ""))
-        t = "%s: made by %s at line %d" % (label(x), mk, x.line)
-        l0 = first_line(f, src)
-        if l0 and src and 0 < l0 + x.line <= len(src):
-            t += " (source %d: %s)" % (l0 + x.line, src[l0 + x.line - 1].strip()[:90])
-        if mk in CREATOR_HINT:
-            t += ", " + CREATOR_HINT[mk]
-        out.append(t)
-    return out
-
-
 def sort_ordinals(f):
     """{event index: K} for f's operand sorts: K is the number `swap FUNC K` (c2force) takes, the sort's 0-based
     ordinal among all of the function's sorts, every OptFuncExpr pass counted (the DLL counts them the same way)."""
     return {i: k for k, i in enumerate(i for i, e in enumerate(f.events) if is_sort(e))}
-
-
-def print_sites(f, a):
-    lo, hi = (0, 1 << 30)
-    if a.line:
-        p = a.line.split("-")
-        lo, hi = int(p[0]), int(p[-1])
-    srcf = getattr(a, "source", None) or (a.src if a.src and os.path.isfile(a.src) else None)
-    try:
-        src = open(srcf, errors="replace").read().split("\n") if srcf else None
-    except OSError:
-        src = None
-    print("#### %s: commutative operand sorts (OptLeftWeightTree), first operand = evaluated first / loaded" % f.name)
-    print(line_note(f))
-    print("# K = the sort's ordinal as `swap FUNC K` takes it (c2force; every pass counted, 0-based)")
-    if any(is_eval(e) for e in f.events):
-        print("# OP/eval (no K) = a non-commutative node: 1st is the operand whose code is emitted first (symkeys.md 14.6)")
-    ordk = sort_ordinals(f)
-    for i, e in enumerate(f.events):
-        if e[0] != "sort" or not lo <= e[3] <= hi or (a.pass_ and e[1] != a.pass_):
-            continue
-        ops = e[4]
-        if a.leaves and not all(o["kind"] in (1, 2, 6) for o in ops):
-            continue
-        tie = len(ops) > 1 and ops[0]["w"] == ops[1]["w"]
-        print("K %4s pass %d line %4d %-10s 1st %s" % (ordk.get(i, "-"), e[1], e[3], e[2], opdesc(ops[0]) if ops else "-"))
-        for k, o in enumerate(ops[1:]):
-            print("%38s %s %s%s" % ("", ("2nd", "3rd", "4th", "5th")[min(k, 3)], opdesc(o) if o["w"] is not None else
-                                    "%s (5th or later: not logged)" % LEAFKIND.get(o["kind"], "kind%d" % o["kind"]),
-                                    "   (tie: source order)" if tie and k == 0 else ""))
-        shown = set()
-        for o in ops:
-            for t in prov(f, o, src):
-                if t not in shown:
-                    shown.add(t)
-                    print("%38s ^ %s" % ("", t))
-    print_orders(f, a, lo, hi)
 
 
 # ---------------------------------------------------------------- what-if
@@ -1315,28 +829,6 @@ def expand_inline(f, e):
                     for x in sorted(peers.values(), key=lambda x: x.idx))
 
 
-def edit_level(f, e):
-    """Where in the source an edit lives: `reader` (a statement of the function itself), `inline stage` (before the
-    inliner reads one helper: the function's own locals have their keys by then, so only another inline call there does it), `inline xN` (in a helper's body, so in all N expansions), `inline x1` (a helper expanded once),
-    `optimiser` (value-numbering temps: code-neutral constructs, symkeys.md 8.2)."""
-    parts = split_edits([e])
-    if len(parts) > 1:
-        return "inline x%d (the helper's body: every expansion gets it)" % len(parts)
-    m = re.match(r"^(?:add|sub):(\w+)@(#?)(.+?)(?::\d+)?$", e)
-    if not m:
-        return "reader (first references reordered)"
-    if m.group(1) == "hash":
-        return "optimiser"
-    if m.group(2):
-        return "inline stage (between two inline expansions)"
-    try:
-        if find(f, m.group(3)).inl:
-            return "inline x1 (a helper expanded once)"
-    except SystemExit:
-        pass
-    return "reader"
-
-
 def _sub_drop(ops, at, cls, n):
     """sub:CLS@..:n -> the op indices it drops: the last n allocations of cls before `at` not freed before `at`."""
     freed_before = {op[2] for op in ops[:at] if op[0] == "f"}
@@ -1396,9 +888,6 @@ def realizable(f, edits, keep=()):
 def named_drops(f, edits):
     """The named symbols an edit set removes: each must be dead in the source (an initialised, unread local)."""
     return [x for x in sub_drops(f, edits) if x.name and not x.name.startswith("$")]
-
-
-PY_EDITS = ("name:",)       # edits only the Python engine reads
 
 
 def move_swaps(f, e):
@@ -1641,81 +1130,7 @@ def nary_change(ops, newkey):
     return None
 
 
-def print_flips(fl, n=20, newkey=None):
-    for e, how in fl[:n]:
-        if len(e[4]) > 2 and newkey is not None:
-            r = nary_order(e[4], newkey)
-            print("    %s pass %d line %d %s (%d operands): was %s; now %s" % (
-                how, e[1], e[3], e[2], len(e[4]), " / ".join(opdesc(o).split("  ")[0] for o in e[4]),
-                " / ".join(opdesc(e[4][i]).split("  ")[0] for i in r[0]) if r else "?"))
-            continue
-        a, b = e[4][:2]
-        print("    %s pass %d line %d %s: was 1st %s / 2nd %s%s" % (how, e[1], e[3], e[2], opdesc(a).split("  ")[0],
-                                                               opdesc(b).split("  ")[0],
-                                                               " / %d more (n-ary)" % (len(e[4]) - 2) if len(e[4]) > 2 else ""))
-    if len(fl) > n:
-        print("    ... %d more" % (len(fl) - n))
-
-
-def print_whatif(f, a):
-    newkey = keys_after(f, apply_edits(f, a.edits))
-    moved = whatif(f, a.edits, a.show)
-    print("#### %s  edits: %s" % (f.name, " ".join(a.edits)))
-    nm = sum(1 for _, k0, k1 in moved if k0 != k1)
-    print("# %d user-visible symbols change key" % nm)
-    for s, k0, k1 in sorted(moved, key=lambda t: t[1]):
-        print("  %-30s %5d -> %5d   hash %04x -> %04x  mod8 %d -> %d%s" % (
-            label(s), k0, k1, shash(s, k0), shash(s, k1), k0 % 8, k1 % 8, "" if k0 != k1 else "  (unchanged)"))
-    fl = flips(f, newkey, a.pass_ or 2)
-    print("# %d operand orders flip (pass %d sorts; weights recomputed as in x87.md rule 2)" % (len(fl), a.pass_ or 2))
-    print_flips(fl, 40, newkey)
-
-
-def whatif_batch(f, a):
-    """Many edit sets against one loaded trace: one per line of --batch FILE (or stdin, read line by line, so a
-    driving process can keep this running and send sets as it goes: each answer ends with `## end`).  Blank lines
-    and lines starting with # are skipped."""
-    src = sys.stdin if a.batch == "-" else open(a.batch)
-    k = 0
-    for ln in src:
-        ln = ln.strip()
-        if not ln or ln.startswith("#"):
-            continue
-        k += 1
-        a.edits = ln.split()
-        try:
-            if a.compact:
-                newkey = keys_after(f, apply_edits(f, a.edits))
-                moved = sum(1 for _, k0, k1 in whatif(f, a.edits) if k0 != k1)
-                fl = flips(f, newkey, a.pass_ or 2)
-                print("set %d: %s | %d keys move, %d orders flip%s" % (k, ln, moved, len(fl), "".join(
-                    " | line %d %s %s" % (e[3], e[2], how) for e, how in fl[:8]) + (" ..." if len(fl) > 8 else "")))
-            else:
-                print("## set %d: %s" % (k, ln))
-                print_whatif(f, a)
-        except SystemExit as x:
-            print("set %d: %s | error: %s" % (k, ln, x))
-        print("## end", flush=True) if not a.compact else sys.stdout.flush()
-
-
 # ---------------------------------------------------------------- levers
-
-def target_ok(a, k):
-    if a.to:
-        lo, hi = (int(x) for x in a.to.split("-"))
-        return lo <= k <= hi
-    if a.above is not None:
-        return k > a.above
-    if a.below is not None:
-        return k < a.below
-    if a.mod8 is not None:
-        return k % 8 == a.mod8
-    if a.hash_above is not None:
-        return h16(k) > a.hash_above
-    if a.hash_below is not None:
-        return h16(k) < a.hash_below
-    return True
-
 
 def same_statement_start(f, i):
     """Is event i (an inline expansion's start) in the same statement as an earlier top-level expansion, or inside
@@ -1767,159 +1182,10 @@ def candidate_points(f, target, inline_too=True, opt_too=False, per_exp=False):
     return pts
 
 
-CONSTRUCT = {
-    "frame": "one more frame symbol: a referenced local (even a dead `int u = 0;`), a reference or pointer local, "
-             "a struct field touched for the first time, or (in an inline helper) one more local / by-value parameter",
-    "tmp": "one more reader temporary: one more operation or value (call result, address, conversion) in this "
-           "statement or before it",
-    "glob": "one more global (or string literal, static local) referenced for the first time",
-    "other": "one more label / call target referenced for the first time",
-    "hash": "one more optimiser value-numbering temporary at that point: one more distinct value in that statement "
-            "(code-neutral, all builds, symkeys.md 8.2: one more pair of parentheses around a float subexpression "
-            "that is not a bare variable or load, `((e))` +2; a `(float)` cast of a float expression; a float sum "
-            "through a `double` local (+1, 13.10 +3); a `bool` flag for a float compare: +1 here, +2 assignment "
-            "entries after the walk, +1 later); repeated spellings of one value add nothing",
-}
-SWAP_CONSTRUCT = ("declare it with an initialiser, or give it a dead store (`x = 0;`, removed by the optimiser), before "
-                  "that local's first use: a local takes its key at its first reference")
-UNCONSTRUCT = {
-    "frame": "one frame symbol fewer: reuse an existing local instead of a new one, drop a dead initialised local or "
-             "a reference local",
-    "tmp": "one reader temporary fewer: one operation / value fewer (fold a computation, pass a variable instead of an "
-           "expression)",
-    "glob": "one global fewer referenced before here",
-    "other": "one label / call target fewer before here",
-    "hash": "one optimiser value-numbering temporary fewer before here: one distinct value fewer (code-neutral: drop "
-            "a redundant pair of parentheses around a product in a sum, `(a * b) + c` -> `a * b + c`; spell an "
-            "abs as `(float)fabs(x)` instead of an inline `float(fabs(x))` helper: -2 on 14.00/15.00, -1 on 13.10; "
-            "or make it the same expression as an earlier one)",
-}
 # where in the optimiser a hash point sits (Sym.hph, from the hshwalk / hshasg hooks)
 HPH_WHERE = {"walk": " (HshBuildTable's walk: the value is numbered at its first occurrence in tuple order)",
              "assign": " (assignment entries, numbered after the whole walk: one per assignment to a variable)",
              "later": " (made after HshBuildTable: assertions on branch arms, propagation sweeps, loops)"}
-
-
-def _prefix_key(ops, at, ins_cls, n, sign, tidx):
-    """Replay ops[:tidx+1] with n allocations of ins_cls inserted (sign '+') or the last n live ones removed
-    (sign '-') at op index `at`; -> the key the op at tidx gets (None if the edit is impossible)."""
-    if sign == "+":
-        e = ops[:at] + [["a", ins_cls, None]] * n + ops[at:tidx + 1]
-    else:
-        freed = set(op[2] for op in ops[:at] if op[0] == "f")
-        drop, k = set(), 0
-        for i in range(at - 1, -1, -1):
-            op = ops[i]
-            if op[0] == "a" and op[1] == ins_cls and op[2] is not None and op[2].key not in freed:
-                drop.add(i)
-                k += 1
-                if k == n:
-                    break
-        if k < n:
-            return None
-        gone = {ops[i][2].key for i in drop}
-        e = [op for i, op in enumerate(ops[:tidx + 1]) if i not in drop and not (op[0] == "f" and op[2] in gone)]
-    return replay(e)[-1]
-
-
-def levers(f, a):
-    tgt = find(f, a.var)
-    k0 = tgt.key
-    want = a.to or ("> %s" % a.above if a.above is not None else "< %s" % a.below if a.below is not None else
-                    "mod8 %s" % a.mod8 if a.mod8 is not None else "hash > %#x" % a.hash_above
-                    if a.hash_above is not None else "hash < %#x" % a.hash_below)
-    print("#### %s: %s key %d (hash %04x, mod8 %d); want key %s" % (f.name, label(tgt), k0, h16(k0), k0 % 8, want))
-    if target_ok(a, k0):
-        print("# already there")
-    ops = stream(f)
-    tidx = next(i for i, op in enumerate(ops) if op[0] == "a" and op[2] is tgt)
-    keep = re.compile(a.keep) if a.keep else None
-    lines = tuple(int(x) for x in a.line.split("-")) if a.line else None
-    if lines and len(lines) == 1:
-        lines = (lines[0], lines[0])
-    opt = tgt.phase == "opt" or "hash" in (a.classes or "")
-    pts = candidate_points(f, tgt, not a.no_inline, opt, a.per_expansion) + [("@" + anchor_of(f, tgt), "just before %s itself" % label(tgt), tidx)]
-    ns = [int(x) for x in a.n.split(",")] if a.n else list(range(1, a.max + 1))
-    if f._skipped_inl:
-        print("# %d inline-expansion start points left out: no statement of the caller falls between them and the "
-              "previous expansion (--per-expansion keeps them)" % f._skipped_inl)
-    hits = []
-    fk = None
-    lclasses = (a.classes or ("frame,tmp,other,glob,hash" if opt else "frame,tmp,other,glob")).split(",")
-    for anchor, where, at in pts:
-        for cls in lclasses:
-            for sign in ("+", "-"):
-                for n in ns:
-                    ex = "%s:%s%s:%d" % ("add" if sign == "+" else "sub", cls, anchor, n)
-                    ex = ex if a.per_expansion else expand_inline(f, ex)
-                    if "|" in ex:
-                        # a helper's body: the edit lands in every expansion
-                        try:
-                            fk = fk or FastKeys(f, {id(tgt)})
-                            k1 = fk.keys([ex]).get(id(tgt), tgt.key)
-                        except (SystemExit, KeyError, IndexError, ValueError, StopIteration):
-                            k1 = None
-                    else:
-                        k1 = _prefix_key(ops, at, cls, n, sign, tidx)
-                    if k1 is not None and target_ok(a, k1):
-                        if sign == "-" and not realizable(f, ["sub:%s%s:%d" % (cls, anchor, n)], [tgt]):
-                            break       # it removes a symbol the code reads: no source change does that
-                        hits.append((anchor, where, cls, sign, n, k1))
-                        break
-    if a.match:
-        return levers_match(f, a, pts, ops, tgt, ns)
-    # the target first referenced before another named local of the function (17.00 measurement, symkeys.md 10.3)
-    if tgt.user and tgt.cls == "frame" and tgt.kind == 4 and tgt.inl is None:
-        for w in f.syms:
-            if w.idx < tgt.idx and w.user and w.cls == "frame" and w.kind == 4 and w.inl is None and w.name and \
-                    not w.name.startswith("$"):
-                try:
-                    k1 = keys_after(f, apply_edits(f, ["swap:%s,%s" % (label(tgt), label(w))])).get(id(tgt))
-                except (SystemExit, KeyError):
-                    continue
-                if k1 is not None and target_ok(a, k1):
-                    hits.append((anchor_of(f, w), "%s first referenced just before %s" % (label(tgt), label(w)), "frame",
-                                 "swap", 1, k1))
-    res = []
-    done = set()
-    for anchor, where, cls, sign, n, k1 in hits:
-        e = ("swap:%s,%s" % (anchor_of(f, tgt), anchor) if sign == "swap" else
-             "%s:%s%s:%d" % ("add" if sign == "+" else "sub", cls, anchor, n))
-        if not a.per_expansion:
-            e = expand_inline(f, e)
-        if e in done:
-            continue            # the same helper edit reached from another expansion
-        done.add(e)
-        newkey = keys_after(f, apply_edits(f, [e]))
-        if "|" in e:
-            k1 = newkey.get(id(tgt), k1)       # the helper edit at every expansion moves the target differently
-            if not target_ok(a, k1):
-                continue
-        moved = [(s, s.key, newkey[id(s)]) for s in f.syms if s is not tgt and interesting(f, s) and id(s) in newkey
-                 and newkey[id(s)] != s.key]
-        fl = flips(f, newkey, a.pass_ or 2)
-        fixed = [x for x in fl if (lines is None or lines[0] <= x[0][3] <= lines[1]) and
-                 any(o.get("sym") is tgt or o.get("dsym") is tgt for o in x[0][4])]
-        other = [x for x in fl if x not in fixed]
-        bad = [s for s, _, _ in moved if keep and keep.search(label(s))]
-        res.append((len(other), len(bad), len(moved), n, e, where, cls, sign, k1, moved, fixed, other))
-    res.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
-    if not res:
-        print("# no single edit of %s symbols at %d points reaches the target" % ("/".join(map(str, ns)), len(pts)))
-    print("# %d points x 4 classes x add/sub, n in %s: %d edits reach it; ranked by other order flips, then keys "
-          "moved" % (len(pts), ",".join(map(str, ns)), len(res)))
-    for no, nb, nm, n, e, where, cls, sign, k1, moved, fixed, other in res[:a.top]:
-        print("%s\n    -> %s key %d (hash %04x); %d target sorts change, %d other sorts flip, %d other keys move%s" % (
-            e, label(tgt), k1, h16(k1), len(fixed), no, nm, (", %d of --keep" % nb) if keep else ""))
-        print("    level: %s" % edit_level(f, e))
-        print("    %s: %s" % (where, SWAP_CONSTRUCT if sign == "swap" else (CONSTRUCT if sign == "+" else UNCONSTRUCT)[cls])
-              + (" (x%d)" % n if n > 1 else ""))
-        if sign == "-" and named_drops(f, [e]):
-            print("    removes: %s (each must be an unread local in the source)" % ", ".join(
-                label(x) for x in named_drops(f, [e])))
-        if other:
-            print_flips(other, 4)
-    return res
 
 
 # ---------------------------------------------------------------- levers --site: several operand orders at once
@@ -1985,38 +1251,6 @@ def site_events(f, site, pass_):
     return out
 
 
-def site_state(e, ia, ib, newkey):
-    """'ok' when operand ia comes before ib with the new keys, 'tie' when two operands end with equal weights (their
-    order then follows the untraced input order), else 'no'."""
-    ops = e[4]
-    if len(ops) > 2:
-        r = nary_order(ops, newkey)
-        if r is None:
-            return "no"
-        order, ws = r
-        if ws[ia] == ws[ib] and ops[ia]["w"] != ops[ib]["w"]:
-            return "tie"
-        return "ok" if order.index(ia) < order.index(ib) else "no"
-    wa, wb = op_weight(ops[ia], newkey), op_weight(ops[ib], newkey)
-    if wa is None or wb is None:
-        return "no"
-    if wa == wb:
-        return "ok" if ia < ib and ops[ia]["w"] == ops[ib]["w"] else "tie"
-    return "ok" if wa > wb else "no"
-
-
-_SW = None
-
-
-def _site_one(e):
-    """levers --site worker: (sites satisfied, states, []) for one edit."""
-    return _SW([e])
-
-
-def wstr(w):
-    return "SU%d n%d h%04x" % wparts(w) if w is not None else "?"
-
-
 def wparts(w):
     return (w >> 24, (w >> 16) & 0xff, w & 0xffff)
 
@@ -2065,442 +1299,7 @@ def need_lines(A, B, comp):
     return need
 
 
-def sort_change(ops, newkey):
-    """flips()' answer for one sort: 'flip', 'tie' or None."""
-    if len(ops) > 2:
-        return nary_change(ops, newkey)
-    a, b = ops
-    if a["w"] is None or b["w"] is None:
-        return None
-    wa, wb = op_weight(a, newkey), op_weight(b, newkey)
-    if wa == a["w"] and wb == b["w"]:
-        return None
-    return "flip" if wa < wb else "tie" if wa == wb and a["w"] != b["w"] else None
-
-
-def spelling(f, e):
-    """The source change a frame edit of the function itself stands for, or None: the declaration order for swap: /
-    move:, a named local more or fewer for add: / sub:frame. In a helper's body: how many locals it has and needs."""
-    parts = [re.match(r"^add:frame@([^#].*):(\d+)$", x) for x in e.split("|")]
-    if all(parts):
-        at = [find(f, m.group(1)) for m in parts]
-        inl = {re.sub(r"#\d+$", "", s.inl or "") for s in at}
-        if len(inl) == 1 and "" not in inl and len({m.group(2) for m in parts}) == 1:
-            n, own = int(parts[0].group(2)), [s for s in f.syms if s.inl == at[0].inl and s.cls == "frame" and s.phase != "opt"
-                                              and s.kind != 5 and s.name and "+" not in s.name and not s.name.startswith("$")]
-            return "`%s` with %d initialised local%s more: it has %d now, %d in total (parameters do not count)" % (
-                short(inl.pop() + "#1")[:-2], n, "" if n == 1 else "s", len(own), len(own) + n)
-    m = re.match(r"^(add|sub):hash@([^#].*):(\d+)$", e)
-    if m and "|" not in e:
-        n, s = int(m.group(3)), find(f, m.group(2))
-        return "%d optimiser temporar%s %s before `%s` (line %d): a value the statements there compute, named, repeated or no longer " \
-            "distinct (docs/c2/symkeys.md 8.2)" % (n, "y" if n == 1 else "ies", "more" if m.group(1) == "add" else "fewer", label(s), s.line)
-    if "|" in e:
-        return None
-    m = re.match(r"^(swap|move):(.+),(.+)$", e)
-    if m:
-        v, w = find(f, m.group(2)), find(f, m.group(3))
-        return "%s `%s` (line %d) above `%s` (line %d)" % (
-            "move the declaration of" if m.group(1) == "move" else "declare and initialise", label(v), v.line, label(w), w.line)
-    m = re.match(r"^(add|sub):frame@(#?)(.+):(\d+)$", e)
-    if not m:
-        return None
-    n = int(m.group(4))
-    if m.group(2):          # an inline call of the function's own statements
-        ev = f.events[int(m.group(3))]
-        if ev[0] != "inl+":
-            return None
-        where = "`%s` (line %d)" % (short("%s#%d" % (ev[1], ev[2])), ev[3])
-        if m.group(1) == "add":
-            return "an inline helper with %d local%s of its own called just before %s (a local of the function takes its key " \
-                "before every inline expansion)" % (n, "" if n == 1 else "s", where)
-        return "%d frame symbol%s fewer from the inline calls before %s" % (n, "" if n == 1 else "s", where)
-    s = find(f, m.group(3))
-    if s.inl or s.kind == 5:
-        return None
-    where = "the first use of `%s` (line %d)" % (label(s), s.line)
-    return "%d named local%s %s before %s%s" % (
-        n, "" if n == 1 else "s", "more" if m.group(1) == "add" else "fewer", where,
-        ": a value there kept in a local, or `int d = 0;`" if m.group(1) == "add" else "")
-
-
-def ease(f, e):
-    """How far a frame edit is from an ordinary source change (among edits of one effect the easiest is shown): the lines
-    a declaration moves, then the locals added or removed; 1000 for an edit without a spelling."""
-    t = spelling(f, e)
-    if t is None or ":hash@" in e or t.endswith("(parameters do not count)"):       # (inside a helper: every expansion changes)
-        return 1000
-    m = re.match(r"^(?:swap|move):(.+),(.+)$", e)
-    if m:
-        return abs(find(f, m.group(1)).line - find(f, m.group(2)).line)
-    return int(e.rsplit(":", 1)[1]) + (100 if "@#" in e else 10)
-
-
 ASM_CLASSES = "frame,tmp,glob,move"         # what `levers --asm-vs` searches first (opsites.prepare)
-
-
-def levers_sites(f, a):
-    """Edit sets that satisfy several wanted operand orders at once (--site LINE:A>B, repeatable, or --sites-file):
-    every single add/sub edit before the last symbol the sites depend on, then pairs (--depth 2) and triples
-    (--depth 3) of the --pool best ones, ranked by sites satisfied, then kept orders broken, then other pass-2 orders
-    flipped, then size.  Kept: the sorts of --keep-sorts K,K.. (their present order), with --keep-rest every sort but
-    those the sites name."""
-    import time
-    t0 = time.time()
-    pass_ = a.pass_ or 2
-    specs = list(a.site or [])
-    if a.sites_file:
-        specs += [l.strip() for l in open(a.sites_file) if l.strip() and not l.startswith("#")]
-    sites = [parse_site(t) for t in specs]
-    evs = []
-    for st in sites:
-        hits = site_events(f, st, pass_)
-        if not hits:
-            raise SystemExit("--site %s: no pass-%d sort with operands matching %r and %r (see `sites`)" % (st["text"], pass_, st["A"], st["B"]))
-        evs.extend((st, e, ia, ib) for e, ia, ib in hits)
-    base = {id(s): s.key for s in f.syms}
-    print("#### %s: %d site constraints, %d sorts" % (f.name, len(sites), len(evs)))
-    print(line_note(f))
-    for st, e, ia, ib in evs:
-        print("  %-28s line %d %s: %s before %s now: %s" % (st["text"], e[3], e[2], opname(e[4][ia]), opname(e[4][ib]),
-                                                          site_state(e, ia, ib, base)))
-    named_ev = {id(e) for _, e, _, _ in evs}
-    ordk = sort_ordinals(f)
-    want_k = {int(x) for x in a.keep_sorts.split(",")} if a.keep_sorts else set()
-    free_k = {int(x) for x in a.free_sorts.split(",")} if a.free_sorts else set()
-    kept = [(ordk[i], e) for i, e in enumerate(f.events) if i in ordk and e[1] == pass_ and len(e[4]) > 1 and
-            (a.keep_rest or ordk[i] in want_k) and ordk[i] not in free_k and id(e) not in named_ev]
-    if kept:
-        nk_ = len(kept)
-        kept = [(k, e) for k, e in kept if any(key_dependent(o) for o in e[4])]
-        print("# %d other sorts keep their present order%s; %d of them follow a symbol key: K %s" % (
-            nk_, " (--keep-rest)" if a.keep_rest else "", len(kept), " ".join(str(k) for k, _ in kept) or "-"))
-    blocked = []
-    for st, e, ia, ib in evs:
-        comp, sat, reach = decide(e[4], ia, ib)
-        if not sat and not reach:
-            blocked.append((st, e, ia, ib, comp))
-    if blocked:
-        print("# %d of %d wanted orders cannot be given by symbol keys (the weight is SU << 24 | count << 16 | hash; "
-              "keys move only the hash):" % (len(blocked), len(evs)))
-        for st, e, ia, ib, comp in blocked:
-            A, B = e[4][ia], e[4][ib]
-            if comp in ("SU", "count"):
-                gap = (wparts(B["w"])[0] - wparts(A["w"])[0], "SU") if comp == "SU" else \
-                    (wparts(B["w"])[1] - wparts(A["w"])[1], "node(s)")
-                print("#   %s line %d %s: %s (%s) vs %s (%s): shape mismatch, decided by %s, A is %d %s behind" % (
-                    st["text"], e[3], e[2], opname(A), wstr(A["w"]), opname(B), wstr(B["w"]), comp, gap[0], gap[1]))
-                for x in need_lines(A, B, comp):
-                    print("#       to change it: %s" % x)
-            else:
-                print("#   %s line %d %s: %s (%s) vs %s (%s): decided by the %s, which no symbol key moves "
-                      "(neither operand's hash follows a key: an unnamed subtree, a constant, or a temporary that hashes "
-                      "by its definition)" % (
-                          st["text"], e[3], e[2], opname(A), wstr(A["w"]), opname(B), wstr(B["w"]), comp))
-        print("#   source rewrites that change the deciding property: tools/sulever.py <SRC | --from EXPORT.json> "
-              "--func <F> --site '%s' [--spell '<operand text>']" % blocked[0][0]["text"])
-        evs = [x for x in evs if not any(x[1] is b[1] and x[2] == b[2] and x[3] == b[3] for b in blocked)]
-        if not evs:
-            print("# nothing left for keys to do: no key search")
-            return []
-        print("# searching keys for the remaining %d sorts" % len(evs))
-    deps = set()
-    for _, e, ia, ib in evs:
-        for o in (e[4][ia], e[4][ib]):
-            deps.update(id(x) for x in op_syms(o))
-    last = max((s for s in f.syms if id(s) in deps), key=lambda s: s.idx, default=None)
-    if last is None:
-        raise SystemExit("the sites' operands have no symbol whose key an edit can move")
-    classes = (a.classes or "frame,tmp,glob").split(",")
-    moves = "move" in classes
-    classes = [c for c in classes if c != "move"]
-    pts = candidate_points(f, last, not a.no_inline, "hash" in classes, a.per_expansion) + [("@" + anchor_of(f, last), "just before %s itself" % label(last), None)]
-    ns = [int(x) for x in a.n.split(",")] if a.n else list(range(1, a.max + 1))
-    if f._skipped_inl:
-        print("# %d inline-expansion start points left out: no statement of the caller falls between them and the "
-              "previous expansion (--per-expansion keeps them)" % f._skipped_inl)
-    site_ids = {id(e) for _, e, _, _ in evs} | {id(e) for _, e in kept} | \
-        {id(e) for i, e in enumerate(f.events) if i in ordk and ordk[i] in free_k}
-
-    fk = FastKeys(f, deps | {id(x) for _, e in kept for o in e[4] for x in op_syms(o)})
-    print("# replay snapshots: %d (ops up to the last dependency: %d) in %.1f s" % (len(fk.snaps), fk.stop, time.time() - t0))
-
-    def score(edits, full=False):
-        """(sites satisfied, states, kept orders broken [(K, how)], other flips); the other flips (a whole replay)
-        only when full."""
-        try:
-            newkey = keys_after(f, apply_edits(f, edits)) if full else fk.keys(edits)
-        except (SystemExit, KeyError, StopIteration, IndexError, ValueError):
-            return None
-        st = [site_state(e, ia, ib, newkey) for _, e, ia, ib in evs]
-        brk = [(k, how) for k, how in ((k, sort_change(e[4], newkey)) for k, e in kept) if how]
-        other = [x for x in flips(f, newkey, pass_) if id(x[0]) not in site_ids] if full else []
-        return (sum(1 for x in st if x == "ok"), st, brk, other)
-
-    singles = []
-    cand = []
-    for cls in classes:
-        kp, _ = prune_points(f, pts, cls)
-        cand += [("%s:%s%s:%d" % (sign, cls, anchor, n), n) for anchor, where, _ in kp for sign in ("add", "sub") for n in ns]
-    if not a.per_expansion:
-        # an edit inside an inline helper's body is made in every expansion of it (one piece of source)
-        seen_c, c2 = set(), []
-        for e_, n_ in cand:
-            e_ = expand_inline(f, e_)
-            if e_ not in seen_c:
-                seen_c.add(e_)
-                c2.append((e_, n_))
-        cand = c2
-    # a sub that removes a symbol the code still reads is no source change (the sites' own operands included)
-    keep = [s_ for s_ in f.syms if id(s_) in deps]
-    nc = len(cand)
-    cand = [c for c in cand if not c[0].startswith("sub:") or realizable(f, [c[0]], keep)]
-    # first references in another order: a named local of the function moved before an earlier one (declare / first use
-    # it earlier), one of the two a local the sites depend on
-    locs = [s_ for s_ in f.syms if s_.user and s_.cls == "frame" and s_.kind == 4 and s_.inl is None and s_.name
-            and not s_.name.startswith("$")]
-    for v in locs:
-        for w in locs:
-            if w.idx < v.idx and (id(v) in deps or id(w) in deps):
-                cand.append(("swap:%s,%s" % (anchor_of(f, v), anchor_of(f, w)), 1))
-    if moves:
-        # the same with the declaration's initialiser: the temporaries it makes move along (only where it makes some)
-        for v in locs:
-            for w in locs:
-                if (id(v) in deps or id(w) in deps) and w.line < v.line and v.phase == "reader" == w.phase:
-                    e = "move:%s,%s" % (anchor_of(f, v), anchor_of(f, w))
-                    if len(move_swaps(f, e)) > 1:
-                        cand.append((e, 1))
-    if nc != len(cand):
-        print("# %d sub edits dropped (they remove a symbol the code reads), %d swaps added" % (
-            nc - sum(1 for c in cand if not c[0].startswith(("swap:", "move:"))), sum(1 for c in cand if c[0].startswith("swap:"))))
-    global _SW
-    _SW = score
-    njobs = a.jobs or min(8, os.cpu_count() or 1) if _CAN_FORK else 1
-    print("# %d single edits to try, %d worker processes" % (len(cand), njobs), flush=True)
-    if njobs > 1 and len(cand) > 50 and _CAN_FORK:
-        import multiprocessing
-        with multiprocessing.get_context("fork").Pool(njobs) as pool:
-            got = pool.map(_site_one, [c[0] for c in cand], chunksize=max(1, len(cand) // (njobs * 8)))
-    else:
-        got = [_site_one(c[0]) for c in cand]
-    for (e, n), r in zip(cand, got):
-        if r is not None:
-            singles.append((r[0], -len(r[2]), -n, [e], r))
-    singles.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
-    res = list(singles)
-    pool = singles[:a.pool]
-    print("# %d single edits (%d points, pruned per class to those that differ, x %s x add/sub x n in %s) in %.1f s" % (len(singles), len(pts), "/".join(classes),
-                                                                           ",".join(map(str, ns)), time.time() - t0))
-    if a.depth >= 2 and pool:
-        combos = []
-        for i in range(len(pool)):
-            for j in range(i + 1, len(pool)):
-                ea, eb = pool[i][3][0], pool[j][3][0]
-                if not ea.startswith(("swap:", "move:")) and ea.rsplit(":", 1)[0] == eb.rsplit(":", 1)[0]:
-                    continue                    # the same edit with another n: covered by the n list (two swaps
-                    #                             are two edits: `swap:b,a swap:y,x`)
-                if (ea.startswith("sub:") or eb.startswith("sub:")) and not realizable(f, [ea, eb], keep):
-                    continue
-                combos.append([ea, eb])
-        if a.depth >= 3:
-            top3 = pool[:max(6, a.pool // 3)]
-            for i in range(len(top3)):
-                for j in range(i + 1, len(top3)):
-                    for k in range(j + 1, len(top3)):
-                        c3 = [top3[i][3][0], top3[j][3][0], top3[k][3][0]]
-                        if any(x.startswith("sub:") for x in c3) and not realizable(f, c3, keep):
-                            continue
-                        combos.append(c3)
-        for c in combos:
-            r = score(c)
-            if r is not None:
-                res.append((r[0], -len(r[2]), -sum(1 if x.startswith(("swap:", "move:")) else int(x.rsplit(":", 1)[1]) for x in c), c, r))
-        print("# %d combinations of the %d best singles in %.1f s" % (len(combos), len(pool), time.time() - t0))
-    # other operand orders: a whole replay, for the best candidates only
-    res.sort(key=lambda x: (x[0], x[1], -len(x[3]), x[2]), reverse=True)
-    best, seen0 = [], set()
-    now = sum(1 for _, e, ia, ib in evs if site_state(e, ia, ib, base) == "ok")
-    same = {}                           # kept orders: the edit sets of one effect (sites satisfied, orders broken)
-    uniq = []
-    for r in res:
-        key = tuple(sorted(r[3]))
-        if key in seen0:
-            continue
-        seen0.add(key)
-        if kept:
-            sig = (tuple(r[4][1]), tuple(k for k, _ in r[4][2]))
-            same.setdefault(sig, []).append(r)
-        else:
-            uniq.append((r, None))
-    cost = {}
-    for sig, rs in same.items():        # the easiest one stands for them
-        for e in {e for r in rs for e in r[3]}:
-            if e not in cost:
-                cost[e] = ease(f, e)
-        rs.sort(key=lambda r: sum(cost[e] for e in r[3]))
-        uniq.append((rs[0], sig))
-
-    def whole(r, sig):
-        rr = score(r[3], full=True)
-        return None if rr is None else (rr[0], -len(rr[2]), -len(named_drops(f, r[3])), -len(rr[3]), r[2], r[3], rr, sig)
-    for r, sig in uniq:
-        x = whole(r, sig)
-        if x is not None:
-            best.append(x)
-        if len(best) >= max(3 * a.top, 30):
-            break
-    full = sum(1 for r in res if r[0] == len(evs) and r[1] == 0)
-    part = sum(1 for r in res if r[0] == len(evs) and r[1] < 0)
-    best.sort(key=lambda x: (x[0], x[1], x[2], x[3], -len(x[5]), x[4]), reverse=True)
-    print("# %d edit sets satisfy all %d sorts%s; best (sites satisfied, then %sfewest named symbols removed, fewest other "
-          "flips, fewest edits):" % (full, len(evs), " and break none of the kept orders (%d more satisfy them and break some)"
-                                     % part if kept else "", "fewest kept orders broken, " if kept else ""))
-
-    ev_of = dict(kept)
-
-    def show(x):
-        _s, _nb, _nd, _nfl, _nn, edits, (sat, st, brk, other), sig = x
-        print("%d/%d sites  %s%3d other flips  %s" % (sat, len(evs), "%d kept BROKEN  " % len(brk) if brk else "", len(other),
-                                                      " ".join(edits)))
-        lv = sorted({edit_level(f, e) for e in edits})
-        if lv != ["reader"]:
-            print("    level: %s" % "; ".join(lv))
-        sp = [t for t in (spelling(f, e) for e in edits) if t]
-        if sp:
-            print("    source: %s" % "; ".join(sp))
-        gone = [label(e) for e in named_drops(f, edits)]
-        if gone:
-            print("    removes: %s (each must be an unread local in the source)" % ", ".join(gone))
-        if sig is not None and len(same[sig]) > 1:
-            more = [" ".join(e.split("|")[0] + ("|..(x%d)" % (e.count("|") + 1) if "|" in e else "") for e in r[3])
-                    for r in same[sig][1:4]]
-            print("    the same effect: %s%s" % (" or ".join(more), " (+%d more)" % (len(same[sig]) - 4)
-                                                 if len(same[sig]) > 4 else ""))
-        if sat < len(evs):
-            print("    unsatisfied: %s" % ", ".join("%s (%s)" % (e[0]["text"], s_) for e, s_ in zip(evs, st) if s_ != "ok"))
-        if brk:
-            print("    BREAKS (kept orders):")
-            print_flips([(ev_of[k], how) for k, how in brk], 8, keys_after(f, apply_edits(f, edits)))
-        if other:
-            print_flips(other, 3)
-    for x in best[:a.top]:
-        show(x)
-    if kept and best and all(x[1] for x in best[:a.top]):
-        clean = [(r, sig) for r, sig in uniq if r[1] == 0 and r[0] > now][:3]
-        print("# %s" % ("the best that break no kept order (%d of the %d sites hold without an edit):" % (now, len(evs)) if clean
-                        else "no edit set tried satisfies one more site (%d of the %d hold without an edit) without breaking a kept "
-                        "order" % (now, len(evs))))
-        for r, sig in clean:
-            x = whole(r, sig)
-            if x is not None:
-                show(x)
-    if a.note:
-        print("# %s" % a.note)
-    if not full and a.classes in (None, ASM_CLASSES):              # (temporaries of the optimiser: many more points, so only when needed)
-        print("#\n# no edit of frame, tmp and glob keys gives them all: once more with hash, the optimiser's temporaries")
-        own, a.classes = a.classes, (a.classes or "frame,tmp,glob") + ",hash"
-        try:
-            return levers_sites(f, a)
-        finally:
-            a.classes = own
-    return [x[:7] for x in best]
-
-
-def shape_mismatch(e, names, want):
-    """A wanted order (operand names, first to last) that the sort's (SU, count) contradicts, as (A, B, op A, op B)
-    with A wanted before B but of a smaller SU << 8 | count: no key edit reaches it (keys move only the hash; after
-    DovaSinS's c2scope-predictor). None when the order is reachable as far as the shape goes."""
-    if len(set(names)) != len(names) or any(n not in names for n in want):
-        return None
-    ops = {n: o for n, o in zip(names, e[4])}
-    for i, x in enumerate(want):
-        for y in want[i + 1:]:
-            A, B = ops[x], ops[y]
-            if A["w"] is not None and B["w"] is not None and A["w"] >> 16 < B["w"] >> 16:
-                return x, y, A, B
-    return None
-
-
-def mismatches(sa, sb):
-    return [k for k in sa if k in sb and set(sigord(sa[k])) == set(sigord(sb[k])) and sigord(sa[k]) != sigord(sb[k])]
-
-
-def levers_match(f, a, pts, ops, tgt, ns):
-    """Rank single edits by how many pass-2 operand orders still differ from a reference trace (--match: a draft
-    that already matches the original's code, or the original's order written down)."""
-    ref = [g for g in from_json(json.load(open(a.match))) if g.name == f.name]
-    if not ref:
-        raise SystemExit("--match: %s not in %s" % (f.name, a.match))
-    sb = sort_sig(ref[0], nocallee=True)
-    base = mismatches(sort_sig(f, nocallee=True), sb)
-    print("# --match %s: %d operand orders differ now:" % (a.match, len(base)))
-    evs = {}
-    sa0 = sort_sig(f, nocallee=True, evs=evs)
-    for k in base[:12]:
-        print("    line %d %s #%d: now 1st %s, wanted 1st %s" % (sa0[k][2], k[0], k[-1], sa0[k][0], sb[k][0]))
-    shape = [(k, sm) for k in base for sm in [shape_mismatch(evs[k][0], evs[k][1], list(sigord(sb[k])))] if sm]
-    if shape:
-        print("# %d of them are shape mismatches: (SU, count) put the operands the other way round, so no key edit "
-              "reaches them (they stay in the counts below):" % len(shape))
-        for k, (x, y, A, B) in shape[:12]:
-            print("    line %d %s #%d: wanted %s (%s) before %s (%s)" % (sa0[k][2], k[0], k[-1], x, wstr(A["w"]), y,
-                                                                      wstr(B["w"])))
-        if len(shape) == len(base):
-            print("# nothing left for keys to do: no key search")
-            return []
-    import time
-    t0 = time.time()
-    mclasses = (a.classes or "frame,tmp,hash").split(",")
-    jobs = []
-    for cls in mclasses:
-        if cls == "hash":
-            continue
-        kp, _ = prune_points(f, pts, cls)
-        for anchor, where, at in kp:
-            for sign in ("add", "sub"):
-                for n in ns:
-                    jobs.append(("%s:%s%s:%d" % (sign, cls, anchor, n), n, where, cls, sign))
-    if "hash" in mclasses:
-        # value-numbering temps are made by the optimiser, after the target: their points span the whole function
-        # (a hash key moves only the sorts that depend on it, e.g. Fallout 3's [$o] * $T crosses)
-        hp = prune_points(f, [p for p in candidate_points(f, None, False, True) if "value-numbering" in p[1]], "hash")[0]
-        for anchor, where, at in hp:
-            for sign in ("add", "sub"):
-                for n in ns:
-                    jobs.append(("%s:hash%s:%d" % (sign, anchor, n), n, where, "hash", sign))
-    global _MW
-    _MW = (f, FastKeys(f, sort_syms(f)), sb)
-    njobs = a.jobs or min(8, os.cpu_count() or 1) if _CAN_FORK else 1
-    print("# %d edits to try, %d worker processes" % (len(jobs), njobs), flush=True)
-    if njobs > 1 and len(jobs) > 50 and _CAN_FORK:
-        import multiprocessing
-        with multiprocessing.get_context("fork").Pool(njobs) as pool:
-            got = pool.map(_match_one, [j[0] for j in jobs], chunksize=max(1, len(jobs) // (njobs * 8)))
-    else:
-        got = [_match_one(j[0]) for j in jobs]
-    res = [(len(mm), n, e, where, cls, sign, mm) for (e, n, where, cls, sign), mm in zip(jobs, got) if mm is not None]
-    print("# %.1f s" % (time.time() - t0))
-    res.sort(key=lambda r: (r[0], r[1]))
-    print("# %d edits tried (%d points x %s x add/sub x %d n); best:" % (len(res), len(pts), "/".join(mclasses), len(ns)))
-    for nmm, n, e, where, cls, sign, mm in res[:a.top]:
-        print("%-60s %d orders differ" % (e, nmm))
-        print("    %s: %s" % (where, (CONSTRUCT if sign == "add" else UNCONSTRUCT)[cls]) + (" (x%d)" % n if n > 1 else ""))
-    return res
-
-
-_MW = None
-
-
-def _match_one(e):
-    """levers --match worker: the operand orders that still differ from the reference after edit e (None if the
-    edit cannot be made)."""
-    f, fk, sb = _MW
-    try:
-        newkey = fk.keys([e])
-    except (SystemExit, KeyError, StopIteration, ValueError):
-        return None
-    return mismatches(sort_sig(f, newkey, nocallee=True), sb)
 
 
 # ---------------------------------------------------------------- accuracy: prediction vs a traced variant
@@ -2580,34 +1379,6 @@ def sort_sig(f, newkey=None, pass_=2, nocallee=False, evs=None):
 def sigord(v):
     """The order a sort_sig value stands for: all operands of an n-ary sort, else the first two."""
     return v[3] if len(v) > 3 else v[:2]
-
-
-def compare(fa, edits, fb):
-    """Predict fb (a traced variant) from fa + edits; report key and sort-order agreement."""
-    newkey = keys_after(fa, apply_edits(fa, edits)) if edits else {id(s): s.key for s in fa.syms}
-    na, nb = stable_names(fa), stable_names(fb)
-    kb = {nb[id(s)]: s.key for s in fb.syms if id(s) in nb}
-    both = [(na[id(s)], newkey.get(id(s), s.key), kb[na[id(s)]], s.key) for s in fa.syms if id(s) in na and na[id(s)] in kb]
-    ok = sum(1 for _, p, t, _ in both if p == t)
-    moved = [(n, p, t, o) for n, p, t, o in both if t != o]
-    okm = sum(1 for _, p, t, _ in moved if p == t)
-    print("keys: %d symbols in both; predicted = traced for %d (%.1f%%); of the %d whose key really moved, %d predicted "
-          "exactly" % (len(both), ok, 100.0 * ok / max(1, len(both)), len(moved), okm))
-    bad = [(n, p, t, o) for n, p, t, o in both if p != t]
-    for n, p, t, o in bad[:12]:
-        print("   %-40s base %5d predicted %5d traced %5d" % (n, o, p, t))
-    sa, sb = sort_sig(fa, newkey), sort_sig(fb)
-    common = [k for k in sa if k in sb and set(sigord(sa[k])) == set(sigord(sb[k]))]
-    agree = sum(1 for k in common if sigord(sa[k]) == sigord(sb[k]))
-    base = sort_sig(fa)
-    changed = [k for k in common if sigord(base.get(k, ())) != sigord(sb[k])]
-    chok = sum(1 for k in changed if sigord(sa[k]) == sigord(sb[k]))
-    print("sorts (pass 2, two or more operands, same operand set in both): %d; predicted order = traced for %d (%.1f%%); "
-          "%d really changed order, %d of them predicted" % (len(common), agree, 100.0 * agree / max(1, len(common)),
-                                                             len(changed), chok))
-    for k in [k for k in common if sigord(sa[k]) != sigord(sb[k])][:12]:
-        print("   line %d %s #%d: predicted 1st %s, traced 1st %s" % (sa[k][2], k[0], k[-1], sa[k][0], sb[k][0]))
-    return ok, len(both), agree, len(common)
 
 
 # ---------------------------------------------------------------- driver
@@ -2737,64 +1508,8 @@ def trace(src, cl, imm=False, func=None, trim=False):
 
 
 def to_json(funcs):
-    out = []
-    for f in funcs:
-        if getattr(f, "export_rec", None) is not None:      # loaded from an export (from_json, the Rust parser)
-            out.append(f.export_rec)
-            continue
-        idx = {id(s): i for i, s in enumerate(f.syms)}
-        wn, wix = [], {}
-
-        def wnode(n):
-            """A weight tree node's index in the function's `wn` table (children first; a node without a key
-            under it, or not ok, is kept as its recorded weight)."""
-            if id(n) not in wix:
-                if not (n["ok"] and n["kd"]):
-                    d = dict(t="fix" if n["ok"] else "unk", w=n["w"])
-                else:
-                    d = dict(t=n["t"], w=n["w"])
-                    if n["t"] == "sym":
-                        d.update(s=idx.get(id(n["s"])), f=n["f"])
-                    else:
-                        d.update(c=n["c"], a=[wnode(a) for a in n["a"]])
-                        if n.get("srt"):
-                            d["srt"] = 1
-                        if n["t"] == "op":
-                            d.update(k=n["k"], op=n["op"])
-                if n["ok"]:
-                    d["ok"] = 1
-                if n["kd"] and n["ok"]:
-                    d["kd"] = 1
-                wix[id(n)] = len(wn)
-                wn.append(d)
-            return wix[id(n)]
-        syms = [dict((k, getattr(s, k)) for k in Sym.__slots__ if k not in ("base",)) for s in f.syms]
-        for d, s in zip(syms, f.syms):
-            d["base"] = idx.get(id(s.base)) if s.base is not None else None
-        def sop(o):
-            o = dict(o)
-            o["sym"] = idx.get(id(o["sym"])) if o["sym"] is not None else None
-            o["dsym"] = idx.get(id(o["dsym"])) if o["dsym"] is not None else None
-            if o.get("dsym2") is not None:
-                o["dsym2"] = idx.get(id(o["dsym2"]))
-            for k in ("mem", "mem2"):
-                if o.get(k):
-                    o[k] = [o[k][0], o[k][1], idx.get(id(o[k][2])) if o[k][2] is not None else None]
-            if o.get("tree") is not None:
-                o["tree"] = tree_map(o["tree"], lambda y: idx.get(id(y)))
-            if o.get("wt") is not None:
-                o["wt"] = wnode(o["wt"])
-            return o
-        evs = [["alloc", idx[id(e[1])]] if e[0] == "alloc" else
-               ["sort", e[1], e[2], e[3], [sop(o) for o in e[4]]] if e[0] == "sort" else list(e) for e in f.events]
-        ix = lambda y: idx.get(id(y)) if y is not None else None
-        ords = [dict(e, ops=[dict(o, sym=ix(o["sym"]), srcs=[[a, b, ix(c)] for a, b, c in o.get("srcs", [])])
-                             for o in e["ops"]]) for e in f.orders]
-        out.append(dict(name=f.name, build=c2trace.c2build.name(), optidx=f.optidx, line0=f.line0, syms=syms,
-                        events=evs, imms=f.imms, orders=ords))
-        if wn:
-            out[-1]["wn"] = wn
-    return out
+    """The export records of functions that parse() or from_json() gave."""
+    return [f.export_rec for f in funcs]
 
 
 def from_json(data):
@@ -2804,7 +1519,6 @@ def from_json(data):
         f.name, f.optidx, f.line0 = d["name"], d["optidx"], d.get("line0", 0)
         f.export_rec = d                # (what the Rust engines read: tools/opsites.py analyse)
         f.imms = d.get("imms", [])
-        f.orders = d.get("orders", [])
         f.syms = [Sym(**{k: v for k, v in s.items() if k != "base"}) for s in d["syms"]]
         for s, sd in zip(f.syms, d["syms"]):
             s.base = f.syms[sd["base"]] if sd["base"] is not None else None
@@ -2847,28 +1561,11 @@ def from_json(data):
                 for o in e[4]:
                     if o.get("tree") is not None:
                         tree_link(o["tree"], f.events)
-        for e in f.orders:
-            for o in e["ops"]:
-                o["sym"] = f.syms[o["sym"]] if o["sym"] is not None else None
-                o["srcs"] = [[a, b, f.syms[c] if c is not None else None] for a, b, c in o.get("srcs", [])]
         funcs.append(f)
     return funcs
 
 
 # ---------------------------------------------------------------- the Rust engine (tools/c2rs, `c2scope symkeys`)
-# keys (--imm), sites, events, tmps, whatif (--batch), levers and compare run in Rust when it is built: the same output (tests/symkeys_rs_diff.py
-# diffs the two, also from tests/run_tests.py), many times faster on big exports. C2SCOPE_PY=1 keeps the Python code
-# below, as does a checkout without the binary (cargo build --release --manifest-path tools/c2rs/Cargo.toml). A change
-# to those commands here must be made in tools/c2rs/crates/symkeys too. docs/c2/symkeys.md section 12.
-RUST_CMDS = ("keys", "whatif", "levers", "compare", "sites", "events", "tmps")
-RUST_BIN = c2trace.c2build.exe(os.path.join(os.path.dirname(os.path.abspath(__file__)), "c2rs", "target", "release", "c2scope"))
-
-
-def rust_engine():
-    """The c2scope binary, or None (not built, or C2SCOPE_PY=1: then the Python code runs)."""
-    if c2trace.c2build.rust_bin(RUST_BIN) is None:   # (also a binary this host cannot run)
-        return None
-    return RUST_BIN
 
 
 def run_rust(a, cl):
@@ -2910,7 +1607,7 @@ def run_rust(a, cl):
             argv.append(opt)
     sys.stdout.flush()
     try:
-        return subprocess.call([RUST_BIN, "symkeys"] + argv, env=dict(os.environ, C2_BUILD=c2trace.c2build.name()))
+        return subprocess.call([c2trace.engine_exe(), "symkeys"] + argv, env=dict(os.environ, C2_BUILD=c2trace.c2build.name()))
     finally:
         if tmp:
             os.unlink(tmp)
@@ -3027,67 +1724,25 @@ def main(argv=None):
         import opsites
         if opsites.prepare(a, cl, sys.modules[__name__]):
             return 0
-    py_only = any(x.startswith(PY_EDITS) for e in a.edits + ([a.src] if a.from_ and a.src else [])
-                  for x in e.split("|"))
-    if a.batch and a.batch != "-" and not py_only:
-        py_only = any(x.startswith(PY_EDITS) for ln in open(a.batch) for x in ln.replace("|", " ").split())
     if a.imm and not a.from_ and not all(r in HOOKS for r in IMM_ROLES):
         sys.exit("--imm: this build table has no immediate-table hooks (13.00.9044 and 13.00.9466 only)")
-    if a.cmd in RUST_CMDS and not py_only and rust_engine():
+    if a.cmd != "export":
         return run_rust(a, cl)
     if a.from_:
-        if a.src:
-            a.edits.insert(0, a.src)
-        funcs = from_json(json.load(open(a.from_)))
+        with open(a.from_) as fp:
+            funcs = from_json(json.load(fp))
     else:
         if not a.src:
             ap.error("need <src> or --from")
-        if a.imm and not all(r in HOOKS for r in IMM_ROLES):
-            sys.exit("--imm: this build table has no immediate-table hooks (13.00.9044 and 13.00.9466 only)")
         funcs = trace(a.src, cl, imm=a.imm, func=a.func, trim=a.trim)
     sel = [f for f in funcs if f.name and c2trace.func_match(a.func, f.name)]
     if a.func and not sel:
         sys.exit("no function matching %s (compiled: %s)" % (a.func, ", ".join(SEEN_NAMES or [f.name or "?" for f in funcs])))
-    if a.cmd == "export":
-        if not a.from_:
-            progress("writing %s" % a.out)
-        json.dump(to_json(sel), open(a.out, "w"))
-        print("wrote %s (%d functions)" % (a.out, len(sel)))
-        return 0
-    if a.cmd == "compare":
-        fb = [g for g in from_json(json.load(open(a.vs))) if g.name and c2trace.func_match(a.func, g.name)]
-        for f in sel:
-            g = [x for x in fb if x.name == f.name]
-            if not g:      # the edit changed the signature (added / removed parameters): the same undecorated name
-                base = re.sub(r"^\?([^@]+)@.*$", r"\1", f.name)
-                g = [x for x in fb if re.sub(r"^\?([^@]+)@.*$", r"\1", x.name) == base]
-                g = g if len(g) == 1 else []
-            print("#### %s  edits: %s%s" % (f.name, " ".join(a.edits) or "(none)",
-                                           "  (vs %s)" % g[0].name if g and g[0].name != f.name else ""))
-            if g:
-                compare(f, a.edits, g[0])
-            else:
-                print("# %s not in %s" % (f.name, a.vs))
-        return 0
-    for f in sel:
-        if a.cmd == "keys":
-            print_keys(f, a)
-        elif a.cmd == "sites":
-            print_sites(f, a)
-        elif a.cmd == "events":
-            print_events(f)
-        elif a.cmd == "tmps":
-            print_tmps(f, a)
-        elif a.cmd == "whatif" and a.batch:
-            whatif_batch(f, a)
-        elif a.cmd == "whatif":
-            print_whatif(f, a)
-        elif a.cmd == "levers" and (a.site or a.sites_file):
-            levers_sites(f, a)
-        elif a.cmd == "levers":
-            if not a.var:
-                ap.error("levers needs --var (or --site LINE:A>B for several orders at once)")
-            levers(f, a)
+    if not a.from_:
+        progress("writing %s" % a.out)
+    with open(a.out, "w") as fp:
+        json.dump(to_json(sel), fp)
+    print("wrote %s (%d functions)" % (a.out, len(sel)))
     return 0
 
 

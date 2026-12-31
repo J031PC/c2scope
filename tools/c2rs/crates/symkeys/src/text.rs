@@ -1,5 +1,5 @@
 //! Text constants of tools/symkeys.py (generated from it: CONSTRUCT, UNCONSTRUCT, SWAP_CONSTRUCT, HPH_WHERE,
-//! CREATOR_HINT, LEAFKIND, OPS). Keep them equal to the Python ones: the output is diffed (tests/symkeys_rs_diff.py).
+//! CREATOR_HINT, LEAFKIND, OPS). tests/symkeys_saved.py holds the output.
 
 pub const CONSTRUCT: &[(&str, &str)] = &[
     ("frame", "one more frame symbol: a referenced local (even a dead `int u = 0;`), a reference or pointer local, a struct field touched for the first time, or (in an inline helper) one more local / by-value parameter"),

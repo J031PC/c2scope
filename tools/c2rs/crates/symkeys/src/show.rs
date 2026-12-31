@@ -1,5 +1,5 @@
 //! The listing commands of tools/symkeys.py: sites (print_sites, print_orders), events (print_events), tmps
-//! (print_tmps) and keys --imm (print_imms). Same text as the Python code (tests/symkeys_rs_diff.py).
+//! (print_tmps) and keys --imm (print_imms). tests/symkeys_saved.py holds the output.
 
 use crate::cmd::Args;
 use crate::engine::{h16, shash, Model};
