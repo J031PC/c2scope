@@ -28,6 +28,9 @@ first; read `docs/c2/tracer.md` for every tool's details. Every tool prints its 
 - A traced compile logs only the compile of the tool's `--func` (symkeys too, with a current c2trace.dll), so
   a large unit traces about as fast as a small one. `C2TRACE_FUNC=PAT` picks another function; `C2TRACE_FUNC=` (empty)
   logs every function (not symkeys: there, leave `--func` out).
+- In a directory reached through a symbolic link (a project's `work/c2scope` link), a relative argument with `..` is
+  read as the shell reads it, from `$PWD` (`--image ../GAME.exe`, `../../work/orig.s`), with one note on stderr;
+  `C2SCOPE_PHYSICAL_PATHS=1` turns that off (tools/logicalcwd.py).
 - Compiles are cached by content (source, includes, flags, compiler build). `CCACHE=0` bypasses the cache.
 - Another tool, or another c2force trial, on an unchanged source runs c2 alone: the front end's output is kept
   (tools/fecache.py; a unit with 200 headers: about 1 s instead of 9). A changed header is noticed. So run the tools you

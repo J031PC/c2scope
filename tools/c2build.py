@@ -104,6 +104,11 @@ def _argv():
 
 
 _argv()
+try:                            # relative paths under a linked directory: read from $PWD
+    import logicalcwd
+    logicalcwd.fix_argv()
+except ImportError:
+    pass
 try:                            # a note on stderr when this checkout is behind the published one (at most hourly)
     import updatecheck
     updatecheck.at_start()
