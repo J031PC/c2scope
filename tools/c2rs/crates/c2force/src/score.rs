@@ -134,6 +134,7 @@ struct Side {
     relocs: bool,
     has_dec: bool,
     has_addrs: bool,
+    raw_addrs: Vec<i64>,
     symat: Option<HashMap<i64, (Option<String>, Option<String>)>>,
     cs: Vec<(String, String)>,
 }
@@ -155,6 +156,7 @@ fn side(v: &Value) -> Side {
         relocs: v["relocs"].as_bool().unwrap_or(false),
         has_dec: v["has_dec"].as_bool().unwrap_or(false),
         has_addrs: v["addrs"].as_array().map_or(false, |a| !a.is_empty()),
+        raw_addrs: v["addrs"].as_array().map(|a| a.iter().map(|x| x.as_i64().unwrap_or(0)).collect()).unwrap_or_default(),
         symat,
         cs: v["cs"].as_array().into_iter().flatten().map(|d| (s(&d[0]), s(&d[1]))).collect(),
     }
@@ -804,6 +806,114 @@ fn rscore(cx: &Cx, ka: &Keys, kb: &Keys, win: i64) -> Value {
     r
 }
 
+/// c2force.py's pad_diffs: the alignment pads one listing has and the other not (or of another length).
+/// -> {pads: [[our offset, our pad bytes, the original's]], other: the number of other differing stretches}
+fn pad_diffs(cx: &Cx, ours: &Side, orig: &Side) -> Value {
+    type Real = Vec<(usize, String)>;
+    let keys = |s: &Side| -> Vec<(String, bool)> {
+        s.cs.iter().map(|(mn, ops)| {
+            let k = key(cx, mn, ops);
+            let pad = k.0 == "npad" && k.1.is_empty();
+            (format!("{}\x1f{}", k.0, k.1.join("\x1e")), pad)
+        }).collect()
+    };
+    let strip = |keys: &[(String, bool)], at: Option<&Vec<i64>>| -> (Real, BTreeMap<usize, (usize, i64)>) {
+        let (mut real, mut pads, mut run): (Real, BTreeMap<usize, (usize, i64)>, Option<(usize, i64)>) = (vec![], BTreeMap::new(), None);
+        for (k, (key, pad)) in keys.iter().enumerate() {
+            if *pad {
+                let r = run.unwrap_or((k, 0));
+                let n = match at {
+                    Some(at) if k + 1 < at.len() => at[k + 1] - at[k],
+                    _ => 1,
+                };
+                run = Some((r.0, r.1 + n));
+                continue;
+            }
+            if let Some(r) = run.take() {
+                pads.insert(real.len(), r);
+            }
+            real.push((k, key.clone()));
+        }
+        if let Some(r) = run {
+            pads.insert(real.len(), r);
+        }
+        (real, pads)
+    };
+    let (ka, kb) = (keys(ours), keys(orig));
+    let (at_a, at_b) = (&ours.raw_addrs, &orig.raw_addrs);
+    let (ra, pa) = strip(&ka, if at_a.len() == ka.len() && !at_a.is_empty() { Some(at_a) } else { None });
+    let (rb, pb) = strip(&kb, if at_b.len() == kb.len() && !at_b.is_empty() { Some(at_b) } else { None });
+    let xa: Vec<String> = ra.iter().map(|x| x.1.clone()).collect();
+    let xb: Vec<String> = rb.iter().map(|x| x.1.clone()).collect();
+    let (ia, ib) = metrics::intern(&xa, &xb);
+    let (mut amap, mut other): (BTreeMap<usize, usize>, usize) = (BTreeMap::new(), 0);
+    for (tag, i1, i2, j1, j2) in metrics::opcodes(&ia, &ib) {
+        if matches!(tag, metrics::Tag::Equal) {
+            for d in 0..i2 - i1 {
+                amap.insert(i1 + d, j1 + d);
+            }
+        } else if !((i1 >= ra.len() || j1 >= rb.len()) && (i1 == i2 || j1 == j2)) {
+            other += 1;
+        }
+    }
+    let back: HashMap<usize, usize> = amap.iter().map(|(i, j)| (*j, *i)).collect();
+    let off = |k: usize| -> i64 {
+        if at_a.len() == ka.len() && !at_a.is_empty() { at_a[k.min(at_a.len() - 1)] - at_a[0] } else { k as i64 }
+    };
+    let mut out: Vec<(i64, i64, i64)> = vec![];
+    for (i, (k, n)) in &pa {
+        let j = amap.get(i).cloned().or(if *i >= ra.len() { Some(rb.len()) } else { None });
+        if let Some(j) = j {
+            let nb = pb.get(&j).map_or(0, |x| x.1);
+            if nb != *n {
+                out.push((off(*k), *n, nb));
+            }
+        }
+    }
+    for (j, (_k, n)) in &pb {
+        if let Some(i) = back.get(j) {
+            if !pa.contains_key(i) {
+                out.push((off(ra[*i].0), 0, *n));
+            }
+        }
+    }
+    out.sort();
+    json!({"pads": out, "other": other})
+}
+
+/// c2force.py's diff_keys: our bdiff key index per listing instruction (null: data), and the key indices of ours
+/// that bdiff's alignment leaves unmatched or pairs with a differing instruction.
+fn diff_keys(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> Value {
+    let (lo, hi) = addr_range(va0);
+    let rng = Rng { lo, hi, known: HashSet::new() };
+    let pad = vec!["npad".to_string()];
+    let (mut a, mut kidx): (Keys, Vec<Option<usize>>) = (vec![], vec![]);
+    for d in &ours.dec {
+        if d.0 == "db" {
+            kidx.push(None);
+            continue;
+        }
+        let k = bkey(cx, d, &rng);
+        if !(k == pad && a.last() == Some(&k)) {
+            a.push(k);
+        }
+        kidx.push(Some(a.len() - 1));
+    }
+    let b = bside(cx, orig, &rng).0;
+    let (ia, ib) = metrics::intern(&a.iter().map(|k| bshape(cx, k)).collect::<Vec<_>>(), &b.iter().map(|k| bshape(cx, k)).collect::<Vec<_>>());
+    let mut bad: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
+    for (tag, i1, i2, j1, _j2) in metrics::opcodes(&ia, &ib) {
+        if matches!(tag, metrics::Tag::Equal) {
+            bad.extend((0..i2 - i1).filter(|q| a[i1 + q] != b[j1 + q]).map(|q| (i1 + q) as i64));
+        } else if i2 > i1 {
+            bad.extend((i1..i2).map(|x| x as i64));
+        } else {
+            bad.insert((i1 as i64).min(a.len() as i64 - 1));
+        }
+    }
+    json!({"kidx": kidx, "bad": bad.into_iter().filter(|x| *x >= 0).collect::<Vec<_>>()})
+}
+
 /// IN {x64, va0, win, want: [b | r | reg ..], ours: SIDE, orig: SIDE} or {x64, win, ka: [[key ..]], kb} (_rscore)
 /// SIDE {dec: [[mnemonic, operands, imm_sym, mem_sym]], addrs: [..] | null, relocs, has_dec, symat: [[address, imm
 /// symbol, disp symbol]] | null, cs: [[mnemonic, operands]] (regdiff's rows)}
@@ -824,6 +934,12 @@ pub fn answer(inp: &Value) -> Result<Value, String> {
     let va0 = inp["va0"].as_i64();
     let want: Vec<&str> = inp["want"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
     let mut out = json!({});
+    if want.contains(&"pads") {
+        out["pads"] = pad_diffs(&cx, &ours, &orig);
+    }
+    if want.contains(&"diffkeys") {
+        out["diffkeys"] = diff_keys(&cx, &ours, &orig, va0);
+    }
     if want.contains(&"b") {
         out["b"] = bparts(&cx, &ours, &orig, va0);
     }

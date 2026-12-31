@@ -2288,6 +2288,14 @@ def show_diff(ours, orig, n=40):
 
 
 def pad_diffs(ours, orig):
+    """pad_diffs_py in Rust (score.rs)."""
+    r = tsweep._rs_score(ours, orig, ("reg", "pads"))
+    if r is None or not all(type(v) is int for l_ in (ours, orig) for v in (getattr(l_, "addrs", None) or [])):
+        return pad_diffs_py(ours, orig)
+    return [tuple(x) for x in r["pads"]["pads"]], r["pads"]["other"]
+
+
+def pad_diffs_py(ours, orig):
     """The alignment pads one listing has and the other not (or of another length). Both sides are aligned on their
     instruction keys with the pads taken out (tsweep._key: npad, `lea r, [r]`, `nop`, `mov edi, edi` are pads); a
     pad sits before the next real instruction, and is a difference unless the other side has a pad of the same size
@@ -4630,6 +4638,14 @@ def listing_srclines(path, func):
 
 
 def diff_keys(ours, orig):
+    """diff_keys_py in Rust (score.rs)."""
+    r = tsweep._rs_score(ours, orig, ("diffkeys",))
+    if r is None:
+        return diff_keys_py(ours, orig)
+    return r["diffkeys"]["kidx"], r["diffkeys"]["bad"]
+
+
+def diff_keys_py(ours, orig):
     """(our bdiff key index per listing instruction (None: not a key), the sorted key indices of ours that bdiff's
     alignment leaves unmatched or pairs with a differing instruction, and where the original's unmatched
     instructions sit in ours): where our code differs from the original."""
