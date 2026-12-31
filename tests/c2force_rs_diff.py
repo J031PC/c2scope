@@ -1921,6 +1921,40 @@ def read_more_cases():
     return n, bad
 
 
+def wants_of_cases():
+    """wants_of / kseg_of (lib.rs) against the Python functions on generated regmap votes."""
+    import collections, random
+    if sys.modules.get("c2scope_py") is None:
+        return 0, 0
+    R = random.Random(149)
+    regs = ["eax", "ebx", "ecx", "esi", "edi", "xmm1"]
+    n = bad = 0
+    for case in range(3000):
+        have, votes, where, agree = {}, {}, {}, {}
+        for _ in range(R.randint(0, 9)):
+            var = R.choice(["_a", "_b", "s12", "t40", "k0", "k-1", "k0@1", "k0@2", "k-1@3", "sx", "_"])
+            key = (var, R.choice(["int", "int", "xmm", "x87"]))
+            have[key] = collections.Counter({R.choice(regs): R.randint(1, 5) for _k in range(R.randint(1, 3))})
+            votes[key] = R.choice([0, 1, 3])
+            where[key] = [(0, 0, 0, R.choice(regs[:3]), R.choice(regs[2:5])) for _k in range(R.choice([0, 0, 1, 2, 5]))]
+            agree[key] = R.randint(0, 3)
+        a_ = C.wants_of_py(have, votes, where, agree)
+        b_ = C.wants_of(have, votes, where, agree)
+        nm = lambda r: (r[0], [(k, list(c.items())) for k, c in r[1].items()], list(r[2].items()), r[3])  # noqa: E731
+        mixed = {"k0", "k-1"} if R.random() < 0.7 else {"k0"}
+        ka, kb = C.kseg_of_py(have, where, agree, mixed), C.kseg_of(have, where, agree, mixed)
+        n += 2
+        if nm(a_) != nm(b_):
+            bad += 1
+            if bad <= 3:
+                print("DIFF wants_of %r %r %r %r\n  py %r\n  rs %r" % (have, votes, where, agree, nm(a_), nm(b_)))
+        if ka != kb:
+            bad += 1
+            if bad <= 3:
+                print("DIFF kseg_of %r %r %r\n  py %r\n  rs %r" % (have, where, agree, ka, kb))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -2145,6 +2179,8 @@ def main():
         mn, mbad = spill_count_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = read_more_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = wants_of_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = unwind64_cases()
         n, bad = n + mn, bad + mbad

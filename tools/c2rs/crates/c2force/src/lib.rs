@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "wantsof" => wants_of(&inp).map(|v| v.to_string()),
         "readmore" => read_more(&inp).map(|v| v.to_string()),
         "spillvotes" => spill_count(&inp).map(|v| v.to_string()),
         "unwind64" => unwind64(&inp).map(|v| v.to_string()),
@@ -1334,4 +1335,102 @@ fn read_more(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
         check("slot", true, &|f| want(f.len() == 3 && slot.is_match(&f[2]), "want `slot FUNC VAR OFF` (x64: OFF pI for home I)"));
     }
     Ok(serde_json::json!({"out": out, "order": order, "exit": exit.as_ref().map(|e| e.0.clone()), "after_frame": exit.as_ref().map_or(false, |e| e.1)}))
+}
+
+/// wants_of_py / kseg_of_py (tools/c2force.py): regmap's votes turned into the reg derive's wants.
+/// IN {rows: [{var, cls, have: [[register, n]], votes: bool, where: [[from, to]], agree: n}] in regmap's order,
+/// mixed: [k<value>] | absent} -> {out, wseg, agree, voted} or, with mixed, {kseg: [[base, stretch, from, to, n]]}
+fn wants_of(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let name = |v: &str| -> String {
+        if let Some(t) = v.strip_prefix('_') {
+            return t.to_string();
+        }
+        match v.strip_prefix('s') {
+            Some(d) if !d.is_empty() && d.bytes().all(|c| c.is_ascii_digit()) => format!("local{}", d),
+            _ => v.to_string(),
+        }
+    };
+    let rows = inp["rows"].as_array().ok_or("rows")?;
+    // Counter((from, to)) in first-seen order
+    let bad_of = |r: &serde_json::Value| -> Vec<(String, String, i64)> {
+        let mut bad: Vec<(String, String, i64)> = vec![];
+        for w in r["where"].as_array().into_iter().flatten() {
+            let (a, b) = (w[0].as_str().unwrap_or("").to_string(), w[1].as_str().unwrap_or("").to_string());
+            match bad.iter_mut().find(|e| e.0 == a && e.1 == b) {
+                Some(e) => e.2 += 1,
+                None => bad.push((a, b, 1)),
+            }
+        }
+        bad
+    };
+    if let Some(mixed) = inp["mixed"].as_array() {
+        let mut kseg = vec![];
+        for r in rows {
+            let (var, cls) = (r["var"].as_str().ok_or("var")?, r["cls"].as_str().unwrap_or(""));
+            let Some((base, tail)) = var.split_once('@') else { continue };
+            if cls != "int" || !mixed.iter().any(|m| m.as_str() == Some(base)) {
+                continue;
+            }
+            let bad = bad_of(r);
+            if bad.len() == 1 && bad[0].2 >= r["agree"].as_i64().ok_or("agree")? {
+                let t = tail.trim();
+                let st: i64 = t.replace('_', "").parse().map_err(|_| "stretch".to_string())?;
+                if t.contains('_') || t.starts_with('+') {
+                    return Err("a stretch number the Python code reads".to_string());
+                }
+                kseg.push(json!([base, st, bad[0].0, bad[0].1, bad[0].2]));
+            }
+        }
+        return Ok(json!({"kseg": kseg}));
+    }
+    let (mut out, mut wseg, mut agree, mut voted) = (vec![], vec![], vec![], vec![]);
+    let cls_ok = |r: &serde_json::Value| matches!(r["cls"].as_str(), Some("int") | Some("xmm"));
+    let have = |r: &serde_json::Value| -> Vec<(String, i64)> {
+        r["have"].as_array().into_iter().flatten().map(|h| (h[0].as_str().unwrap_or("").to_string(), h[1].as_i64().unwrap_or(0))).collect()
+    };
+    for r in rows {
+        let votes = r["votes"].as_bool().unwrap_or(false);
+        let n = name(r["var"].as_str().ok_or("var")?);
+        if votes {
+            voted.push(n.clone());
+        }
+        let h = have(r);
+        if cls_ok(r) && votes && r["where"].as_array().map_or(true, |w| w.is_empty()) && h.len() == 1 {
+            agree.push(json!([n, h[0].0]));
+        }
+    }
+    let mut order: Vec<&serde_json::Value> = rows.iter().collect();
+    order.sort_by_key(|r| -have(r).iter().map(|x| x.1).sum::<i64>());
+    for r in order {
+        if !cls_ok(r) || !r["votes"].as_bool().unwrap_or(false) {
+            continue;
+        }
+        let bad = bad_of(r);
+        if bad.is_empty() {
+            continue;
+        }
+        let n = name(r["var"].as_str().ok_or("var")?);
+        let total: i64 = bad.iter().map(|x| x.2).sum();
+        if bad.len() == 1 && total >= r["agree"].as_i64().ok_or("agree")? {
+            let note = if have(r).len() == 1 { String::new() } else { format!("only where it has {}", bad[0].0) };
+            out.push(json!([n, bad[0].1, note, bad[0].0]));
+        } else {
+            let mut top: Vec<&(String, String, i64)> = bad.iter().collect();
+            top.sort_by_key(|x| -x.2);
+            let t: Vec<String> = top.iter().take(3).map(|x| format!("{}->{}:{}", x.0, x.1, x.2)).collect();
+            out.push(json!([n, null, format!("mixed votes ({}): not derived", t.join(" ")), null]));
+            if r["cls"] == "int" {
+                let mut w: Vec<(String, i64)> = vec![];
+                for b in &bad {
+                    match w.iter_mut().find(|e| e.0 == b.1) {
+                        Some(e) => e.1 = b.2,
+                        None => w.push((b.1.clone(), b.2)),
+                    }
+                }
+                wseg.push(json!([n, w]));
+            }
+        }
+    }
+    Ok(json!({"out": out, "wseg": wseg, "agree": agree, "voted": voted}))
 }

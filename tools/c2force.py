@@ -692,14 +692,61 @@ def regmap_wants(src, func, asm_vs, asm_func, cl, keep):
     FINAL[:] = final
     asm = os.path.join(d, os.path.splitext(os.path.basename(src))[0] + ".asm")
     have, votes, where, agree, order, notes = regmap.analyse(final, asm, asm_func, tsweep.orig_instrs(asm_vs))
-    out = []
+    out, wseg, agree_, voted = wants_of(have, votes, where, agree)
     WSEG.clear()
+    WSEG.update(wseg)
     AGREE.clear()                   # the values whose every vote agrees with our register (reg_cascade re-pins them)
+    AGREE.update(agree_)
     VOTED.clear()
-    VOTED.update(regmap.regs_name(k[0]) for k in have if votes[k])
+    VOTED.update(voted)
+    KSEG.clear()                    # a constant with mixed votes: the votes of each stretch from one load to the next
+    mixed = {v for v, r, _n, _f in out if r is None and KNAME.fullmatch(v)}
+    if mixed:
+        have, votes, where, agree, order, notes = regmap.analyse(final, asm, asm_func, tsweep.orig_instrs(asm_vs), True)
+        for base, st in kseg_of(have, where, agree, mixed):
+            KSEG.setdefault(base, []).append(st)
+    return out, srcs
+
+
+def _rs_wants(have, votes, where, agree, mixed=None):
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return None
+    try:
+        rows = [{"var": k[0], "cls": k[1], "have": list(c.items()), "votes": bool(votes[k]) if votes is not None else False,
+                 "where": [[w[3], w[4]] for w in where[k]], "agree": agree[k]} for k, c in have.items()]
+        if not all(type(k[0]) is str and type(agree[k]) is int and all(type(n) is int for n in c.values()) for k, c in have.items()):
+            return None
+        text = json.dumps({"rows": rows, "mixed": sorted(mixed)} if mixed is not None else {"rows": rows})
+        return json.loads(m.c2force("wantsof", text)) if text.isascii() else None
+    except (TypeError, ValueError, KeyError, IndexError):
+        return None
+
+
+def wants_of(have, votes, where, agree):
+    """wants_of_py in Rust (lib.rs, wants_of)."""
+    r = _rs_wants(have, votes, where, agree)
+    if r is None:
+        return wants_of_py(have, votes, where, agree)
+    return ([tuple(x) for x in r["out"]], {n: collections.Counter(dict(w)) for n, w in r["wseg"]},
+            {n: g for n, g in r["agree"]}, set(r["voted"]))
+
+
+def kseg_of(have, where, agree, mixed):
+    """kseg_of_py in Rust (lib.rs, wants_of with `mixed`)."""
+    r = _rs_wants(have, None, where, agree, mixed)
+    return kseg_of_py(have, where, agree, mixed) if r is None else [(b, (st, fr, to, n)) for b, st, fr, to, n in r["kseg"]]
+
+
+def wants_of_py(have, votes, where, agree):
+    """regmap's votes as the reg derive's wants: ([(regs name, wanted register or None, note, our register)], WSEG's
+    entries, AGREE's, VOTED's)."""
+    import regmap
+    out, wseg, agree_ = [], {}, {}
+    voted = {regmap.regs_name(k[0]) for k in have if votes[k]}
     for key in have:
         if key[1] in ("int", "xmm") and votes[key] and not where[key] and len(have[key]) == 1:
-            AGREE[regmap.regs_name(key[0])] = next(iter(have[key]))
+            agree_[regmap.regs_name(key[0])] = next(iter(have[key]))
     for key in sorted(have, key=lambda v: -sum(have[v].values())):
         var, cls = key
         if cls not in ("int", "xmm") or not votes[key]:
@@ -715,20 +762,22 @@ def regmap_wants(src, func, asm_vs, asm_func, cl, keep):
             out.append((regmap.regs_name(var), None, "mixed votes (%s): not derived" % " ".join(
                 "%s->%s:%d" % (a, b, c) for (a, b), c in bad.most_common(3)), None))
             if cls == "int":                # the registers the differing votes want: the web search's candidates
-                WSEG[regmap.regs_name(var)] = collections.Counter({to: n for (_fr, to), n in bad.items()})
-    KSEG.clear()                    # a constant with mixed votes: the votes of each stretch from one load to the next
-    mixed = {v for v, r, _n, _f in out if r is None and KNAME.fullmatch(v)}
-    if mixed:
-        have, votes, where, agree, order, notes = regmap.analyse(final, asm, asm_func, tsweep.orig_instrs(asm_vs), True)
-        for (var, cls), c in have.items():
-            base = var.partition("@")[0]
-            if cls != "int" or base not in mixed or "@" not in var:
-                continue
-            bad = collections.Counter((w[3], w[4]) for w in where[(var, cls)])
-            if len(bad) == 1 and sum(bad.values()) >= agree[(var, cls)]:
-                (fr, to), = bad
-                KSEG.setdefault(base, []).append((int(var.partition("@")[2]), fr, to, sum(bad.values())))
-    return out, srcs
+                wseg[regmap.regs_name(var)] = collections.Counter({to: n for (_fr, to), n in bad.items()})
+    return out, wseg, agree_, voted
+
+
+def kseg_of_py(have, where, agree, mixed):
+    """[(k<value>, (stretch, our register, the original's, votes))] for the stretches of the mixed constants."""
+    out = []
+    for (var, cls), c in have.items():
+        base = var.partition("@")[0]
+        if cls != "int" or base not in mixed or "@" not in var:
+            continue
+        bad = collections.Counter((w[3], w[4]) for w in where[(var, cls)])
+        if len(bad) == 1 and sum(bad.values()) >= agree[(var, cls)]:
+            (fr, to), = bad
+            out.append((base, (int(var.partition("@")[2]), fr, to, sum(bad.values()))))
+    return out
 
 
 KNAME = re.compile(r"k-?\d+")
