@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "readmore" => read_more(&inp).map(|v| v.to_string()),
         "spillvotes" => spill_count(&inp).map(|v| v.to_string()),
         "unwind64" => unwind64(&inp).map(|v| v.to_string()),
         "unspillvotes" => unspill_votes(&inp).map(|v| v.to_string()),
@@ -1222,4 +1223,115 @@ fn spill_count(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
         }
     }
     Ok(serde_json::json!(votes))
+}
+
+/// Python's repr of an ASCII str.
+fn py_repr(t: &str) -> String {
+    let q = if t.contains('\'') && !t.contains('"') { '"' } else { '\'' };
+    let mut o = String::from(q);
+    for c in t.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if c == q => { o.push('\\'); o.push(c) }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => o.push_str(&format!("\\x{:02x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push(q);
+    o
+}
+
+/// read_more_py (tools/c2force.py) without its inline and frame lines' own checks (inline_line, frame_line: Python).
+/// IN {path, lines, flow_kinds, flow_no_on} -> {out: [[kind, [fields]]], exit: text | null, after_frame}
+fn read_more(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let path = inp["path"].as_str().ok_or("path")?;
+    let flow: Vec<&str> = inp["flow_kinds"].as_array().ok_or("flow_kinds")?.iter().filter_map(|x| x.as_str()).collect();
+    let mut kinds: Vec<&str> = vec!["slot", "sswap", "order", "hold", "scratch", "corder", "cwidth", "csplit", "cjoin", "swap", "fpreg", "spill", "unspill", "pad", "inline", "inlinelog", "prio", "riscify", "frame", "dest"];
+    kinds.extend(flow.iter());
+    kinds.push("flowlog");
+    let cut = regex::Regex::new(r"\s#.*").unwrap();
+    let mut out: Vec<(String, Vec<Vec<String>>)> = vec![];
+    for ln in inp["lines"].as_array().ok_or("lines")? {
+        let ln = ln.as_str().ok_or("line")?;
+        if !ln.is_ascii() || ln.bytes().any(|c| (0x1c..=0x1f).contains(&c)) {
+            return Err("a line the Python code reads".to_string());
+        }
+        let ln = cut.replace(ln, "");
+        let f: Vec<&str> = ln.split_whitespace().collect();
+        if f.is_empty() || !kinds.contains(&f[0]) {
+            continue;
+        }
+        let rest: Vec<String> = f[1..].iter().map(|x| x.to_string()).collect();
+        match out.iter_mut().find(|e| e.0 == f[0]) {
+            Some(e) => e.1.push(rest),
+            None => out.push((f[0].to_string(), vec![rest])),
+        }
+    }
+    let re = |t: &str| regex::Regex::new(&format!("^(?:{})$", t)).unwrap();
+    let (num, snum) = (re(r"\d+"), re(r"-?(?:0x[0-9a-fA-F]+|\d+)"));
+    let prio = re(r"first|last|same|(?:before|after):[^\s:#]+(?:#\d+)?|-?\d+");
+    let corder = re(r"\S+(?: *< *\S+)+");
+    let site = re(r"L?\d+(?:,L?\d+)?(?:#\d+)?");
+    let slot = re(r"-?(?:0x[0-9a-fA-F]+|\d+)|p\d+");
+    let mut exit: Option<(String, bool)> = None;
+    let mut order: Vec<String> = vec![];
+    {
+        let mut check = |kind: &str, after: bool, test: &dyn Fn(&[String]) -> Option<String>| {
+            if kind == "inlinelog" {
+                order.push("inline".to_string());
+            }
+            order.push(kind.to_string());
+            if kind == "cjoin" {
+                order.push("frame".to_string());
+            }
+            if exit.is_some() {
+                return;
+            }
+            for f in out.iter().find(|e| e.0 == kind).map(|e| e.1.as_slice()).unwrap_or(&[]) {
+                if let Some(tail) = test(f) {
+                    let mut all = vec![kind.to_string()];
+                    all.extend(f.iter().cloned());
+                    exit = Some((format!("c2force: {}: {}: {}", path, py_repr(&all.join(" ")), tail), after));
+                    return;
+                }
+            }
+        };
+        let want = |ok: bool, t: &str| if ok { None } else { Some(t.to_string()) };
+        check("inlinelog", false, &|f| want(f.len() == 1, "want `inlinelog FUNC`"));
+        check("swap", false, &|f| want(f.len() == 2 && num.is_match(&f[1]), "want `swap FUNC K` (K: the function's K-th operand sort)"));
+        check("sswap", false, &|f| want(f.len() == 3, "want `sswap FUNC A B` (A and B trade slots)"));
+        check("dest", false, &|f| want(f.len() == 3 && num.is_match(&f[1]) && (f[2] == "1" || f[2] == "2"), "want `dest FUNC K N` (K: the function's K-th two-address candidate, N 1|2 the source that becomes the destination; `--force dest:list` lists them)"));
+        check("pad", false, &|f| want(f.len() == 3 && snum.is_match(&f[1]) && num.is_match(&f[2]), "want `pad FUNC OFF N` (test only: a hole of N bytes below offset OFF)"));
+        check("spill", false, &|f| want(f.len() == 2, "want `spill FUNC VAR[#k]`"));
+        check("unspill", false, &|f| want(f.len() == 2, "want `unspill FUNC VAR[#k]`"));
+        check("riscify", false, &|f| want(f.len() == 3 && num.is_match(&f[1]) && f[1].bytes().any(|c| c != b'0') && ["eax", "ecx", "edx", "ebx", "ebp", "esi", "edi", "none"].contains(&f[2].as_str()), "want `riscify FUNC K REG|none` (cl 13.10: the K-th GetReg call)"));
+        check("prio", false, &|f| want(f.len() == 3 && prio.is_match(&f[2]), "want `prio FUNC VAR[#k] first|last|before:OTHER[#k]|after:OTHER[#k]|N`"));
+        check("fpreg", false, &|f| want(f.len() == 3 && (f[2] == "st" || f[2] == "mem"), "want `fpreg FUNC VAR[#k] st|mem`"));
+        check("corder", false, &|f| want(f.len() >= 2 && corder.is_match(&f[1..].join(" ")), "want `corder FUNC VAR < VAR [< ..]`"));
+        check("cwidth", false, &|f| want(f.len() == 3 && num.is_match(&f[2]), "want `cwidth FUNC VAR N`"));
+        check("csplit", false, &|f| want(f.len() == 2, "want `csplit FUNC VAR` (VAR opens a colour of its own)"));
+        check("cjoin", false, &|f| want(f.len() == 3, "want `cjoin FUNC A B` (A and B share a colour)"));
+        for k in &flow {
+            let k = *k;
+            let no_on = inp["flow_no_on"].get(k).and_then(|x| x.as_str());
+            check(k, true, &|f| {
+                if f.len() == 3 && f[2] == "on" {
+                    if let Some(why) = no_on {
+                        return Some(format!("refused: {}", why));
+                    }
+                }
+                let two = k == "tailmerge" || k == "codemotion";
+                if f.len() != 3 || !site.is_match(&f[1]) || !(f[2] == "on" || f[2] == "off") || (f[2] == "on" && !two) || (k == "tailmerge" && !f[1].contains(',')) {
+                    return Some(format!("want `{} FUNC {} {}` (docs/c2/c2force.md \"Flow\")", k,
+                        if k == "tailmerge" { "L<a>,L<b>[#k]" } else if k == "headmerge" { "L<a>[,L<b>][#k]" } else { "L<a>[#k]" }, if two { "on|off" } else { "off" }));
+                }
+                None
+            });
+        }
+        check("slot", true, &|f| want(f.len() == 3 && slot.is_match(&f[2]), "want `slot FUNC VAR OFF` (x64: OFF pI for home I)"));
+    }
+    Ok(serde_json::json!({"out": out, "order": order, "exit": exit.as_ref().map(|e| e.0.clone()), "after_frame": exit.as_ref().map_or(false, |e| e.1)}))
 }

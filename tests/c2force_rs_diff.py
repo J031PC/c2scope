@@ -1877,6 +1877,50 @@ def spill_count_cases():
     return n, bad
 
 
+def read_more_cases():
+    """read_more (lib.rs) against read_more_py on generated directive files: the same dict (keys in the same
+    order) or the same exit message."""
+    import random, tempfile
+    if sys.modules.get("c2scope_py") is None:
+        return 0, 0
+    R = random.Random(131)
+    good = ["slot _f _x$ -8", "slot _f _x$ p2", "sswap _f a b", "order _f 0 12 < 13", "hold _f 1 3 < 4", "scratch _f t12 eax keep",
+            "corder _f a < b < c", "cwidth _f a 4", "csplit _f a", "cjoin _f a b", "swap _f 311", "fpreg _f v#1 st", "spill _f k0",
+            "unspill _f k0#2", "pad _f -0x10 4", "inlinelog _f", "prio _f v before:w#2", "prio _f v -3", "riscify _f 2 none",
+            "frame _f align pad", "dest _f 3 2", "tailmerge _f L10,L12#2 on", "codemotion _f L4 off", "blockmove _f L4 off",
+            "headmerge _f L4,L5 off", "crossjump _f 7 off", "copyprop _f L3 off", "cse _f L3 off", "flowlog _f", "ftail _f L9#1 off",
+            "reg _f a esi", "# a comment", "", "slot _f it's -4   # note", 'cjoin _f a"b c']
+    badl = ["slot _f x", "slot _f x 0xg", "sswap _f a", "swap _f k", "swap _f 1 2", "dest _f 1 3", "pad _f 1 x", "spill _f", "unspill _f a b",
+            "riscify _f 0 eax", "riscify _f 1 esp", "prio _f v sideways", "fpreg _f v reg", "corder _f a", "corder _f a b", "cwidth _f a x",
+            "csplit _f", "cjoin _f a", "frame _f align sideways", "frame _f", "tailmerge _f L10 on", "crossjump _f L1 on", "headmerge _f L1 on",
+            "blockmove _f L1 on", "codemotion _f Lx off", "cse _f L3 on", "copyprop _f L3", "inlinelog", "inlinelog _f g", "inline _f g",
+            "inline _f g#1 maybe", "inline _f g yes", "ftail _f L1,L2 sideways", "slot _f it's 'q\"' x"]
+    n = bad = 0
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "f.c2force")
+    for case in range(1500):
+        lines = [R.choice(good) for _ in range(R.randint(0, 12))]
+        for _ in range(R.choice([0, 0, 1, 1, 2])):
+            lines.insert(R.randrange(len(lines) + 1), R.choice(badl))
+        with open(p, "w") as f:
+            f.write("\n".join(lines) + R.choice(["", "\n"]))
+        res = []
+        for fn in (C.read_more_py, C.read_more):
+            try:
+                o = fn(p)
+                res.append([(k, v) for k, v in o.items()])
+            except SystemExit as e:
+                res.append("exit %s" % (e.code,))
+            except Exception as e:
+                res.append("raised %s" % type(e).__name__)
+        n += 1
+        if res[0] != res[1]:
+            bad += 1
+            if bad <= 3:
+                print("DIFF read_more %r\n  py %r\n  rs %r" % (lines, res[0], res[1]))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -2099,6 +2143,8 @@ def main():
         mn, mbad = unspill_votes_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = spill_count_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = read_more_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = unwind64_cases()
         n, bad = n + mn, bad + mbad

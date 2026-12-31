@@ -2377,6 +2377,35 @@ def parse_slot(text):
 
 
 def read_more(path):
+    """read_more_py in Rust (lib.rs, read_more); the inline and frame lines' own checks stay here."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return read_more_py(path)
+    try:
+        r = json.loads(m.c2force("readmore", json.dumps({"path": path, "lines": file_text_lines(path),
+                                                         "flow_kinds": FLOW_KINDS, "flow_no_on": FLOW_NO_ON})))
+    except (TypeError, ValueError):
+        return read_more_py(path)
+    out = collections.defaultdict(list)
+    for k, v in r["out"]:
+        out[k] = v
+    for f in out["inline"]:
+        if len(f) != 3:
+            sys.exit("c2force: %s: %r: want `inline FUNC CALLEE[#k] yes|no`" % (path, " ".join(["inline"] + f)))
+        inline_line(f[0], f[1], f[2], "%s: %r" % (path, " ".join(["inline"] + f)))
+    if r["exit"] and not r["after_frame"]:
+        sys.exit(r["exit"])
+    for k in r["order"]:
+        out[k]
+        if k == "frame":
+            for f in out["frame"]:
+                frame_line(f, "%s: %r" % (path, " ".join(["frame"] + f)))
+    if r["exit"]:
+        sys.exit(r["exit"])
+    return out
+
+
+def read_more_py(path):
     """The slot / order / scratch directives of a C2FORCE file: {kind: [fields after the kind]}."""
     out = collections.defaultdict(list)
     for ln in file_text_lines(path):
