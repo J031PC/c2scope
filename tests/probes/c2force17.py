@@ -397,7 +397,7 @@ def _numbers():
     k0, h0, r0, n0 = run("17.00-x86", "numbers:")
     prof = ["counts:entry=1000 fill"]
     k1, h1, r1, n1 = run("17.00-x86", "numbers:", prof + ["prio:t999=last"],
-                         ["counts _clampsum L10=1/99", "counts _nosuch entry=4", "order . 2 1 < 3", "order . 99 7 < 2"])
+                         ["counts _clampsum L10=1/99", "counts _nosuch entry=4", "order . 2 1 < 3", "order . 99 7 < 2", "layout . 0,99,*"])
     _k, h2, r2, _n = run("17.00", "numbers:", prof)
     _k, _h, _r, n3 = run("17.00-x86", "names:", ["counts:entry=1000 @1=7 @2=5"])
     return [h0, r0["block"][0], r0["block"][-1], r0["counter"], [x[1] for x in r0["region"]], r0["region"][0][4],
@@ -459,7 +459,8 @@ def c2force17_tests():
     cs = [[h, c, "branch", "L9#1", "@1,@2", "L13", "L10"] for h, c in (("_clampsum", "c1"), ("_clampsum", "c2"))]
     check("c2force17 17.00 numbers: a function's blocks, profile counters (its own and each inlined helper copy's, with "
           "their L keys), scheduling regions (nodes, issue order) and flow sites, on both compilers; the notes for lines "
-          "that did not apply (an order line c2 follows by itself is none) and for a dropped profile; the probe compiles "
+          "that did not apply (an order line c2 follows by itself is none; a layout line for a block that is not there gets "
+          "the block count and what decides it) and for a dropped profile; the probe compiles "
           "change no code", _numbers(),
           [["# numbers _useh: 16 block(s), 4 counter(s), 10 scheduling region(s), 115 flow site(s)"],
            ["0", "2", "9", "jcc", "5"], ["15", "5", "6", "ends", "-"],
@@ -470,8 +471,13 @@ def c2force17_tests():
            ["# numbers _useh: 16 block(s), 10 counter(s), 10 scheduling region(s), 106 flow site(s)"],
            [["_clampsum", "c1", "probe:0", "L7", "@0", "-", "-"], cs[0], ["_clampsum", "c1", "branch", "L10#1", "@5,@6", "L11", "L10"],
             ["_clampsum", "c2", "probe:0", "L7", "@0", "-", "-"], cs[1], ["_clampsum", "c2", "branch", "L10#1", "@5,@6", "L11", "L10"]],
-           ["3 of 6 line(s) did not apply: these are the numbers of the build without them",
-            "refused: prio _useh t999 last", "not reached: counts _nosuch entry=4", "not reached: order _useh 99 7 < 2"],
+           ["4 of 7 line(s) did not apply: these are the numbers of the build without them",
+            "refused: prio _useh t999 last", "not reached: counts _nosuch entry=4", "not reached: order _useh 99 7 < 2",
+            "refused: layout _useh 0,99,*",
+            "layout _useh: 16 block(s) where the layout is read, which is after the registers, the frame and the tail "
+            "merges: every other line can change the count, and the layout changes no name. Another count than the build "
+            "the line was written on: a reg / prio / spill / slot line took effect differently (a note above, or a name "
+            "that now names another value): compare that build's cand and frame rows"],
            "True", ["# numbers useh: 17 block(s), 10 counter(s), 8 scheduling region(s), 107 flow site(s)"],
            [("clampsum", "c1"), ("clampsum", "c2"), ("useh", "-")],
            ["1 of 1 line(s) did not apply: these are the names of the bui", "PROFILE DROPPED: the counts do not fit the function's flow g"]])

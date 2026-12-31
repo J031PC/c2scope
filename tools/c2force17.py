@@ -606,6 +606,25 @@ def order_status(line, log):
     return ("same", "") if at == sorted(at) else ("not reached", "")
 
 
+def stage_notes(notes, log):
+    """What a refused layout or slot line says about the lines before it. c2 allocates registers (reg, prio, spill,
+    unspill, recalc), then packs the frame (slot and the colour kinds), then merges tails and jumps over the final code,
+    and only then is the layout read: so the block count is that of the build the other lines give, and a spilled value's
+    home is a frame element only in a build whose register lines spill it."""
+    more = []
+    for f in sorted(set(re.findall(r"^refused: layout (\S+) .*\(.*no such block\)$", "\n".join(notes), re.M))):
+        nb = len(set(n for g, n in re.findall(r"^# c2force block (\S+) (\d+) ", log, re.M) if same_func(g, f)))
+        more.append("layout %s: %d block(s) where the layout is read, which is after the registers, the frame and the tail "
+                    "merges: every other line can change the count, and the layout changes no name. Another count than "
+                    "the build the line was written on: a reg / prio / spill / slot line took effect differently (a note "
+                    "above, or a name that now names another value): compare that build's cand and frame rows" % (f, nb))
+    if any(re.match(r"refused: (?:slot|sswap|corder|cwidth) .*no frame element of that name", x) for x in notes):
+        more.append("slot: a value's home (tvN: the home of candidate tN; a variable's own NAME$scope) is an element only "
+                    "in a build whose reg / prio / spill lines leave it without a register: when the cand rows equal the "
+                    "other build's (REG and spilled too), the element is there")
+    return more
+
+
 DROPPED = "PROFILE DROPPED: the counts do not fit the function's flow graph, so c2 compiled it without them"
 
 
@@ -629,6 +648,7 @@ def line_notes(asked, log, what):
             out.append("%s: %s%s" % (st, x[:200], "   (%s)" % why[-200:] if why else ""))
     if out:
         out.insert(0, "%d of %d line(s) did not apply: these are the %s of the build without them" % (len(out), n, what))
+        out += stage_notes(out, log)
     if "c2 dropped the profile" in log:
         out.append(DROPPED)
     return out

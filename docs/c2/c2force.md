@@ -4351,6 +4351,33 @@ that works:
 4. List once more with every line: no `# note:` means the listing is of the proof's build. A line that names things
    by number (`layout`, `counts`, `order`, a flow site) can still be stale with every name right: `numbers`, below.
 
+**The order inside one compile, and what a refused `layout` or `slot` line means (2026-12-30).** c2 does these in a
+fixed order, and the DLL applies each kind where c2 decides it: NColor's registers (`reg`, `prio`, `spill`, `unspill`,
+`recalc`, `recalcload`), then the frame packer (`slot`, `sswap`, `corder`, `cwidth`), then the tail merges and cross
+jumps over the final code (FgDoLateFlowOpts, which compares registers and displacements), and only then the layout
+(dop2_FinalFlowOpts, after its FgDoLateFlowOpts): the blocks `blocks:` and `numbers` list are cut from the finished
+instruction list at that point. The log has them in that order (`web` rows, `elem` rows, `block` rows). So:
+
+- every other line can change the number of blocks a `layout` line sees (two tails that are equal with one set of
+  registers or offsets are one block, and two with another), and a layout line changes no name: no frame element and
+  no candidate exists because of it;
+- `tvN` is the home of the temporary whose candidate is `tN` (one number, the temporary's own, which a changed header
+  moves for both alike), and it is a frame element only in a build that leaves that value without a register. A
+  variable's home is the same: there when the lines spill it. So `slot F tvN ..` refused `no frame element of that
+  name` with the candidate `tN` in the `cand` rows means the register lines did not do here what they did in the build
+  the file was written on;
+- a line can apply and still be wrong: a stale `t1135` may be another value's name in the new tree, and a `#K` may
+  count other rows. No note comes for that. The check is step 2's pairing done for every `cand` row, with the
+  registers: the new tree's listing under the renamed `reg` / `prio` / `spill` lines must equal the old tree's full
+  listing row for row (WEB, FIRST, LAST, REG or `spilled`, `#K`). The first row that differs names the line.
+
+Both listings say so under their notes: after a `layout` line refused `no such block`, `# note: layout F: N block(s)
+where the layout is read, which is after the registers, the frame and the tail merges ..`, and after a slot line
+refused for a missing element, `# note: slot: a value's home .. is an element only in a build whose reg / prio / spill
+lines leave it without a register ..` (`c2force17.stage_notes`). A `layout` line is therefore renamed last (step 4):
+list `numbers` with every other line applied and without the layout line, on both trees; equal block rows (LINE,
+INSTRS, END, TARGET) mean the old ORDER still holds, and rows that differ are renumbered from those columns.
+
 It is not a kind of the DLL: `c2force17.names(fn, lines, compile_fn)` adds two lines the DLL refuses before it changes
 anything, `slot F no!such!element 0` (answered with the element list) and `reg F * no!such` (answered once per
 region no other reg line named; the regions a marker's own `reg * ecx` takes are read from that line's events, which
