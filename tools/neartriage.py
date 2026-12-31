@@ -1706,6 +1706,29 @@ def read_orig(path=None, image=None, va=None, size=None, func=None, cold=()):
     return read_draft(path, func)[0]
 
 
+LINE_COMMENT = re.compile(r"[ \t]+;(?![ \t]*->).*$", re.M)
+
+
+def read_s(path):
+    """tsweep._orig_instrs of a `VA mnemonic operands` listing, without the comments another tool appended to its
+    lines (`00d68771 fld dword ptr [0x1470f1c]   ; = 2f`): read as operand text they made the line another
+    instruction than its twin. A `; -> SYMBOL` comment (the name of a relocated field) stays."""
+    try:
+        text = open(path, errors="replace").read()
+    except OSError:
+        return tsweep._orig_instrs(path)
+    clean = LINE_COMMENT.sub("", text)
+    if clean == text:
+        return tsweep._orig_instrs(path)
+    fd, tmp = tempfile.mkstemp(suffix=".s")
+    with os.fdopen(fd, "w") as f:
+        f.write(clean)
+    try:
+        return tsweep._orig_instrs(tmp)
+    finally:
+        os.unlink(tmp)
+
+
 def cut_tables(lst):
     """A linear disassembly whose jump tables tsweep could not take out (their addresses are not the rows': the offset
     form `+0xOFF`, or a table jump whose field is not relocated) still has the tables' bytes decoded as instructions
@@ -2005,7 +2028,7 @@ def read_draft(path, func=None, va=None, osize=None, strict=False):
                     r"(?!\$L|SHORT\b)[?@_A-Za-z$]", lst[k][1]):
                 lst.decoded[k] = ("jmp", "0xffffff0") + tuple(d[2:])
         return lst, f
-    lst = tsweep._orig_instrs(path)
+    lst = read_s(path)
     cut_tables(lst)
     return lst, func
 
@@ -2926,7 +2949,10 @@ def distrust_sites(r, cc, share, ctx):
     order = cc and cc.get("order")
     if cc and cc.get("unread") and not order:
         r["frame"].insert(0, "switch: the function has a jump table and the order of its case bodies was not checked: "
-                          "%s. Until it is, findings that pair single sites may pair two different cases" % cc["unread"])
+                          "%s. Until it is, findings that pair single sites may pair two different cases%s" % (
+                              cc["unread"], "" if ctx.get("image") else
+                              ", and every line below may be unreliable: give `--image EXE` next to ORIG (the tables "
+                              "are read from it), or `#table` lines"))
     if not (order or low):
         return
     O, D = ctx.get("orig") or "orig.s", ctx.get("draft") or "my.s"
@@ -3697,7 +3723,12 @@ def main(argv=None):
             r["case_order"] = cc and {k: cc[k] for k in ("order", "draft_order", "unread")}
             r["in_place_share"] = share
         except Exception as e:
-            r["notes"].append("the case-order / in-place check failed (%s)" % e)
+            if any(is_table_jump(S_) for S_ in sides(orig, lst)):
+                r["frame"].insert(0, "switch: the function has a jump table and the order of its case bodies was not "
+                                  "checked: the check failed (%s). Every line below may be unreliable%s" % (
+                                      e, "" if a.image else ": give `--image EXE` next to ORIG, or `#table` lines"))
+            else:
+                r["notes"].append("the case-order / in-place check failed (%s)" % e)
     if a.image and not X64:                     # paired float constants that are another number in the draft: the
         try:                                    # keys mask both as `[A]`, so a match by bytes can still hide one
             A_, B_ = sides(orig, lst)

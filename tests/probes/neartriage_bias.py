@@ -478,3 +478,36 @@ def neartriage_instances_tests():
 
 
 neartriage_instances_tests()
+
+
+def neartriage_comments_tests():
+    # fc_orig_comments.s: fc_orig.s with ` ; = 3.5` / ` ; g(float)` appended to four lines (another tool's notes)
+    if X64 or ARCH:
+        return
+    import neartriage as NT
+    D = os.path.join(HERE, "tests", "data", "neartriage_tab")
+    run = lambda tool, *a: subprocess.run([sys.executable, os.path.join(HERE, "tools", tool)] + list(a),
+                                          capture_output=True, text=True, cwd=HERE).stdout
+    r = run("neartriage.py", os.path.join(D, "fc_orig_comments.s"), os.path.join(D, "fc_draft.s"), "--regions")
+    check("neartriage: a trailing ` ; comment` on the original's lines is no operand text: every instruction pairs "
+          "in place and no region is `same opcodes, other operands`",
+          ("in place: 33 of 33" in r, "other operands" in r), (True, False))
+    lst = NT.read_orig(os.path.join(D, "fc_orig_comments.s"))
+    check("neartriage: the comment is cut from the line, a `; -> SYMBOL` comment is kept",
+          ([x for x in lst if ";" in x[1]], NT.LINE_COMMENT.sub("", "00000010 call 0x20 ; -> ?f@@YAXXZ\n00000015 ret   ; done\n")),
+          ([], "00000010 call 0x20 ; -> ?f@@YAXXZ\n00000015 ret\n"))
+    r = run("callset.py", os.path.join(D, "fc_orig_comments.s"), os.path.join(D, "fc_draft.s"))
+    check("callset: a commented call line names its target alone",
+          bool(re.search(r"\?g@@YAMM@Z = 0xd99ac0\s+2\s+2", r)), True)
+    # a jump table that cannot be read and no --image: line one says so
+    d = tempfile.mkdtemp(prefix="ntsw_")
+    t = open(os.path.join(D, "lin.s")).read().replace("add esp, 4", "add esp, 8", 1)
+    open(os.path.join(d, "o.s"), "w").write(t)
+    r = run("neartriage.py", os.path.join(d, "o.s"), os.path.join(D, "sw.s"))
+    check("neartriage: a jump table that could not be read and no --image: line one says the case order was not "
+          "checked, that the lines below may be unreliable, and to give --image",
+          ("switch: the function has a jump table and the order of its case bodies was not checked" in r.splitlines()[0],
+           "every line below may be unreliable: give `--image EXE`" in r.splitlines()[0]), (True, True))
+
+
+neartriage_comments_tests()

@@ -333,6 +333,13 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   appears N times .. layout per instance, not the source's label order`, with each instance's order on both sides,
   in place of the advice to reorder the labels (no order of the labels gives them all). Printed when an instance
   of the draft differs; the verdict's `case bodies in another order` line then names that instance.
+- A `VA mnemonic operands` listing may carry comments another tool appended (`fld dword ptr [0x1470f1c]   ; = 2f`):
+  everything from a ` ;` on is cut before the line is read (it was operand text, which made the line another
+  instruction than its twin: `-` / `+` lines and `same opcodes, other operands` regions). A `; -> SYMBOL` comment
+  stays. This is neartriage's and callset's reader; a tool that reads the listing through tsweep directly (icount,
+  c2force ..) still wants a listing without comments.
+- A function with a jump table whose case order could not be checked (the table is not in the listing and no
+  `--image`): line one is `switch: .. was not checked: .. every line below may be unreliable: give --image EXE`.
 - `--regions --region K` prints that region only: the function-wide `frame:` / `counts:` first lines come with the
   run without `--region`.
 - An object as the draft, without `--func`: with one function it is taken; with several, the one named after the
