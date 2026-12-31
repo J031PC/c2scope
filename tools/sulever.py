@@ -264,7 +264,8 @@ def spell(a, f, site, evs, cl):
         cmd = ["uv", "run", os.path.join(HERE, "tools", "tsweep.py"), tmpl, "--func", a.func, "--asm-vs", a.asm_vs,
                "--asm-func", a.asm_func or a.func, "--jobs", str(a.jobs), "--top", "99", "--"] + cl
         r = subprocess.run(cmd, capture_output=True, text=True, cwd=HERE)
-        for m in re.finditer(r"^\s*(\S+)\s+v(\d+)\.cpp", r.stdout, re.M):
+        # a row: `(rdiff, bdiff)  | ninstr  | frame  vNNN.cpp ..` (the columns after the metric are tsweep's default)
+        for m in re.finditer(r"^\s*\(\d+, (\d+)\)[^\n]*?\sv(\d+)\.cpp", r.stdout, re.M):
             bd[int(m.group(2))] = m.group(1)
         if not bd:
             sys.stdout.write(r.stdout[-2000:] + r.stderr[-2000:])

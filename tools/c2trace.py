@@ -9000,6 +9000,15 @@ def byfunc_said(cfg_text, log_text):
     return False
 
 
+def default_build_hint():
+    """A line for a failed front end when no compiler was chosen: the default is cl 14.00, and a source written for
+    a later one fails in it (`error C3861: '_mm_cvtss_f32': identifier not found`)."""
+    if os.environ.get("C2_BUILD"):
+        return ""
+    return ("\nthe compile failed under the default compiler (%s); if the project uses another, pass --c2 15.00 (or "
+            "set C2_BUILD): `--c2 13.10`, `--c2 15.00`, `--c2 17.00`, see AGENTS.md" % c2build.name()[:5])
+
+
 def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=False, func=None, force=None, byfunc=None):
     """Compile src with the traced c2; returns (img, hooks, rc, cl output, raw log text).
     Relative `src` and `keep` paths are taken against the caller's cwd (resolved here, before anything runs elsewhere).
@@ -9118,7 +9127,7 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
     STATS["seconds"] += time.time() - t0
     if not os.path.exists(log):
         sys.stdout.write(out)
-        sys.exit("no log: the compile failed before c2 ran (cl rc %d)" % rc if rc else
+        sys.exit("no log: the compile failed before c2 ran (cl rc %d)%s" % (rc, default_build_hint()) if rc else
                  "no log written: c2trace.dll did not load or C2TRACE_* did not reach wine")
     if rc == LOGCAP_RC:             # a log at its size cap (GBs): only its tail, which says so
         with open(log, "rb") as f:

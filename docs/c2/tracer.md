@@ -857,6 +857,12 @@ Color's result fixed, which a real edit (a value made a variable) does not.
 
 ## `tsweep.py`: sweep variants scored by trace numbers
 
+In plain words: try N one-line source variants and tabulate how close each one's code is to the original. Write the
+alternatives into the source as `{{first<|>second}}`; every combination is compiled, and with `--asm-vs orig.s` and
+nothing else the table has one row per variant with the metric `(rdiff, bdiff)` (closeness: 0 is the original's
+code), `ninstr` (its instruction count) and `frame` (its frame size), best first. Use it instead of a script of your
+own; `rwsweep.py` is the same search with the variants written for you (mechanical rewrites of one function).
+
 ```sh
 uv run tools/tsweep.py tmpl.cpp --func FUN_00c7e9a0@SceneOwner \
     --metric "hinge(prio('this',2), prio('scene',2)) + 10*(dst(0xa8)!='eax')" \

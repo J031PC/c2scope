@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Lift machine code back to c2's IL at Lower's entry: the original's IL after GlobalOptimize, where it differs from
+"""The IL diff diagnostic: what the original computes where your draft computes something else. It needs a draft
+(SRC) and does not write C++. No source yet? `tools/il2c_lift.py lift BINARY VA --size N --c2 BUILD` writes a first
+C++ draft from the binary (docs/c2/lift2il.md); start there.
+
+Lift machine code back to c2's IL at Lower's entry: the original's IL after GlobalOptimize, where it differs from
 ours, named by our tuples and source lines.  Doc: docs/c2/lift.md.
 
 usage: lift.py <src> --func F [--asm-vs ORIG.s] [--show] [--json OUT] [-- <cl args>]

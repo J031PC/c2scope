@@ -1299,7 +1299,9 @@ def _next_step(res, ctx):
         "match": "",
         "structure": "%slift.py %s --func %s --asm-vs %s -- %s   (what the original computes; judge.py --listing "
                      "for equivalence; a draft much longer or shorter with the same logic: %scallset.py %s %s --func F, "
-                     "which callees one side expands inline)" % (u, S, F, O, FL, u, O, D),
+                     "which callees one side expands inline; no source yet, or the draft is another function: "
+                     "%sil2c_lift.py lift BINARY VA --size N --c2 BUILD writes a first C++ draft from the binary, "
+                     "start there)" % (u, S, F, O, FL, u, O, D, u),
         "calls": "%scallset.py %s %s --func F  (per callee: calls in the original / in the draft, which side expands it "
                  "inline); dispatch forms: %scallform.py %s %s --targets" % (u, O, D, u, O, D),
         "tail-merge": "%sc2trace.py merges %s --func %s --pairs -- %s   (then c2force --derive flow)" % (u, S, F, FL),

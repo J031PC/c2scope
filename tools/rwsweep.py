@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Search mechanical source rewrites of one function for ones that move registers without changing the code.
+"""Try every mechanical one-line rewrite of one function and tabulate how close each variant's code is to the
+original (the variant search without writing the variants: for your own alternatives, tsweep.py).
+
+Search mechanical source rewrites of one function for ones that move registers without changing the code.
 
 usage: rwsweep.py <tu.cpp> --func DECORATED [--asm-vs ORIG.s] [--want 'A>B'] [--pass K] [--families a,b,...] [--vars v,w]
                   [--jobs 8] [--max-combo 2] [--verify 8] [--limit N] [--list] [--cheap auto|full|pch|trim|pch+trim]

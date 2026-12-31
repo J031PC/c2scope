@@ -9,6 +9,7 @@ and judged on what it really did.
 uv run tools/slotwant.py SRC --func F --image EXE --va VA --diag -- FLAGS      # the wants the original implies
 uv run tools/slotwant.py SRC --func F --image EXE --va VA [--want W ...] -- FLAGS
 uv run tools/slotwant.py SRC --func F --asm-vs ORIG.s --want 'with:$T183410,_namebuf$118012' -- FLAGS
+uv run tools/slotwant.py --c2 15.00 SRC --func F --asm-vs ORIG.s --diag -- FLAGS    # the project's compiler: the default is cl 14.00
 ```
 
 Progress goes to stderr, one line per phase with the time since the start and its counts (`slotwant: [12.3 s] base

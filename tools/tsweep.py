@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Sweep a source template's alternatives and rank the variants by a number read from a c2 trace.
+"""Try N one-line source variants and tabulate how close each one's code is to the original (the variant search:
+write the alternatives into the source, every combination is compiled and scored; no script of your own needed).
+
+Sweep a source template's alternatives and rank the variants by a number read from a c2 trace.
 
 usage: tsweep.py <template.cpp> --func SUBSTR [--metric EXPR] [--show EXPR]... [--jobs 8] [--max 256] [--top 10]
                  [--asm-vs ORIG.s [--asm-func DECORATED]] [-- <cl args>]
@@ -34,6 +37,9 @@ and every intermediate step looks like no progress in bytes. Names available in 
                      (a renaming ripple after one changed instruction no longer makes every later line count)
   regdiff            the same alignment over mnemonic + registers only (blind to displacements and immediates);
                      posdiff: the positional count over the common length
+  ninstr, frame      the variant's instruction count and frame size (`sub esp, N` in its prologue, 0 without);
+                     ninstr_orig the original's count (all three need --asm-vs). With --asm-vs and no --show the
+                     table shows `ninstr` and `frame` beside the metric
   hinge(x, t)        max(0, x - t): 0 once x <= t (e.g. hinge(prio('this',2), 79))
 
 A variant whose metric raises (e.g. a name not found) scores as +inf and its error is shown.
@@ -943,6 +949,11 @@ class Ctx:
                 self.ns["bdiff"] = bdiff(ours, orig)
                 self.ns["rdiff"] = rdiff(ours, orig)
                 self.ns["posdiff"] = posdiff(ours, orig)
+                self.ns["ninstr"] = len(ours)              # the variant's instruction count, the original's
+                self.ns["ninstr_orig"] = len(orig)
+                self.ns["frame"] = next((_num(d[1].split(",")[1].strip()) for d in list(ours)[:24]
+                                         if d[0] == "sub" and d[1].replace(" ", "").startswith(("esp,", "rsp,"))
+                                         and re.fullmatch(r"(?:0x[0-9a-f]+|\d+)", d[1].split(",")[1].strip())), 0)
             self.lst = listing_offsets(asm, asm_func) if asm_func else {}
         self.ns.update(prio=self.prio, reg=self.reg, pops=self.pops, cur=self.cur, sreg=self.sreg, rot=self.rot,
                        off=self.off, gone=self.gone, sat=self.sat, ins=self.ins, dst=self.dst, hinge=lambda x, t: max(0, x - t),
@@ -1022,10 +1033,12 @@ def main():
     ap.add_argument("--top", type=int, default=10)
     a = ap.parse_args(argv)
     a.asm_func = a.asm_func or a.func
+    if a.asm_vs and not a.show:         # the table a search wants without asking: closeness, count, frame
+        a.show = ["ninstr", "frame"]
     exprs = [a.metric] + a.show
     need_regs = any(re.search(r"\b(prio|reg|pops)\(", e) for e in exprs)
     need_scratch = any(re.search(r"\b(cur|sreg|rot|off|gone|sat|ins|dst)\(", e) for e in exprs)
-    if re.search(r"\b(bdiff|rdiff|regdiff|posdiff)\b", " ".join(exprs)) and not a.asm_vs:
+    if re.search(r"\b(bdiff|rdiff|regdiff|posdiff|ninstr|ninstr_orig|frame)\b", " ".join(exprs)) and not a.asm_vs:
         sys.exit("bdiff/rdiff/regdiff need --asm-vs (the original's disassembly); give --metric for a trace-only score")
     orig = orig_instrs(a.asm_vs) if a.asm_vs else None
 
@@ -1090,7 +1103,7 @@ def main():
     ok = sorted(((v[0], j) + (v,) for j, v, err in res if v is not None and v[0] is not None),
                 key=lambda t: t[0])
     bad = [(j, err) for j, v, err in res if v is None or v[0] is None]
-    hdr = "metric" + "".join("  | %s" % s for s in a.show)
+    hdr = "metric %s" % a.metric + "".join("  | %s" % s for s in a.show)
     print(hdr)
     for m, (p, combo, d), vals in ok[:a.top]:
         print("%8s%s  %s  %s" % (m, "".join("  | %s" % (x,) for x in vals[1:]), os.path.basename(p),

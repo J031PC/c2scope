@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Frame-colouring inverse: which source edit gives the stack-slot layout the original has.  Doc: docs/c2/slotwant.md
 
-usage: slotwant.py <src> --func F (--asm-vs ORIG.s | --image EXE --va VA | --want W ...) [--want W ...]
+usage: slotwant.py [--c2 BUILD] <src> --func F (--asm-vs ORIG.s | --image EXE --va VA | --want W ...) [--want W ...]
                    [--max-compiles N] [--jobs J] [--depth 1|2|3] [--no-verify] [--keep DIR] [-- <cl args>]
        slotwant.py <src> --func F --diag (--asm-vs ORIG.s | --image EXE --va VA)     the derived wants only
 

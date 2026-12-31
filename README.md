@@ -131,10 +131,10 @@ Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/su
 | `tools/regback.py` | the register allocator run backwards: the condition each of the original's registers needs, and which draft variables the original did not have | docs/c2/regback.md |
 | `tools/callset.py` | per callee: calls in the original against calls in the draft (which side inlines it), two listings | docs/c2/callset.md |
 | `tools/callform.py` | call census by dispatch form, two listings: missing block vs allocator in one command | docs/c2/callform.md |
-| `tools/tsweep.py` | variant sweep scored by trace numbers and aligned register diff | tracer.md |
+| `tools/tsweep.py` | try N one-line source variants (`{{a<|>b}}` alternatives in the source) and tabulate closeness (rdiff / bdiff), instruction count and frame size per variant, or any number read from the trace | tracer.md |
 | `tools/helpersweep.py` | finds inline-helper rewrites that fix a colouring order without code change | tracer.md, frontend.md |
 | `tools/c2inline.py` | why cl 13.10 inlined a call or not, per call site: the callee's size, the cost terms, its loop share, the block weight and the deciding test | docs/c2/inline.md rule 3 |
-| `tools/rwsweep.py` | general search over mechanical source rewrites (identity helpers, aliases, dead uses, swaps): which ones move registers without changing code | tracer.md |
+| `tools/rwsweep.py` | try every mechanical one-line rewrite of a function and tabulate closeness (it writes the variants itself): general search over mechanical source rewrites (identity helpers, aliases, dead uses, swaps): which ones move registers without changing code | tracer.md |
 | `tools/c2sched.py` | the instruction scheduler's decisions and a model check | docs/c2/sched.md |
 | `tools/schedil.py` | x64 scheduler-input inverse: per region whose issue order differs, an IL order of our tuples that Schedule17's model issues in the original's order (the tuple pairs to flip), else the smallest DAG edit, and whether the original's registers alone give it | docs/c2/sched17.md |
 | `tools/x87round.py` | where an x87 value is rounded (stored and reloaded), our code against the original's, and why cl made ours | docs/c2/x87round.md |
@@ -142,7 +142,7 @@ Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/su
 | `tools/ccache.py` | content cache behind every traced compile (`stats`, `clear`; `CCACHE=0` bypasses it) | tracer.md |
 | `tools/c2force.py` | forces c2's choices (registers, eax/ecx/edx picks, stack slots, issue order; x64 registers and stack slots) from a directive file, each one checked by c2's own legality test, and derives them from the original: is the source right and only the choices different? A forced build is an *equivalent*, never a match | docs/c2/c2force.md, AGENTS.md |
 | `tools/slotwant.py` | frame-colouring inverse: a wanted slot layout (`with:A,B`, `frame=N`, ...) -> source edits (scope, share, array size), each verified by a traced compile | docs/c2/slotwant.md |
-| `tools/il2c_lift.py lift` | lift one function of a retail x86 binary to C++ that cl should compile back to its bytes (`--partial` drafts, `--outline` per block) | docs/c2/lift2il.md |
+| `tools/il2c_lift.py lift` | no source yet? start here: `il2c_lift.py lift BINARY VA --size N --c2 BUILD`. Lift one function of a retail x86 binary to C++ that cl should compile back to its bytes (`--partial` drafts, `--outline` per block) | docs/c2/lift2il.md |
 | `tools/roundtrip.py` | your own small C++ functions compiled, linked and lifted back: which shapes come back byte for byte, at /O2, /O1 and /Od |
 | `tools/relcheck.py` | do a byte-exact function's relocations point where the original's do? Names that end in an address, float constants, strings and jump tables, which a comparison with relocations masked cannot see | docs/c2/lift2il.md |
 | `tools/readable.py` | the lifted C++ as a person would write it: structs with fields, methods, objects and few casts instead of `*(int*)((char*)(t) + 76)`; each step is compiled and kept only if the object code is identical | docs/c2/lift2il.md |
