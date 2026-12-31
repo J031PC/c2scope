@@ -215,6 +215,10 @@ def is_table_jump(S):
 def frame_info(ins):
     fr, size = None, None
     for k, x in enumerate(ins[:20]):
+        if x.mn == "call" and k and size is None and ins[k - 1].mn == "mov" and len(ins[k - 1].ops) == 2 and \
+                ins[k - 1].ops[0].reg == "eax" and ins[k - 1].ops[1].kind == "i":
+            size = ins[k - 1].ops[1].text       # `mov eax, N; call __chkstk` (__alloca_probe): a frame over a page
+            continue
         if x.mn == "call" or is_jump(x.mn):
             break
         if x.mn == "mov" and len(x.ops) == 2 and x.ops[0].reg in ("ebp", "rbp") and x.ops[1].reg in ("esp", "rsp"):
@@ -489,8 +493,8 @@ def _base_def(S, i, fr):
 def member_real(m, A, B, pos, shifts, recur):
     """False for a `member` site that another finding explains: a pointer moved by another constant before it on one
     side (a biased pointer: `lea r, [x+K]` / `add r, K`), a displacement difference equal to a reported bias, a `lea`
-    (address arithmetic, not an access), the other side's displacement read a few instructions away (two loads in
-    another order). What is left must recur with the same displacement pair, or stand in a place that pairs in place
+    (address arithmetic, not an access), the other side's displacement read within 16 instructions on both sides (the same
+    fields in another order). What is left must recur with the same displacement pair, or stand in a place that pairs in place
     (the instructions before and after it are each other's pair)."""
     i, j = m["i"], m["j"]
     a, b = A[i], B[j]
@@ -503,7 +507,7 @@ def member_real(m, A, B, pos, shifts, recur):
     fa, fb = _base_def(A, i, A.frame_reg), _base_def(B, j, B.frame_reg)
     if fa != fb and ((fa and fa[0] == "move") or (fb and fb[0] == "move")):
         return False
-    near = lambda S, q, d, fr: any(_dnum(o.disp) == d for x in S[max(0, q - 4):q + 5] if x is not S[q]
+    near = lambda S, q, d, fr: any(_dnum(o.disp) == d for x in S[max(0, q - 16):q + 17] if x is not S[q]
                                    for o in x.ops if o.kind == "m" and o.regs and not is_frame(o, fr))
     if near(B, j, da, B.frame_reg) and near(A, i, db, A.frame_reg):
         return False
@@ -1271,6 +1275,12 @@ def classify(A, B):
             elif t == "frame":
                 comp["frame-size"] += 1
                 det["frame-size"].append("%s -> %s" % d)
+            elif t == "value" and a.mn == "mov" and i < 20 and i + 1 < len(A) and A[i + 1].mn == "call" and \
+                    len(a.ops) == 2 and a.ops[0].reg == "eax" and a.ops[1].kind == "i" and a.ops[1].text == A.frame \
+                    and b.ops[1].text == B.frame:
+                comp["frame-size"] += 1         # mov eax, N; call __chkstk: the prologue's frame size
+                det["frame-size"].append("%s -> %s (through the stack probe, `mov eax, N; call __chkstk`)" % (
+                    A.frame, B.frame))
             elif t == "value":
                 cross["values"].append(tuple(d.split()[0].split("/")))
                 if len(cross["values"][-1]) == 2:
@@ -2402,6 +2412,10 @@ def frame_facts(lst):
             f["align"] = -v if v < 0 else 0
         elif m and f["frame"] is None:
             f["frame"] = int(m.group(1), 0)
+        if mn == "call" and 0 < k < 20 and f["frame"] is None and ct[k - 1][0] == "mov":
+            m = re.fullmatch(r"eax, (0x[0-9a-f]+|\d+)", ct[k - 1][1])      # mov eax, N; call __chkstk
+            if m:
+                f["frame"] = int(m.group(1), 0)
     if not X64 and len(ct):
         try:
             import c2slots
@@ -3248,8 +3262,9 @@ def main(argv=None):
         return 0
     if a.regions or a.region is not None:
         A, B = sides(orig, lst)
-        for d in frame_lines(frame_facts(orig), frame_facts(lst)):
-            print("%-24s %s" % (os.path.basename(draft), first_tag(d)))
+        if a.region is None:                    # (--region K is one region's text: the function-wide lines are
+            for d in frame_lines(frame_facts(orig), frame_facts(lst)):       # those of the run without it)
+                print("%-24s %s" % (os.path.basename(draft), first_tag(d)))
         rr = regions(A, B, a.min_lines, a.cut, a.every)
         try:
             rr["cases"] = case_check(orig, lst, Img(a.image).read if a.image else None)

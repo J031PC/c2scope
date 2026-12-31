@@ -278,3 +278,28 @@ def neartriage_frame_pointer_tests():
 
 
 neartriage_frame_pointer_tests()
+
+
+def neartriage_probe_frame_tests():
+    # chk_*.s (a stack-probe prologue), row_*.s (three fields of one row read in a rotated order); by hand
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    nt = os.path.join(HERE, "tools", "neartriage.py")
+    run = lambda *a: subprocess.run([sys.executable, nt] + list(a), capture_output=True, text=True, cwd=HERE).stdout
+    r = run(os.path.join(D, "chk_orig.s"), os.path.join(D, "chk_draft.s"), "-v")
+    check("neartriage: `mov eax, N; call __chkstk` is the frame size; another N and the epilogue's `add esp` after the "
+          "last call are frame-size, not values and not `calls (arguments)`",
+          (bool(re.search(r"^chk_draft\.s\s+frame-size\s", r, re.M)), "calls (arguments)" in r,
+           "0x1a0c -> 0x19a0 (through the stack probe" in r, "0x1a10 -> 0x19a4 (the epilogue's release)" in r,
+           "the frame is 6668 bytes in the original and 6560 in the draft" in r), (True, False, True, True, True))
+    r = run(os.path.join(D, "row_orig.s"), os.path.join(D, "row_draft.s"), "-v")
+    check("neartriage: the same three fields read in another order, 8 instructions apart, are no `another member` line",
+          "another member" in r, False)
+    a_ = (os.path.join(D, "chk_orig.s"), os.path.join(D, "chk_draft.s"))
+    r0, r1 = run(*a_, "--regions"), run(*a_, "--regions", "--region", "0")
+    check("neartriage --region K: the function-wide first lines (counts:, frame:) come only without --region",
+          ("frame: the frame is" in r0, "counts:" in r1 or "frame:" in r1, len(r1) > 40), (True, False, True))
+
+
+neartriage_probe_frame_tests()

@@ -285,6 +285,11 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   findings that pair single sites (`calls (arguments)`, `values (member)`) are left out and one `left out:` line
   says why: they would pair sites of different cases. In `--regions` a `moved:` block is then (or when a case head
   lies in it) `A case body in another position`, without the branch-sense hint.
+- The frame's size is the prologue's `sub esp, N`, or the N of `mov eax, N; call __chkstk` (`__alloca_probe`) for a
+  frame over a page; a difference there is `frame-size .. (through the stack probe ..)`, and the epilogue's
+  `add esp` of such a frame is its release like any other.
+- `--regions --region K` prints that region only: the function-wide `frame:` / `counts:` first lines come with the
+  run without `--region`.
 - `calls (arguments)` needs one call site on both sides: the two calls are each other's pair, the instruction
   before each call's argument set-up is too, and the callees' names agree where both listings have names. Pops
   after two different calls print `the pops after two different calls were paired .. : not compared`.
@@ -311,7 +316,8 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   wrong field in the source, so read it before any motion or register class. Not listed, since another finding
   explains them: a site whose pointer one side moved by another constant before it (`lea r, [x+K]`, `add r, K`: a
   biased pointer, also where the `biased pointer` line did not catch it), a difference equal to a reported bias, a
-  `lea`, the other side's displacement read within four instructions (two loads in another order), an exchanged
+  `lea`, each side's displacement read by the other side too within 16 instructions (the same fields in another
+  operand order: `[ebp+0x34]` against `[ebp+0x2c]` where both sides read 0x2c, 0x30 and 0x34), an exchanged
   base / index. What is left must recur with the same displacement pair or stand where the instructions before and
   after it are each other's pairs.
 - `the draft has N more store(s) to frame slots and M more load(s) from them`: moves (`mov`, `movss`, `movaps`,
