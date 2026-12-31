@@ -68,6 +68,9 @@ BUNDLE_VERSION = 1
 
 # ------------------------------------------------------------------------------------------------- operand text
 
+# Fields of a site record that a kind may not have: always present after analyse() normalises the lists, None when absent.
+SITE_OPTIONAL = ("res", "form", "hide", "once", "j", "mem")
+
 def _regmap():
     m = {}
     r64 = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"]
@@ -1085,6 +1088,11 @@ def analyse(f, bundle_f, orig, symkeys):
     ours_sites = run_column(V, oc_, gid_for(0), block_starts(oc_, [x[0] for x in listing]), ours_x)
     orig_sites = run_column(V, tc_, gid_for(1), block_starts(tc_, taddr), orig_x)
     ours_all, orig_all = (sorted(x + y, key=lambda t: t["k"]) for x, y in ((ours_sites, ours_x), (orig_sites, orig_x)))
+    # one shape for every site record: the optional fields are always there, None when the site has none (an SSE
+    # step has no linear result, a step folded into its use none of its own). SITE_FIELDS is checked by the tests.
+    for x in ours_all + orig_all:
+        for f in SITE_OPTIONAL:
+            x.setdefault(f, None)
     al = align_final(final, listing)
     by_k = collections.defaultdict(list)
     for s in ours_sites:
@@ -1206,6 +1214,8 @@ def analyse(f, bundle_f, orig, symkeys):
 
         def tail(x, v):
             """The operand of step x that is not the sum so far (value v), or None."""
+            if v is None:                   # the step before has no result of its own to follow
+                return None
             z = [pieces(V, x, y) == pieces(V, x, v) for y in x["ops"]]
             return x["ops"][z.index(False)] if sorted(z) == [False, True] else None
         if len(steps) == len(ch) == m - 2 and steps[-1]["kind"] != "x87" and opn == "OPADD":
@@ -1220,6 +1230,10 @@ def analyse(f, bundle_f, orig, symkeys):
         r["ours"] = steps[-1]
         terms = list(steps[0].get("form") or steps[0]["ops"])
         for x, y in zip(steps, steps[1:]):
+            if x["res"] is None:
+                r["status"], r["why"] = "n-ary", ("%d operands: one of its additions (%s, `%s`) has no result we can "
+                                                  "follow into the next" % (m, x["kind"], x.get("text") or "?"))
+                return
             z = tail(y, x["res"])
             if z is None:
                 r["status"], r["why"] = "n-ary", "%d operands: our final code does not add them one after the other" % m

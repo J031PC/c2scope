@@ -928,6 +928,7 @@ FRAME_WHY = ("an EBP frame comes from _alloca, a stack aligned beyond 4 (`and es
 # The classes of what is left after forcing (residual(); --json `residual.class`: the first that applies, in this
 # order): frame size and frame kind (decided before allocation), instructions on one side only (icount), block layout
 # (jumps to other targets), issue order, register reads, displacements or immediates, alignment pads.
+KIND_FAILED = []        # derive kinds that ended in a Python error (reported, not fatal)
 RESIDUAL_CLASSES = ("frame", "frame-kind", "icount", "layout", "order", "register", "slot", "fields", "pad")
 
 
@@ -8324,6 +8325,8 @@ def json_path(argv):
 
 
 def write_json(path, rec):
+    if KIND_FAILED:
+        rec = dict(rec, kind_failed=list(KIND_FAILED))
     with open(path + ".tmp", "w") as f:
         json.dump(rec, f, indent=1, sort_keys=True)
         f.write("\n")
@@ -9315,7 +9318,15 @@ def _main(argv):
                 bundle = pre.pop("swap").result()
             except (Exception, SystemExit):
                 bundle = None
-        dw, wc = derive_swaps(src, cl, os.path.join(keep, "swap"), fname, a.asm_vs, bundle=bundle)
+        try:
+            dw, wc = derive_swaps(src, cl, os.path.join(keep, "swap"), fname, a.asm_vs, bundle=bundle)
+        except Exception as e:           # a fault of this kind's analysis: the kind fails, the other kinds' result stays
+            import traceback
+            tb = traceback.extract_tb(e.__traceback__)[-1]
+            KIND_FAILED.append("swap: %s %s at %s:%d" % (type(e).__name__, e, os.path.basename(tb.filename), tb.lineno))
+            print("# kind swap FAILED (a tool fault, please report): %s; no swap line derived, the other kinds go on" %
+                  KIND_FAILED[-1])
+            dw, wc = [], {}
     join_pre()
     if "swap" in derive:
         have = {d[1] for d in xdirs if len(d) == 2}

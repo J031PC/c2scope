@@ -6337,6 +6337,32 @@ def neartriage_hint_tests():
 neartriage_hint_tests()
 
 
+def opsites_sse_nary_tests():
+    """opsites.nary on a sum whose steps are SSE instructions (no linear result to follow): a status, not a KeyError
+    (Spore 0x00d6b020, reported by the spore-decomp session). tests/data/opsites/sse_nary.cpp against the listing of
+    the same sum written in another order."""
+    if X64 or ARCH or BUILD.startswith("13."):
+        return
+    d = tempfile.mkdtemp(prefix="opsse_")
+    D = os.path.join(HERE, "tests", "data", "opsites")
+    fl = ["/O2", "/TP", "/arch:SSE2", "/fp:fast"]
+    asm = os.path.join(d, "o.asm")
+    subprocess.run([sys.executable, os.path.join(HERE, "tools", "msvc.py"), "cl", "/nologo", "/c"] + fl + [
+        "/FAsc", "/Fa" + asm, "/Fo" + os.path.join(d, "o.obj"), os.path.join(D, "sse_nary_orig.cpp")], capture_output=True, cwd=HERE)
+    o = orig_from_listing(asm, "?f@@YAMPBMMM@Z", os.path.join(d, "orig.s"))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "symkeys.py"), "sites", os.path.join(D, "sse_nary.cpp"),
+                        "--func", "?f@@YAMPBMMM@Z", "--asm-vs", o, "--"] + fl, capture_output=True, text=True, cwd=HERE)
+    if VERBOSE:
+        print(r.stdout[-1200:], r.stderr[-600:])
+    import opsites
+    check("opsites: an n-ary sum with an SSE step is reported, not a KeyError; every optional site field is declared",
+          ("Traceback" in r.stderr, bool(re.search(r"OPADD\s+n-ary", r.stdout)),
+           "has no result we can follow" in r.stdout, "res" in opsites.SITE_OPTIONAL), (False, True, True, True))
+
+
+opsites_sse_nary_tests()
+
+
 def addrwhy17_tests():
     """addrwhy.py on cl 17.00 x64 (docs/c2/symkeys.md 14): tests/data/addr17/scaled.cpp (`[rax+rcx*8]`: NColor's local
     priority gives the loaded base rax first) and unscaled.cpp (`[rdi+rdx+0x10]`: the folded OPADD's sort, K25), each
