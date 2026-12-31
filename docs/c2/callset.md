@@ -19,6 +19,11 @@ Reading it:
 
 - `NAME = 0xADDR` with other counts: the difference is the number of sites one side expands. `draft -3`: ours
   expands three sites the original calls.
+  That reading needs a body to expand. A callee the draft's unit has no body for (an external: `realloc`, an import,
+  a function of another unit; read from the object's symbols or the /FAsc listing's `PROC` lines) cannot be expanded,
+  so its row says `N site(s) merged or missing in the draft (the callee is external: no body to expand)`: two identical
+  call sequences tail-merged on one side (`c2trace.py merges`), or code one side lacks; `--sequence` shows where.
+  With two bare listings the tool cannot tell and says both (`expands .., or they are merged / missing`).
 - An address never aligned: ours expands every site of that callee (or has it under a name the alignment never met).
   A name never aligned: the original expands every site.
 - Several addresses for one name: overloads behind one alignment, or a misalignment; read those rows by hand.

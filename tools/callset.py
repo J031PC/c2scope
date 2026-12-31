@@ -63,6 +63,47 @@ def obj_names(path, fname, lst, cd):
     return out
 
 
+def bodies(path):
+    """The names of the functions the draft's unit has a body for, or None when the input does not say (a bare
+    `VA mnemonic operands` listing). An object: its function symbols; a /FAsc listing: its `NAME PROC` lines."""
+    low = path.lower()
+    if low.endswith((".asm", ".cod", ".lst")):
+        text = open(path, errors="replace").read()
+        return set(re.findall(r"^(\S+)\s+PROC\b", text, re.M))
+    if low.endswith(".s"):
+        return None
+    try:
+        import coff
+        return {f[0] for f in coff.Object(path).functions}
+    except Exception:
+        return None
+
+
+def fewer_note(n_o, n_d, names, have):
+    """The note of a paired callee with another count. A site one side lacks is the callee expanded inline there only
+    if that side can have its body: an external callee (no body in the draft's unit) can only be merged or missing."""
+    k = abs(n_d - n_o)
+    ext = have is not None and not any(n in have for n in names) or all("__imp_" in n for n in names)
+    if n_d < n_o:
+        if ext:
+            return ("draft %+d: %d site(s) merged or missing in the draft (the callee is external: no body to expand). "
+                    "Two identical call sequences tail-merged (`c2trace.py merges SRC --func F`), or code the draft "
+                    "lacks: --sequence shows where" % (n_d - n_o, k))
+        if have is None:
+            return ("draft %+d: ours expands %d site(s) the original calls, or they are merged / missing in the draft "
+                    "(two listings do not say whether the callee has a body: pass the draft's object or /FAsc listing)"
+                    % (n_d - n_o, k))
+        return "draft %+d: ours expands %d site(s) the original calls" % (n_d - n_o, k)
+    if ext:
+        return ("draft %+d: the original has %d site(s) fewer: merged there (identical call sequences the draft keeps "
+                "apart) or extra code in the draft; it expands them only if its source had a body for this callee, "
+                "which the draft's unit has not (external)" % (n_d - n_o, k))
+    if have is None:
+        return ("draft %+d: the original expands %d site(s) ours calls, or they are merged there / extra here (two "
+                "listings do not say whether the callee has a body)" % (n_d - n_o, k))
+    return "draft %+d: the original expands %d site(s) ours calls" % (n_d - n_o, k)
+
+
 HELPERS = (       # compiler-inserted runtime helpers: a flag or a frame property, never an inlining choice
     (r"security_check_cookie|security_cookie|__GSHandlerCheck",
      "a /GS cookie: /GS- or /GS, or a GS buffer one side lacks (a char array over 4 bytes; frame.md 2.1)"),
@@ -196,6 +237,7 @@ def main():
     pairs = NT.align(A, B)[0]
     co, io = calls(o)
     cd, idr = calls(d)
+    have = bodies(a.draft)
     if not a.draft.lower().endswith((".asm", ".cod", ".s", ".lst")):
         cd = obj_names(a.draft, NT.read_draft(a.draft, a.func)[1], d, cd)
     to, td = dict(co), dict(cd)
@@ -303,8 +345,7 @@ def main():
         hn = next((h for h in map(helper_note, ns + [label[t] for t in ts if t in label]) if h), None)
         if ts and ns:
             text = "%s = %s" % (" / ".join(ns), ", ".join(map(tname, ts)))
-            note = ("" if c_o == c_d else "draft %+d: ours expands %d site(s) the original calls" % (c_d - c_o, c_o - c_d)
-                    if c_d < c_o else "draft %+d: the original expands %d site(s) ours calls" % (c_d - c_o, c_d - c_o))
+            note = "" if c_o == c_d else fewer_note(c_o, c_d, ns, have)
             more = []
             if len(ns) > 1:
                 more.append("%d draft names at one address of the original, counted as one callee (identical functions "

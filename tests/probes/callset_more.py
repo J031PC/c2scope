@@ -80,3 +80,36 @@ def callset_decoration_tests():
 
 
 callset_decoration_tests()
+
+
+def callset_external_tests():
+    # a callee with fewer sites on one side: "expands" only when the draft's unit has its body (tests/data/callset/ext.cpp)
+    if X64 or ARCH or lacking("rules"):
+        return
+    d = tempfile.mkdtemp(prefix="csext_")
+    obj, asm = os.path.join(d, "ext.obj"), os.path.join(d, "ext.asm")
+    subprocess.run([sys.executable, os.path.join(HERE, "tools", "msvc.py"), "cl", "/nologo", "/c", "/O2", "/TP", "/GS-",
+                    "/FAsc", "/Fa" + asm, "/Fo" + obj, os.path.join(HERE, "tests", "data", "callset", "ext.cpp")],
+                   capture_output=True, cwd=HERE)
+    nt = os.path.join(HERE, "tools", "neartriage.py")
+    mine = os.path.join(d, "my.s")
+    subprocess.run([sys.executable, nt, "listing", obj, "--func", "?f@@", "-o", mine], capture_output=True, cwd=HERE)
+    text = open(mine).read() if os.path.exists(mine) else ""
+    o = text.replace("call _realloc", "call 0x500100").replace("call ?loc@@YAHH@Z", "call 0x500200")
+    o += "00000100 call 0x500100\n00000105 call 0x500200\n0000010a ret\n"       # one more site of each in the original
+    orig = os.path.join(d, "orig.s")
+    open(orig, "w").write(o)
+    got = []
+    for dr in (obj, asm, mine):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "callset.py"), orig, dr, "--func", "?f@@"],
+                           capture_output=True, text=True, cwd=HERE)
+        ln = {k: next((x for x in r.stdout.splitlines() if k in x and " = 0x" in x), "") for k in ("_realloc", "?loc@@")}
+        got.append(("merged or missing in the draft (the callee is external: no body to expand)" in ln["_realloc"],
+                    "expands" in ln["_realloc"], "draft -1: ours expands 1 site(s) the original calls" in ln["?loc@@"],
+                    "or they are merged / missing in the draft" in ln["?loc@@"]))
+    check("callset: a callee with fewer sites in the draft: external (no body in the draft's object or /FAsc listing) "
+          "is `merged or missing`, never `expands`; one with a body is `expands`; two bare listings say both",
+          got, [(True, False, True, False)] * 2 + [(False, True, True, True)])
+
+
+callset_external_tests()
