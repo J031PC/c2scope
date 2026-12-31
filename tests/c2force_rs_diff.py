@@ -877,6 +877,70 @@ def pair_stage_cases():
     return n, bad
 
 
+def flow_search_cases():
+    """derive_flow (its loop in search.rs) against derive_flow_py: compiles, scores, regions and the clock are
+    fakes, so both must try the same flips in the same order and keep the same ones."""
+    import hashlib, random
+    R = random.Random(41)
+    n = bad = 0
+    names = ("compile_one", "set_flow", "flow_sites", "flow_candidates", "flow_rank", "pscore", "order_log", "sched_regions")
+    saved = {k: getattr(C, k) for k in names}
+    old_ts, old_time = (C.tsweep.orig_instrs, C.tsweep.listing_instrs), C.time.time
+    h = lambda *x: int(hashlib.md5(repr(x).encode()).hexdigest()[:8], 16)  # noqa: E731
+    try:
+        C.tsweep.orig_instrs = lambda _p: []
+        C.tsweep.listing_instrs = lambda asm, _f: asm
+        for case in range(600):
+            seed, spread = R.randint(0, 10 ** 9), R.choice([2, 5, 30])
+            flow, calls, clock = [[]], [], [0.0, R.choice([0.4, 3.0, 11.0])]
+
+            def set_flow(lines, _root):
+                flow[0] = list(lines)
+
+            def compile_one(src, cl, keep, func, regs, more):
+                k = repr((flow[0], list(regs), list(more)))
+                calls.append((os.path.basename(keep), k))
+                return k, k, None
+
+            def tick():
+                clock[0] += clock[1]
+                return clock[0]
+            C.set_flow, C.compile_one, C.time.time = set_flow, compile_one, tick
+            C.pscore = lambda L, _o: (h(seed, L) % spread, h(seed, L, 1) % spread)
+            C.order_log = lambda lg: ({}, {k: [0] * (h(seed, "pk", lg, k) % 2 + 1) for k in range(2)})
+            C.sched_regions = lambda src, cl, keep, fname, lines=None: [(r + h(seed, "rg", flow[0]) % 2, {1: "mov", 2: "add", 3 + h(seed, "rx", flow[0]) % 2: "cmp"})
+                                                                         for r in range(3)]
+            sites = [(R.choice(["tailmerge", "codemotion"]), k) for k in range(R.randint(0, 5))]
+            C.flow_sites = lambda lg, fname: sites
+            cands = [(["%s L%d %s" % (R.choice(["tailmerge", "codemotion", "headmerge"]), R.randint(1, 9), R.choice(["on", "off"]))
+                       for _ in range(R.choice([1, 1, 2]))], "why%d" % k) for k in range(R.randint(0, 12))]
+            C.flow_candidates = lambda s_: cands
+            C.flow_rank = lambda cs, asm, fname, orig: [(c, w, None if h(seed, "d", c) % 4 == 0 else h(seed, "d", c) % 50) for c, w in cs]
+            ldirs = ["flowlog _f"] + ["tailmerge _f L%d off" % k for k in R.sample(range(1, 9), R.randint(0, 2))]
+            given = ["reg _f a esi", "slot _f _x$ -8"][:R.randint(0, 2)]
+            odirs = [("_f", r, [1, 2] if R.random() < 0.5 else C.Hold([2, 3])) for r in R.sample(range(3), R.randint(0, 2))]
+            cap, budget = R.choice([24, 3, 1, 0]), R.choice([None, None, 0, 5, 40])
+            res = []
+            for py in (True, False):
+                del calls[:]
+                clock[0], flow[0] = 0.0, []
+                said = []
+                out = (C.derive_flow_py if py else C.derive_flow)("s.c", [], "keep", "f", "_f", "o.s", list(ldirs), list(given), "root", cap=cap,
+                                                                  say=said.append, odirs=list(odirs), budget=budget)
+                res.append(repr((out[0], [(f, r, list(c), isinstance(c, C.Hold)) for f, r, c in out[1]], said, list(calls), flow[0])))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 2:
+                    print("DIFF derive_flow case %d\n  py %s\n  rs %s" % (case, res[0][:2500], res[1][:2500]))
+    finally:
+        for k, v in saved.items():
+            setattr(C, k, v)
+        C.tsweep.orig_instrs, C.tsweep.listing_instrs = old_ts
+        C.time.time = old_time
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -1009,6 +1073,8 @@ def main():
         mn, mbad = drop_worse_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = pair_stage_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = flow_search_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

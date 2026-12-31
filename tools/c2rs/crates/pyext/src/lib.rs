@@ -55,6 +55,19 @@ fn c2force_pair_stage(text: &str, call: Bound<'_, PyAny>) -> PyResult<String> {
     Ok(out.to_string())
 }
 
+/// c2force_flow_search(text, call) -> text: the loop of tools/c2force.py's derive_flow (crates/c2force search.rs flow_search); call as for
+/// c2force_drop_worse.
+#[pyfunction]
+fn c2force_flow_search(text: &str, call: Bound<'_, PyAny>) -> PyResult<String> {
+    let bad = |e: serde_json::Error| pyo3::exceptions::PyValueError::new_err(e.to_string());
+    let inp: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
+    let out = ::c2force::search::flow_search(&inp, &mut |what: &str, arg: serde_json::Value| {
+        let r: String = call.call1((what, arg.to_string()))?.extract()?;
+        serde_json::from_str(&r).map_err(bad)
+    })?;
+    Ok(out.to_string())
+}
+
 /// lev(a, b) -> int: x64metrics.lev over two sequences of str.
 #[pyfunction]
 fn lev(a: Vec<String>, b: Vec<String>) -> usize {
@@ -153,6 +166,7 @@ fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(c2force_minimize, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_drop_worse, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_pair_stage, m)?)?;
+    m.add_function(wrap_pyfunction!(c2force_flow_search, m)?)?;
     m.add_function(wrap_pyfunction!(lev, m)?)?;
     m.add_function(wrap_pyfunction!(opcodes, m)?)?;
     m.add_function(wrap_pyfunction!(icount_align, m)?)?;

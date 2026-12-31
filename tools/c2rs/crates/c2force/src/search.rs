@@ -599,3 +599,85 @@ pub fn pair_stage<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Va
     }
     Ok(json!({"added": added, "best": best_id, "tried": tried, "stop": stop, "pairs": pairs.len()}))
 }
+
+/// derive_flow's loop (c2force.py): the ranked candidate flips tried one at a time on top of the lines kept so far,
+/// kept when bdiff + rdiff drops, until the cap, the time budget or bdiff 0. `call` asks Python: trial ({lines, new} ->
+/// {sc: [bdiff, rdiff], moved: bool}: one forced compile; moved: the order chains' regions changed), remap ({lines,
+/// new} -> null | {sc, said: [line]}: the trial scored again with the chains renamed), keep ({lines}: the trial just
+/// made is the state now), elapsed (-> seconds), say.
+/// IN {cur: [line], ranked: [[[line], why, distance | null]], best: [bdiff, rdiff], cap, budget: seconds | null}
+/// -> {cur: [line]}
+pub fn flow_search<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    let strs = |v: &Value| -> Vec<String> { v.as_array().map(|a| a.iter().map(|x| x.as_str().unwrap_or("").to_string()).collect()).unwrap_or_default() };
+    let pair = |v: &Value| (v[0].as_i64().unwrap_or(0), v[1].as_i64().unwrap_or(0));
+    let mut cur = strs(&inp["cur"]);
+    let mut best = pair(&inp["best"]);
+    let cap = inp["cap"].as_u64().unwrap_or(0) as usize;
+    let budget = inp["budget"].as_f64().filter(|b| *b != 0.0);
+    let (mut tried, mut stop): (usize, Option<String>) = (0, None);
+    let mut left: Vec<(Vec<String>, Option<i64>)> = vec![];
+    macro_rules! elapsed {
+        () => { call("elapsed", Value::Null)?.as_f64().unwrap_or(0.0) };
+    }
+    for c in inp["ranked"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
+        let lines: Vec<String> = strs(&c[0]).into_iter().filter(|x| !cur.contains(x)).collect();
+        let (why, dist) = (c[1].as_str().unwrap_or(""), c[2].as_i64());
+        if lines.is_empty() {
+            continue;
+        }
+        if stop.is_none() && tried >= cap {
+            stop = Some(format!("the cap of {} compiles", cap));
+        }
+        if stop.is_none() {
+            if let Some(b) = budget {
+                if elapsed!() > b {
+                    stop = Some(format!("the time budget of {} s ({} s used)", b as i64, elapsed!() as i64));
+                }
+            }
+        }
+        if stop.is_some() {
+            left.push((lines, dist));
+            continue;
+        }
+        tried += 1;
+        let all: Vec<String> = cur.iter().chain(lines.iter()).cloned().collect();
+        let r = call("trial", json!({"lines": all, "new": lines}))?;
+        let mut sc = pair(&r["sc"]);
+        let at = dist.map_or(String::new(), |d| format!(", {} from a difference", d));
+        let mut said: Vec<String> = vec![];
+        if r["moved"].as_bool().unwrap_or(false) {
+            let m = call("remap", json!({"lines": all, "new": lines}))?;
+            said = strs(&m["said"]);
+            if !m["sc"].is_null() {
+                let sc2 = pair(&m["sc"]);
+                call("say", json!(format!("#   ({} moves the order regions: scored again with the chains renamed: bdiff {} rdiff {} -> {} {})", lines.join("; "), sc.0, sc.1, sc2.0, sc2.1)))?;
+                sc = sc2;
+            }
+        }
+        if sc.0 + sc.1 < best.0 + best.1 {
+            call("say", json!(format!("#   {}   ({}{}: bdiff {} rdiff {} -> {} {}, kept)", lines.join("; "), why, at, best.0, best.1, sc.0, sc.1)))?;
+            for x in &said {
+                call("say", json!(x))?;
+            }
+            call("keep", json!({"lines": all}))?;
+            cur = all;
+            best = sc;
+            if best.0 == 0 {
+                stop = Some("bdiff 0".to_string());
+            }
+        } else {
+            call("say", json!(format!("#   tried {} ({}{}): bdiff {} rdiff {}, not kept", lines.join("; "), why, at, sc.0, sc.1)))?;
+        }
+    }
+    if !left.is_empty() {
+        let show = |ln: &Vec<String>| ln.iter().map(|x| {
+            let w: Vec<&str> = x.split_whitespace().collect();
+            w.iter().take(1).chain(w.iter().skip(2)).cloned().collect::<Vec<_>>().join(" ")
+        }).collect::<Vec<_>>().join(" + ");
+        let used = elapsed!() as i64;
+        call("say", json!(format!("# flow: {} candidate(s) not tried (stopped at {}; {} tried, {} s), nearest first: {}{}", left.len(), stop.clone().unwrap_or_default(), tried, used,
+            left.iter().take(8).map(|(ln, d)| format!("{} ({})", show(ln), d.map_or("?".to_string(), |d| format!("{} from a difference", d)))).collect::<Vec<_>>().join("; "),
+            if left.len() > 8 { "; ..." } else { "" })))?;
+    }
+    Ok(json!({"cur": cur}))
+}

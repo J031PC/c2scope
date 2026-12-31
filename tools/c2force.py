@@ -4421,6 +4421,82 @@ def remap_orders_py(odirs, before, after, say=print):
 
 def derive_flow(src, cl, keep, func, fname, asm_vs, ldirs, given, keep_root, cap=24, say=print, odirs=(),
                 budget=None):
+    """derive_flow_py's search with its loop in search.rs (flow_search): which flip is tried next, when to stop and
+    what is kept; the compiles, their scores and the renaming of the order chains are asked back here."""
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force_flow_search") or os.environ.get("C2SCOPE_PY"):
+        return derive_flow_py(src, cl, keep, func, fname, asm_vs, ldirs, given, keep_root, cap, say, odirs, budget)
+    t0 = time.time()
+    orig = tsweep.orig_instrs(asm_vs)
+    cur = [x for x in ldirs if not x.startswith("flowlog ")]
+    st = {"odirs": list(odirs), "before": None}
+    regs = [tuple(x.split()[1:4]) for x in given if x.startswith("reg ")]
+    rest = [x for x in given if not x.startswith("reg ")]
+    set_flow(cur + ["flowlog %s" % fname], keep_root)
+    log, asm, _ = compile_one(src, cl, os.path.join(keep, "log"), func, regs, rest + order_lines(st["odirs"]) +
+                              ["flowlog %s" % fname])
+    sites = flow_sites(log, fname)
+    have = {(x.split()[0], x.split()[2]) for x in cur}
+    cands = [(c, w) for c, w in flow_candidates(sites) if (c[0].split()[0], c[0].split()[1]) not in have]
+    ranked = flow_rank(cands, asm, fname, orig)
+    say("# flow sites c2 met in %s: %d (%s); %d candidate flip(s), nearest the differing code first; at most %d "
+        "compile(s)%s" % (fname, len(sites), ", ".join("%d %s" % (n, k) for k, n in sorted(collections.Counter(
+            x[0] for x in sites).items())) or "none", len(cands), cap, ", %d s" % budget if budget else ""))
+    n = [0]
+
+    def score(lines, od, sub=None):
+        n[0] += 1
+        set_flow(lines, keep_root)
+        lg, asm_, _ = compile_one(src, cl, os.path.join(keep, sub or "t%d" % n[0]), func, regs, rest + order_lines(od))
+        return pscore(tsweep.listing_instrs(asm_, fname), orig), lg
+
+    def regions(lines, sub):
+        set_flow(lines, keep_root)
+        return sched_regions(src, cl, os.path.join(keep, sub), fname, lines=given)
+
+    def picks_of(lg):
+        return {k: len(v) for k, v in order_log(lg)[1].items()}
+    best = pscore(tsweep.listing_instrs(asm, fname), orig)
+    st["blog"] = log
+    say("#   with the given lines: bdiff %d rdiff %d" % best)
+
+    def call(q, arg):
+        arg = json.loads(arg)
+        if q == "trial":
+            sc, lg = score(arg["lines"], st["odirs"])
+            st["trial"] = (lg, st["odirs"])
+            return json.dumps({"sc": list(sc), "moved": bool(st["odirs"] and picks_of(lg) != picks_of(st["blog"]))})
+        if q == "remap":
+            lines, cur_ = arg["lines"], arg["lines"][:len(arg["lines"]) - len(arg["new"])]
+            if st["before"] is None:
+                st["before"] = regions(cur_, "rb%d" % n[0])
+            said = []
+            od2, gone = remap_orders(st["odirs"], st["before"], regions(lines, "ra%d" % n[0]), say=said.append)
+            sc2 = None
+            if od2 != st["odirs"] or gone:
+                sc2, lg2 = score(lines, od2, "t%dr" % n[0])
+                st["trial"] = (lg2, od2)
+            else:
+                st["trial"] = (st["trial"][0], od2)
+            return json.dumps({"sc": None if sc2 is None else list(sc2), "said": said})
+        if q == "keep":
+            st["before"] = None
+            st["blog"], st["odirs"] = st["trial"]
+            return "null"
+        if q == "elapsed":
+            return json.dumps(time.time() - t0)
+        say(arg)
+        return "null"
+    r = json.loads(m.c2force_flow_search(json.dumps({
+        "cur": cur, "best": list(best), "cap": cap, "budget": budget or None,
+        "ranked": [[["%s %s %s %s" % (x.split()[0], fname, x.split()[1], x.split()[2]) for x in c], why, dist]
+                   for c, why, dist in ranked]}), call))
+    set_flow(r["cur"], keep_root)
+    return r["cur"], st["odirs"]
+
+
+def derive_flow_py(src, cl, keep, func, fname, asm_vs, ldirs, given, keep_root, cap=24, say=print, odirs=(),
+                   budget=None):
     """Flow lines that bring the forced code closer to the original: one compile with `flowlog FUNC` lists every site
     c2 met (and its own choice) and scores the lines given; the candidate flips (flow_candidates) are ranked by their
     distance from the code that differs (flow_rank) and tried one at a time on top of the lines kept so far, one forced
