@@ -886,15 +886,23 @@ def classify(A, B):
                 for S, lone, who, other in ((A, lone_a, "the original", "the draft"), (B, lone_b, "the draft", "the original")):
                     for k in lone:
                         nx = [S[q] for q in range(k + 1, min(k + 6, len(S)))]
-                        if S[k].mn == "mov" and reg0(S[k], "c"):
-                            for x in nx:
+                        if S[k].mn == "mov" and reg0(S[k], "c") and len(S[k].ops) == 2 and S[k].ops[1].kind == "r":
+                            # only pushes between it and a DIRECT call (a virtual call's ecx is a register choice), and
+                            # the other side calls as often without it (not a loop one side unrolled)
+                            O_ = B if S is A else A
+                            for q, x in enumerate(nx):
                                 if x.mn == "call":
-                                    det["count"].append(
-                                        "only %s loads ecx right before a call: there the callee is a member function "
-                                        "(thiscall, also one that never reads `this`); %s declares it without `this`. "
-                                        "A declaration fix (it changes the callee's symbol)" % (who, other))
+                                    if x.ops and x.ops[0].kind == "t" and sum(y.mn == "call" for y in S) == sum(
+                                            y.mn == "call" for y in O_):
+                                        det["count"].append(
+                                            "only %s loads ecx (`mov ecx, %s`) right before the direct call%s: there the "
+                                            "callee is a member function (thiscall, also one that never reads `this`); "
+                                            "%s declares it without `this`. Check the callee; a declaration fix (it "
+                                            "changes the callee's symbol)" % (
+                                                who, S[k].ops[1].text, " at 0x%x" % S[k + 1 + q].va if S[k + 1 + q].va else "",
+                                                other))
                                     break
-                                if x.mn not in ("push", "mov", "lea") or reg0(x, "c"):
+                                if x.mn != "push":
                                     break
                         if S[k].mn == "xor" and len(S[k].ops) == 2 and reg0(S[k], "d") and S[k].ops[1].kind == "r" and \
                                 fam(S[k].ops[1].reg) == "d" and any(x.mn == "or" and len(x.ops) == 2 and x.ops[1].kind == "r"

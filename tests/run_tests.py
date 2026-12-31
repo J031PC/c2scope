@@ -6330,7 +6330,7 @@ def neartriage_hint_tests():
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "orig.s"),
                         os.path.join(D, "draft.s")], capture_output=True, text=True, cwd=HERE)
     check("neartriage count: `mov ecx, X` before a call on one side = a thiscall callee; `xor edx, edx` + `or eax, edx` "
-          "after a mask = a 64-bit field", ("only the original loads ecx right before a call" in r.stdout,
+          "after a mask = a 64-bit field", ("only the original loads ecx (`mov ecx, esi`) right before the direct call at 0x1015" in r.stdout,
                                             "a test of a 64-bit value" in r.stdout), (True, True))
 
 
