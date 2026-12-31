@@ -1,0 +1,3 @@
+6e6df0 ?Normalize3@@YAXPAM@Z
+6e7000 _fastOne
+6e8000 Vec::getLen

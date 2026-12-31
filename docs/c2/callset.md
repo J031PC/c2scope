@@ -49,8 +49,10 @@ direct call; only calls through a register are "indirect".
 `0x`, then the name; `ADDR=NAME` and `ADDR,NAME` are read too; blank lines and `#` / `;` comments are skipped; two
 rows may give one address two names). Rows for addresses the original does not call are skipped, so a project can
 pass its whole table. An address it names is printed as `0xADDR [NAME]`, and paired with the draft callee of exactly
-that name (leading underscores apart), or the only one that contains it; no such draft callee: the row stays
-unpaired, with its name. `--names` pairs win over the file, and both win over the alignment.
+that name (leading underscores apart), or the one that is the same name under another decoration (`Normalize3`,
+`_Normalize3`, `_Normalize3@4`, `@Normalize3@4` and `?Normalize3@@YAXPAM@Z` are one name; `Box::get` and
+`?get@Box@@QAEHXZ` too: an extern "C" function whose address is known from a comment needs only its row), or the
+only one that contains it; no such draft callee: the row stays unpaired, with its name. `--names` pairs win over the file, and both win over the alignment.
 
 `--sequence` adds the two ordered call lists aligned with each other (difflib; direct calls by callee, calls through
 a register by form): `-` a call only the original makes there, `+` one only the draft makes, each with its address

@@ -53,3 +53,27 @@ def callset_more_tests():
 
 
 callset_more_tests()
+
+
+def callset_decoration_tests():
+    # a names-file row pairs an original address with a draft name of any decoration (deco_*.s, written by hand)
+    D = os.path.join(HERE, "tests", "data", "callset")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "callset.py"), os.path.join(D, "deco_orig.s"),
+                        os.path.join(D, "deco_draft.s"), "--names-file", os.path.join(D, "deco_names.txt")],
+                       capture_output=True, text=True, cwd=HERE)
+    out = r.stdout
+    check("callset --names-file: a row's name and the draft's name may be decorated differently: a C++ name against "
+          "an extern \"C\" `_name`, `_name` against a __fastcall `@name@8`, `Class::method` against its decorated name",
+          (bool(re.search(r"_Normalize3 = 0x6e6df0 \[\?Normalize3@@YAXPAM@Z\]\s+1\s+1\s+paired by the names file", out)),
+           bool(re.search(r"@fastOne@8 = 0x6e7000 \[_fastOne\]\s+1\s+1\s+paired by the names file", out)),
+           bool(re.search(r"\?getLen@Vec@@QBEMXZ = 0x6e8000 \[Vec::getLen\]\s+1\s+1\s+paired by the names file", out)),
+           "the call sets are equal" in out), (True, True, True, True))
+    sys.path.insert(0, os.path.join(HERE, "tools"))
+    import callset as CSX
+    check("callset.bare: decorations removed",
+          [CSX.bare(x) for x in ("_Normalize3", "_Normalize3@4", "@Normalize3@4", "?Normalize3@@YAXPAM@Z", "Normalize3",
+                                 "?get@Box@@QAEHXZ", "Box::get", "__imp__Sleep@4")],
+          ["Normalize3"] * 5 + ["Box::get", "Box::get", "Sleep"])
+
+
+callset_decoration_tests()

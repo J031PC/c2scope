@@ -95,6 +95,22 @@ def addr_of(t):
     return int(m.group(1), 16) if m else None
 
 
+def bare(name):
+    """A name without its decoration, to pair a names-file row with a draft callee of any decoration: `_Normalize3`,
+    `_Normalize3@4`, `@Normalize3@4`, `?Normalize3@@YAXPAM@Z` and `Normalize3` are `Normalize3`; a member
+    `?get@Box@@QAEHXZ` and `Box::get` are `Box::get`."""
+    n = name.strip()
+    m = re.match(r"\?([A-Za-z_]\w*)((?:@[A-Za-z_]\w*)*)@@", n)
+    if m:
+        return "::".join([q for q in reversed(m.group(2).split("@")) if q] + [m.group(1)])
+    n = re.sub(r"\(.*$", "", n)                         # an undecorated prototype's parameter list
+    n = re.sub(r"^__imp_", "", n)
+    m = re.fullmatch(r"[_@]?([A-Za-z_]\w*?)(?:@\d+)?", n)
+    if m:
+        return m.group(1).lstrip("_") or m.group(1)
+    return n.split()[-1] if n else n
+
+
 def read_names_file(path):
     """{address: [names]} of `ADDR NAME` rows (hex address with or without 0x, the rest of the line is the name;
     blank lines and `#` / `;` comments skipped; `ADDR=NAME` and `ADDR,NAME` rows are read too)."""
@@ -228,7 +244,8 @@ def main():
         label[t] = nms[0]
         for nm_ in nms:
             exact = [n for n in nd if n == nm_ or n.lstrip("_") == nm_.lstrip("_")]
-            cands = exact or ([n for n in nd if nm_ in n] if len(nm_) >= 4 else [])
+            cands = exact or [n for n in nd if bare(n) == bare(nm_)] or \
+                ([n for n in nd if nm_ in n] if len(nm_) >= 4 else [])
             if len(cands) == 1:
                 given.append((t, cands[0], "the names file"))
     cmdline = []
