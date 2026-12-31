@@ -8017,6 +8017,23 @@ def frame_shape(build, fr=None):
             os.environ.pop("C2_BUILD", None)
         else:
             os.environ["C2_BUILD"] = old
+    m = sys.modules.get("c2scope_py")
+    if m is not None and hasattr(m, "c2force") and not os.environ.get("C2SCOPE_PY"):
+        try:                                # the checks below in Rust (lib.rs, frame_shape)
+            hx = lambda x: int(x, 16) if isinstance(x, str) else x      # noqa: E731
+            if isinstance(fr, dict):
+                oo = fr.get("onoff") or {}
+                vas = [hx(a_) for a_, _r in fr["points"]] + [hx(fr["fix"])] + \
+                    ([hx(oo["join"][0]), hx(oo["entry"]), hx(oo["undo"][0])] if oo else [])
+            else:
+                vas = [hx(x) for x in fr]
+            at = {}
+            for va in vas:
+                r = c2trace.containing(im, va) if rows else None
+                at[str(va)] = dict(va=r["va"], symbol=r["symbol"], flags=r.get("flags")) if r else None
+            return json.loads(m.c2force("frameshape", json.dumps(dict(path=path, fr=fr, rows=rows, at=at, f17=FRAME17))))
+        except (TypeError, ValueError, KeyError, IndexError):
+            pass
     pe = pefile.PE(path, fast_load=True)
     base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)

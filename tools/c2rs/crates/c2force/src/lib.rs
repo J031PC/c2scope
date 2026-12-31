@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "frameshape" => frame_shape(&inp).map(|v| v.to_string()),
         "shrinkshape" => shrink_shape(&inp).map(|v| v.to_string()),
         "cstext" => cs_text_cmd(&inp).map(|v| v.to_string()),
         "hookchk64" => hookchk64(&inp).map(|v| v.to_string()),
@@ -408,7 +409,7 @@ fn hookchk(path: &str, at: u64) -> Result<serde_json::Value, String> {
 }
 
 fn decode32(img: &[u8], base: u64, lo: u64, hi: u64) -> Vec<iced_x86::Instruction> {
-    use iced_x86::{Decoder, DecoderOptions};
+    use iced_x86::{Decoder, DecoderOptions, Mnemonic, OpKind, Register};
     let (a, b) = (lo.saturating_sub(base) as usize, (hi.saturating_sub(base) as usize).min(img.len()));
     let mut out = vec![];
     if lo < base || a >= b {
@@ -416,9 +417,20 @@ fn decode32(img: &[u8], base: u64, lo: u64, hi: u64) -> Vec<iced_x86::Instructio
     }
     let mut dec = Decoder::with_ip(32, &img[a..b], lo, DecoderOptions::NONE);
     while dec.can_decode() {
-        let i = dec.decode();
+        let (pos, ip) = (dec.position(), dec.ip());
+        let mut i = dec.decode();
         if i.is_invalid() {
-            break;
+            // capstone decodes a move to cs, which the processor refuses
+            let mut lax = Decoder::with_ip(32, &img[a + pos..b], ip, DecoderOptions::NO_INVALID_CHECK);
+            let j = lax.decode();
+            if j.is_invalid() || j.mnemonic() != Mnemonic::Mov || j.op0_kind() != OpKind::Register || j.op0_register() != Register::CS {
+                break;
+            }
+            if dec.set_position(pos + j.len()).is_err() {
+                break;
+            }
+            dec.set_ip(ip + j.len() as u64);
+            i = j;
         }
         out.push(i);
     }
@@ -701,5 +713,231 @@ fn shrink_shape(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     let w = d.code(wrap, 0xc0);
     need(&mut probs, "shrinkwrap_locs", locs, w.contains(&format!("or dword ptr [ebx + 0x{:x}], eax", used)),
         format!("in a MscShrinkWrap that gathers the registers it places at TLS+0x{:x}", used));
+    Ok(serde_json::json!(probs))
+}
+
+enum Want {
+    S(String),
+    R(regex::Regex),
+}
+
+fn full(re: &str) -> regex::Regex {
+    regex::Regex::new(&format!("^(?:{})$", re)).unwrap()
+}
+
+impl Dll {
+    fn fwd(&mut self, va: u64, n: usize) -> Vec<String> {
+        let mut v = self.code(va, 16 * n as u64);
+        v.truncate(n);
+        v
+    }
+    /// True when the instructions ending at va are `want` (last first): every decode backwards is tried.
+    fn before(&mut self, va: u64, want: &[Want]) -> bool {
+        let Some(w) = want.first() else { return true };
+        for b in 1..16u64 {
+            let ins = decode32(&self.img, self.base, va.saturating_sub(b), va);
+            let Some(i) = ins.first() else { continue };
+            if i.len() as u64 != b {
+                continue;
+            }
+            let t = self.fmt.text(i);
+            let ok = match w { Want::S(x) => *x == t, Want::R(r) => r.is_match(&t) };
+            if ok && self.before(va - b, &want[1..]) {
+                return true;
+            }
+        }
+        false
+    }
+    fn sweep(&mut self, lo: u64, hi: u64) -> (Vec<u64>, Vec<String>) {
+        let ins = decode32(&self.img, self.base, lo, hi);
+        (ins.iter().map(|i| i.ip()).collect(), ins.iter().map(|i| self.fmt.text(i)).collect())
+    }
+}
+
+/// frame_shape (c2force.py): the frame points of a build's table (14.00 / 15.00: an object; 17.00 x86: a list).
+/// IN {path, fr, rows: the index has rows, at: {"<va>": {va, symbol, flags} | null}, f17: FRAME17}
+fn frame_shape(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use serde_json::Value;
+    let mut d = Dll::open(inp["path"].as_str().unwrap_or(""))?;
+    let rows = inp["rows"].as_bool().unwrap_or(false);
+    let fr = &inp["fr"];
+    let h = |x: &Value| -> Result<u64, String> {
+        match x {
+            Value::String(t) => u64::from_str_radix(t, 16).map_err(|e| format!("{}: {}", t, e)),
+            v => v.as_u64().ok_or("not a number".to_string()),
+        }
+    };
+    let st = |x: &Value| x.as_str().unwrap_or("").to_string();
+    let mut probs: Vec<String> = vec![];
+    fn wher(d: &mut Dll, probs: &mut Vec<String>, inp: &serde_json::Value, rows: bool, nm: &str, va: u64, name: &str, entry: bool) {
+        let r = &inp["at"][va.to_string()];
+        let has = r.is_object();
+        if has && (r["flags"].is_null() || r["flags"] == "function" || r["flags"] == "") && !r["symbol"].as_str().unwrap_or("").contains(name) {
+            probs.push(format!("{}: {:x} is in {}, not {}", nm, va, r["symbol"].as_str().unwrap_or(""), name));
+        } else if has && entry && r["va"].as_u64() != Some(va) {
+            probs.push(format!("{}: {:x} is not {}'s entry ({:x})", nm, va, name, r["va"].as_u64().unwrap_or(0)));
+        } else if entry {
+            let f = d.fwd(va, 1);
+            if (rows && !has) || f.first().map_or(false, |x| x == "int3" || x == "nop") || !d.before(va, &[Want::R(full(r"(ret|jmp|int3|nop)\b.*"))]) {
+                probs.push(format!("{}: {:x} is not a function entry ({})", nm, va, if rows && !has { "the index has no function there" } else { "no return, jump or padding before it" }));
+            }
+        }
+    }
+    fn need(probs: &mut Vec<String>, nm: &str, va: u64, cond: bool, what: String) {
+        if !cond {
+            probs.push(format!("{}: {:x} is not {}", nm, va, what));
+        }
+    }
+    let s = |x: &str| Want::S(x.to_string());
+    if fr.is_object() {
+        let l: Vec<u64> = fr["layout"].as_array().ok_or("no layout")?.iter().map(h).collect::<Result<_, _>>()?;
+        if l.len() < 10 {
+            return Err("a short layout".to_string());
+        }
+        let pts: Vec<(u64, String)> = fr["points"].as_array().ok_or("no points")?.iter().map(|p| Ok((h(&p[0])?, st(&p[1])))).collect::<Result<_, String>>()?;
+        if pts.len() != 5 {
+            return Err("not five points".to_string());
+        }
+        let ((p3, r3), (p4, r4), (p5, r5), (p6, r6), (p7, r7)) = (pts[0].clone(), pts[1].clone(), pts[2].clone(), pts[3].clone(), pts[4].clone());
+        let fix = h(&fr["fix"])?;
+        let oo = &fr["onoff"];
+        let has_oo = oo.as_object().map_or(false, |o| !o.is_empty());
+        let join = if has_oo { Some(h(&oo["join"][0])?) } else { None };
+        wher(&mut d, &mut probs, inp, rows, "frame_3", p3, "Lower@", false);
+        let f3 = d.fwd(p3, 12);
+        let c = d.before(p3, &[Want::S(format!("mov dword ptr [{} + 0x{:x}], 8", r3, l[0]))]) &&
+            f3.first().map_or(false, |t| full(&format!(r"mov \w+, dword ptr \[\w+ \+ 0x{:x}\]", l[6])).is_match(t));
+        need(&mut probs, "frame_3", p3, c, format!("Lower's join after its padded node's `mov [{}+0x{:x}], 8` (then a node read, +0x{:x})", r3, l[0], l[6]));
+        wher(&mut d, &mut probs, inp, rows, "frame_4", p4, "StkSetStackAlignment", false);
+        let c = d.before(p4, &[Want::S(format!("mov dword ptr [{} + 0x{:x}], edi", r4, l[0])), Want::S(format!("jmp 0x{:x}", p4)),
+                                Want::S(format!("mov edi, dword ptr [{} + 0x{:x}]", r4, l[0]))]) &&
+            d.fwd(p4, 12).first().map_or(false, |t| t.starts_with(&format!("test dword ptr [{} + 0x{:x}], ", r4, l[4])));
+        need(&mut probs, "frame_4", p4, c, format!("StkSetStackAlignment's join after it stored the alignment (`mov [{}+0x{:x}], edi`; the padded path's `mov edi, [{}+0x{:x}]; jmp`), then the flags test", r4, l[0], r4, l[0]));
+        wher(&mut d, &mut probs, inp, rows, "frame_5", p5, "MdmInsertEntryExit", false);
+        let f5 = d.fwd(p5, 12);
+        let c = f5.len() > 1 && f5[0].starts_with(&format!("test byte ptr [{} + 0x{:x}], ", r5, l[2])) && f5[1].starts_with("jne ") &&
+            f5.contains(&format!("test dword ptr [eax + 0x{:x}], 0x{:x}", l[7], l[8])) && f5.contains(&format!("call 0x{:x}", fix)) &&
+            join.map_or(true, |j| f5[1] == format!("jne 0x{:x}", j));
+        need(&mut probs, "frame_5", p5, c, format!("MdmInsertEntryExit's run-time-aligned test (`test byte [{}+0x{:x}]; jne` past the padded node's call 0x{:x})", r5, l[2], fix));
+        wher(&mut d, &mut probs, inp, rows, "frame_6", p6, "MdmFixFrameAlignment", false);
+        wher(&mut d, &mut probs, inp, rows, "frame fix", fix, "MdmFixFrameAlignment", true);
+        let f6 = d.fwd(p6, 12);
+        let pre6 = d.sweep(fix, p6).1;
+        let data = st(&fr["data"]);
+        let dv = u64::from_str_radix(data.get(1..).unwrap_or(""), 16).map_err(|e| e.to_string())?;
+        let c = d.before(p6, &[Want::S(format!("mov eax, dword ptr [eax + 0x{:x}]", l[6])), Want::S(format!("mov eax, dword ptr [{}]", r6))]) &&
+            f6.len() > 2 && (f6[0].starts_with("cmp eax, ") || f6[0].starts_with("test eax, eax")) &&
+            f6[2] == format!("test dword ptr [eax + 0x{:x}], 0x{:x}", l[7], l[9]) &&
+            pre6.iter().any(|t| t.contains(&format!("[0x{:x}]", dv))) &&
+            pre6.iter().any(|t| t.starts_with(&format!("test dword ptr [{} + 0x{:x}], 0x{:x}", r6, l[4], l[5])));
+        need(&mut probs, "frame_6", p6, c, format!("MdmFixFrameAlignment's relies test (node from `[{}]`, then `test [eax+0x{:x}], 0x{:x}`; the 8-byte-data global {} and the has-a-call bit read before it)", r6, l[7], l[9], data));
+        wher(&mut d, &mut probs, inp, rows, "frame_7", p7, "MdmDetermineDoubleAlignAndFpo", false);
+        let f7 = d.fwd(p7, 40);
+        let dd = fr["dda"].as_str().unwrap_or("").to_string();
+        let slot_re = full(r"([se])(-?)([0-9a-f]+)");
+        let mut slots: Vec<String> = vec![];
+        if !dd.is_empty() {
+            for t in dd.split('|').next().unwrap_or("").split(',') {
+                if let Some(m) = slot_re.captures(t) {
+                    let n = u64::from_str_radix(&m[3], 16).map_err(|e| e.to_string())?;
+                    slots.push(format!("dword ptr [{} {} {}]", if &m[1] == "s" { "esp" } else { "ebp" }, if m[2].is_empty() { "+" } else { &m[2] },
+                        if n < 10 { n.to_string() } else { format!("0x{:x}", n) }));
+                }
+            }
+        }
+        let g: Vec<&str> = if dd.is_empty() { vec![] } else { dd.split('|').skip(1).collect() };
+        let hexes = regex::Regex::new(r"[0-9a-f]+").unwrap();
+        let mut gok = true;
+        for x in &g {
+            for y in hexes.find_iter(x) {
+                let v = u128::from_str_radix(y.as_str(), 16).map_err(|e| e.to_string())?;
+                gok &= f7.iter().any(|t| t.contains(&format!("0x{:x}", v)));
+            }
+        }
+        let c = f7.first().map_or(false, |t| full(&format!(r"mov \w+, dword ptr \[{} \+ 0x{:x}\]", regex::escape(&r7), l[6])).is_match(t)) &&
+            f7.iter().skip(1).take(4).any(|t| t.contains(&format!("+ 0x{:x}]", l[7]))) && f7.iter().skip(1).take(5).any(|t| t.ends_with(&format!(", 0x{:x}", l[8]))) &&
+            slots.iter().all(|x| f7.iter().any(|t| t.contains(x))) && gok;
+        need(&mut probs, "frame_7", p7, c, format!("MdmDetermineDoubleAlignAndFpo's node read before the weighing (`mov ..., [{}+0x{:x}]`, its padded test, then the score slots {} and the globals {})", r7, l[6], slots.join(", "), g.join("|")));
+        if has_oo {
+            let ent = h(&oo["entry"])?;
+            let join = join.unwrap();
+            wher(&mut d, &mut probs, inp, rows, "frame_8", ent, "MdmDetermineDoubleAlignAndFpo", true);
+            let body = d.sweep(ent, p7).1;
+            let gates: Vec<String> = oo["gates"].as_array().map(|a| a.iter().map(st).collect()).unwrap_or_default();
+            let mut gates_ok = true;
+            for x in &gates {
+                let v = u64::from_str_radix(x.trim_start_matches('!'), 16).map_err(|e| e.to_string())?;
+                gates_ok &= body.iter().any(|t| t.contains(&format!("[0x{:x}]", v)));
+            }
+            let (aflags, oy, lalign, abit) = (h(&oo["aflags"])?, h(&oo["oy"])?, h(&oo["lalign"])?, h(&oo["abit"])?);
+            let ok8 = d.sweep(ent, p7 + 16).0.contains(&p7) &&
+                body.iter().take(12).any(|t| full(r"mov (\w+), dword ptr \[e[sb]p \+ (?:0x)?[0-9a-f]+\]").is_match(t)) &&
+                body.iter().take(14).any(|t| full(&format!(r"and dword ptr \[\w+ \+ 0x{:x}\], 0xffffffbf", l[4])).is_match(t)) &&
+                body.iter().take(14).any(|t| full(&format!(r"and dword ptr \[\w+ \+ 0x{:x}\], 0x[0-9a-f]+", aflags)).is_match(t)) &&
+                body.iter().any(|t| t.contains(&format!("[0x{:x}]", oy))) && gates_ok &&
+                body.iter().any(|t| t.starts_with("test ") && t.ends_with(&format!(", 0x{:x}", lalign)));
+            need(&mut probs, "frame_8", ent, ok8, format!("MdmDetermineDoubleAlignAndFpo's entry (the FUNC read from the stack, the FPO bit and the +0x{} word cleared, the /Oy global {}, the gates {} and the over-aligned-locals test 0x{} before point 7)",
+                st(&oo["aflags"]), st(&oo["oy"]), gates.join(","), st(&oo["lalign"])));
+            let fa = d.sweep(p7, p7 + 0x140).1;
+            let c = fa.iter().any(|t| full(&format!(r"or \w+, 0x{:x}", abit | 0x100)).is_match(t)) &&
+                fa.iter().any(|t| t.contains(&format!("+ 0x{:x}], ", aflags)) && t.starts_with("mov dword ptr"));
+            need(&mut probs, "frame_8", ent, c, format!("followed by the aligned path (`or ..., 0x{:x}` stored to +0x{})", abit | 0x100, st(&oo["aflags"])));
+            wher(&mut d, &mut probs, inp, rows, "frame_9", join, "MdmInsertEntryExit", false);
+            let jr = st(&oo["join"][1]);
+            let c = d.before(join, &[Want::S(format!("call 0x{:x}", fix))]) && d.fwd(join, 12).first().map_or(false, |t| t.ends_with(&format!("dword ptr [{}]", jr)));
+            need(&mut probs, "frame_9", join, c, format!("the join after MdmInsertEntryExit's `call 0x{:x}` (then a read of [{}])", fix, jr));
+            let (un, rs, rn) = (h(&oo["undo"][0])?, st(&oo["undo"][1]), st(&oo["undo"][2]));
+            wher(&mut d, &mut probs, inp, rows, "frame_10", un, "MdmInsertEntryExit", false);
+            let fu = d.fwd(un, 8);
+            let c = fu.first().map_or(false, |t| *t == format!("test dword ptr [{} + 0x{:x}], 0x{:x}", rn, l[7], l[9] >> 1)) &&
+                d.before(un, &[Want::R(full(r"je 0x[0-9a-f]+")), Want::R(full(&format!(r"cmp {}, \w+", rn))), Want::S(format!("mov {}, dword ptr [{} + 0x{:x}]", rn, rs, l[6]))]) &&
+                fu.contains(&format!("and byte ptr [{} + 0x{:x}], 0x{:x}", r5, l[2], 0xff ^ l[3])) && un < p5 && p5 - un < 0x400;
+            need(&mut probs, "frame_10", un, c, format!("MdmInsertEntryExit's hint test before it takes a frameless function's alignment away (`mov {}, [{}+0x{:x}]; cmp; je; test [{}+0x{:x}], 0x{:x}`, then `and byte [{}+0x{:x}]`)",
+                rn, rs, l[6], rn, l[7], l[9] >> 1, r5, l[2]));
+        }
+        return Ok(serde_json::json!(probs));
+    }
+    let f = |k: &str| inp["f17"][k].as_u64().ok_or(format!("no {}", k));
+    let (f_align, f_rt, f_hintw, f_node, f_nflags, f_padded, f_relies) = (f("align")?, f("rt")?, f("hintw")?, f("node")?, f("nflags")?, f("padded")?, f("relies")?);
+    let v: Vec<u64> = fr.as_array().ok_or("no frame table")?.iter().map(h).collect::<Result<_, _>>()?;
+    if v.len() < 7 {
+        return Err("a short frame table".to_string());
+    }
+    let (ent, p2, hint) = (v[0], v[1], v[2]);
+    wher(&mut d, &mut probs, inp, rows, "frame_1", ent, "MdmDetermineDoubleAlignAndFpo", true);
+    let f1 = d.fwd(ent, 30);
+    let c = f1.iter().take(12).any(|t| t == "mov esi, ecx") && f1.iter().take(12).any(|t| *t == format!("and dword ptr [edi + 0x{:x}], 0", v[6])) &&
+        f1.iter().take(14).any(|t| t.starts_with(&format!("and dword ptr [esi + 0x{:x}], ", f_hintw))) && f1.iter().any(|t| t.contains(&format!("[edi + 0x{:x}]", v[3])));
+    need(&mut probs, "frame_1", ent, c, format!("MdmDetermineDoubleAlignAndFpo's entry (FUNC in ecx, the TLS word +0x{:x} cleared, the hint word +0x{:x} cleared, the /Oy word +0x{:x} read)", v[6], f_hintw, v[3]));
+    wher(&mut d, &mut probs, inp, rows, "frame_2", p2, "MdmDetermineDoubleAlignAndFpo", false);
+    let f2 = d.fwd(p2, 10);
+    let c = f2.first().map_or(false, |t| *t == format!("test ebx, 0x{:x}", hint)) && f2.iter().any(|t| t == "mov eax, dword ptr [ebp - 4]") && f2.iter().any(|t| t == "imul eax, eax, 3") &&
+        d.before(p2, &[Want::R(full(r"je 0x[0-9a-f]+")), s("test eax, eax"), Want::R(full(r"call 0x[0-9a-f]+"))]) && ent < p2 && p2 < ent + 0x200;
+    need(&mut probs, "frame_2", p2, c, format!("the hint test after MdmCanDoubleAlign (`call; test eax, eax; je`, then `test ebx, 0x{:x}` and the weights at ebp-4..)", hint));
+    if v.len() >= 14 {
+        let (p3, p4, p5, fix, p6) = (v[8], v[9], v[10], v[11], v[12]);
+        wher(&mut d, &mut probs, inp, rows, "frame_3", p3, "Lower@", false);
+        let c = d.fwd(p3, 12).first().map_or(false, |t| *t == format!("test dword ptr [edi + 0x{:x}], 0x{:x}", f_hintw, hint)) &&
+            d.before(p3, &[Want::R(full(r"jne 0x[0-9a-f]+")), s("test ecx, ecx"), Want::S(format!("mov ecx, dword ptr [eax + 0x{:x}]", f_node))]);
+        need(&mut probs, "frame_3", p3, c, format!("Lower's hint test after its node test (`mov ecx, [eax+0x{:x}]; test; jne`, then `test [edi+0x{:x}], 0x{:x}`)", f_node, f_hintw, hint));
+        wher(&mut d, &mut probs, inp, rows, "frame_4", p4, "StkSetStackAlignment", false);
+        let c = d.before(p4, &[Want::S(format!("mov dword ptr [esi + 0x{:x}], edi", f_align))]) &&
+            d.fwd(p4, 12).first().map_or(false, |t| *t == format!("test byte ptr [esi + 0x{:x}], 8", f_hintw));
+        need(&mut probs, "frame_4", p4, c, format!("StkSetStackAlignment after it stored 4 (`mov [esi+0x{:x}], edi`, then `test byte [esi+0x{:x}], 8`)", f_align, f_hintw));
+        wher(&mut d, &mut probs, inp, rows, "frame_5", p5, "MdmInsertEntryExit", false);
+        let f5 = d.fwd(p5, 6);
+        let tg = f5.get(3).and_then(|t| full(r"jne 0x([0-9a-f]+)").captures(t).and_then(|m| u64::from_str_radix(&m[1], 16).ok()));
+        let c = f5.len() >= 2 && f5[0] == "mov eax, dword ptr [esi]" && f5[1] == format!("mov eax, dword ptr [eax + 0x{:x}]", f_node) &&
+            d.before(p5, &[Want::R(full(r"jne 0x[0-9a-f]+")), Want::S(format!("test byte ptr [esi + 0x{:x}], 1", f_rt))]) &&
+            tg.map_or(false, |t| { let w = d.fwd(t, 6); w.contains(&format!("test dword ptr [eax + 0x{:x}], 0x{:x}", f_nflags, f_padded)) && w.contains(&format!("call 0x{:x}", fix)) });
+        need(&mut probs, "frame_5", p5, c, format!("MdmInsertEntryExit's node read after its run-time-aligned test (the padded path calling 0x{:x})", fix));
+        wher(&mut d, &mut probs, inp, rows, "frame_6", p6, "MdmFixFrameAlignment", false);
+        wher(&mut d, &mut probs, inp, rows, "frame fix", fix, "MdmFixFrameAlignment", true);
+        let f6 = d.fwd(p6, 4);
+        let c = d.before(p6, &[Want::S(format!("mov eax, dword ptr [eax + 0x{:x}]", f_node)), s("mov eax, dword ptr [edx]")]) &&
+            f6.len() > 2 && f6[0] == "test eax, eax" && f6[2] == format!("test dword ptr [eax + 0x{:x}], 0x{:x}", f_nflags, f_relies) &&
+            d.sweep(fix, p6).1.iter().any(|t| t.contains(&format!("+ 0x{:x}]", v[13])));
+        need(&mut probs, "frame_6", p6, c, format!("MdmFixFrameAlignment's relies test (node from `[edx]`, then `test [eax+0x{:x}], 0x{:x}`; the TLS word +0x{:x} read before it)", f_nflags, f_relies, v[13]));
+    }
     Ok(serde_json::json!(probs))
 }

@@ -1590,6 +1590,79 @@ def shrink_shape_cases():
     return n, bad
 
 
+def frame_shape_cases():
+    """frame_shape in Rust against the Python checks (C2SCOPE_PY=1): each build's table and altered tables."""
+    import copy, random
+    R = random.Random(70)
+    n = bad = 0
+    for b in ("14.00", "15.00", "17.00-x86", "13.10.3077"):
+        if not C.c2_here(b):
+            continue
+        old = os.environ.get("C2_BUILD")
+        os.environ["C2_BUILD"] = b
+        try:
+            fr0 = C.c2trace.force_point("frame")
+        finally:
+            if old is None:
+                os.environ.pop("C2_BUILD", None)
+            else:
+                os.environ["C2_BUILD"] = old
+        if not fr0:
+            continue
+        bump = lambda x, d: "%x" % max(0, int(x, 16) + d)       # noqa: E731
+        for case in range(70):
+            fr = copy.deepcopy(fr0)
+            if case:
+                for _ in range(R.randint(1, 2)):
+                    d = R.choice([1, 2, 3, -1, -2, 4, -4, 8, 16, R.randint(-300, 300)])
+                    if isinstance(fr, list):
+                        k = R.randrange(len(fr))
+                        fr[k] = bump(fr[k], d)
+                    else:
+                        k = R.choice(["points", "fix", "layout", "data", "dda", "onoff", "preg"])
+                        if k == "points":
+                            j = R.randrange(5)
+                            fr[k][j][0] = bump(fr[k][j][0], d)
+                        elif k == "preg":
+                            fr["points"][R.randrange(5)][1] = R.choice(["eax", "esi", "edi", "edx"])
+                        elif k == "fix":
+                            fr[k] = bump(fr[k], d)
+                        elif k == "layout":
+                            j = R.randrange(len(fr[k]))
+                            fr[k][j] = bump(fr[k][j], d)
+                        elif k == "data":
+                            fr[k] = fr[k][0] + bump(fr[k][1:], d)
+                        elif k == "dda" and fr.get("dda"):
+                            fr[k] = R.choice([fr[k].replace("e-", "s", 1), fr[k].replace("|", "|1", 1), "e-4|" + fr[k].split("|", 1)[-1]])
+                        elif k == "onoff" and fr.get("onoff"):
+                            q = R.choice(["entry", "join", "undo", "aflags", "abit", "lalign", "oy", "gates", "ureg"])
+                            oo = fr["onoff"]
+                            if q in ("join", "undo"):
+                                oo[q][0] = bump(oo[q][0], d)
+                            elif q == "ureg":
+                                oo["undo"][R.choice([1, 2])] = R.choice(["eax", "esi", "edi", "ecx"])
+                            elif q == "gates":
+                                oo[q][0] = bump(oo[q][0], d)
+                            else:
+                                oo[q] = bump(oo[q], d)
+            res = []
+            for py in (True, False):
+                if py:
+                    os.environ["C2SCOPE_PY"] = "1"
+                try:
+                    res.append(repr(C.frame_shape(b, fr)))
+                except Exception as e:                  # noqa: BLE001
+                    res.append("raise " + type(e).__name__)
+                finally:
+                    os.environ.pop("C2SCOPE_PY", None)
+            n += 1
+            if res[0] != res[1] and not res[0].startswith("raise"):
+                bad += 1
+                if bad <= 3:
+                    print("DIFF frame_shape %s %r\n  py %s\n  rs %s" % (b, fr, res[0][:1200], res[1][:1200]))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1802,6 +1875,8 @@ def main():
         mn, mbad = cs_text_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = shrink_shape_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = frame_shape_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0
