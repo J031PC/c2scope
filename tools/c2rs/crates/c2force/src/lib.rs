@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "shrinkshape" => shrink_shape(&inp).map(|v| v.to_string()),
         "cstext" => cs_text_cmd(&inp).map(|v| v.to_string()),
         "hookchk64" => hookchk64(&inp).map(|v| v.to_string()),
         "hookchk" => hookchk(inp["path"].as_str().unwrap_or(""), inp["at"].as_u64().unwrap_or(0)).map(|v| v.to_string()),
@@ -609,4 +610,96 @@ fn cs_text_cmd(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     let rows: Vec<serde_json::Value> = decode32(&img, base, inp["lo"].as_u64().unwrap_or(0), inp["hi"].as_u64().unwrap_or(0)).iter()
         .map(|i| serde_json::json!([i.ip(), i.len(), f.text(i)])).collect();
     Ok(serde_json::json!(rows))
+}
+
+/// A 32-bit PE image with capstone-style listings of byte ranges (the installer's shape checks).
+struct Dll {
+    base: u64,
+    img: Vec<u8>,
+    fmt: CsFmt,
+}
+
+impl Dll {
+    fn open(path: &str) -> Result<Dll, String> {
+        let (base, img, _, _) = pe_image(path)?;
+        Ok(Dll { base, img, fmt: CsFmt::new() })
+    }
+    /// The texts of the instructions decoded from n bytes at lo (to the first one that does not decode).
+    fn code(&mut self, lo: u64, n: u64) -> Vec<String> {
+        let ins = decode32(&self.img, self.base, lo, lo + n);
+        ins.iter().map(|i| self.fmt.text(i)).collect()
+    }
+}
+
+/// `where` of the shape checks: the function an address lies in (Python's c2trace.containing, handed over).
+fn shape_where(probs: &mut Vec<String>, r: &serde_json::Value, nm: &str, va: u64, name: &str) {
+    if r.is_object() && (r["flags"].is_null() || r["flags"] == "function" || r["flags"] == "") && !r["symbol"].as_str().unwrap_or("").contains(name) {
+        probs.push(format!("{}: {:x} is in {}, not {}", nm, va, r["symbol"].as_str().unwrap_or(""), name));
+    }
+}
+
+/// shrink_shape (c2force.py): the shrinkwrap points of cl 17.00 x86's c2.dll.
+/// IN {path, prolog, gate, locs, can, wrap, tls: [opt, mod, gsw, used], glob: [wvm, gsg, gsb], lists: [save, restore],
+///     at: {prolog, gate, can, locs: {va, symbol, flags} | null}}
+fn shrink_shape(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let mut d = Dll::open(inp["path"].as_str().unwrap_or(""))?;
+    let n = |k: &str| inp[k].as_u64().ok_or(format!("no {}", k));
+    let (pro, gate, locs, can, wrap) = (n("prolog")?, n("gate")?, n("locs")?, n("can")?, n("wrap")?);
+    let t = |k: &str, i: usize| inp[k][i].as_i64().ok_or(format!("no {}", k));
+    let (opt, modu, gsw, used) = (t("tls", 0)?, t("tls", 1)?, t("tls", 2)?, t("tls", 3)?);
+    let (wvm, gsg, gsb) = (t("glob", 0)?, t("glob", 1)?, t("glob", 2)?);
+    let (save, rest) = (t("lists", 0)?, t("lists", 1)?);
+    let disp = |v: i64| if v < 0 { format!("- 0x{:x}", -v) } else { format!("+ 0x{:x}", v) };
+    let mut probs: Vec<String> = vec![];
+    let need = |probs: &mut Vec<String>, nm: &str, va: u64, cond: bool, what: String| {
+        if !cond {
+            probs.push(format!("{}: {:x} is not {}", nm, va, what));
+        }
+    };
+    let at_start = |r: &serde_json::Value, va: u64| !r.is_object() || r["va"].as_u64() == Some(va);
+    let r = &inp["at"]["prolog"];
+    shape_where(&mut probs, r, "shrinkwrap_prolog", pro, "MdmGenProlog");
+    let head = d.code(pro, 16);
+    need(&mut probs, "shrinkwrap_prolog", pro, at_start(r, pro) && head.len() >= 3 && head[..3] == ["push ebp", "mov ebp, esp", "and esp, 0xfffffff8"],
+        "MdmGenProlog's entry (`push ebp; mov ebp, esp; and esp, -8`)".to_string());
+    let body = d.code(pro, gate.saturating_sub(pro));
+    need(&mut probs, "shrinkwrap_prolog", pro, body.iter().take(12).any(|x| x == "mov ebx, ecx"), "a function that keeps FUNC (ecx) in ebx".to_string());
+    shape_where(&mut probs, &inp["at"]["gate"], "shrinkwrap_gate", gate, "MdmGenProlog");
+    let tail_ok = body.len() >= 2 && body[body.len() - 2] == "mov ecx, ebx" && body[body.len() - 1] == format!("call 0x{:x}", can);
+    let g16 = d.code(gate, 16);
+    let g300 = d.code(gate, 0x300);
+    need(&mut probs, "shrinkwrap_gate", gate, tail_ok && g16.first().map_or(false, |x| x == "cmp dword ptr [esp + 0x1c], 0") && g300.iter().any(|x| *x == format!("call 0x{:x}", wrap)),
+        format!("the instruction after MdmGenProlog's `mov ecx, ebx; call MdmCanShrinkWrap` (0x{:x}; then MscShrinkWrap 0x{:x} is called)", can, wrap));
+    let r = &inp["at"]["can"];
+    shape_where(&mut probs, r, "shrinkwrap can", can, "MdmCanShrinkWrap");
+    let cb = d.code(can, 0xb6);
+    let want = [format!("cmp dword ptr [edi + 0x{:x}], 0", opt), format!("cmp dword ptr [0x{:x}], 0", wvm), "cmp dword ptr [ecx + 0x4c], 0".to_string(),
+        "mov esi, dword ptr [ecx + 0xbc]".to_string(), "test esi, 0x4000000".to_string(), "mov edx, dword ptr [ecx + 0xc0]".to_string(),
+        "test edx, 0xc00000".to_string(), "test esi, 0x801800".to_string(), "test dword ptr [eax + 0x20], 0x400".to_string(),
+        format!("cmp dword ptr [0x{:x}], 0", gsg), format!("mov eax, dword ptr [edi + 0x{:x}]", modu),
+        "test byte ptr [eax + 0x392], 1".to_string(), format!("cmp dword ptr [edi + 0x{:x}], 0", gsw), "test esi, 0x200000".to_string(),
+        "test dl, 8".to_string(), "test byte ptr [ecx + 0x56], 1".to_string(), "test edx, 0x100".to_string(), format!("test byte ptr [0x{:x}], 1", gsb)];
+    let (mut pos, mut ok, mut last) = (0usize, true, &want[0]);
+    for w in &want {
+        last = w;
+        match cb[pos.min(cb.len())..].iter().position(|x| x == w) {
+            Some(i) => pos += i + 1,
+            None => { ok = false; break; }
+        }
+    }
+    need(&mut probs, "shrinkwrap can", can, at_start(r, can) && ok,
+        format!("MdmCanShrinkWrap with the tests the DLL names, in its order (first missing: `{}`)", last));
+    shape_where(&mut probs, &inp["at"]["locs"], "shrinkwrap_locs", locs, "MscShrinkWrap");
+    let pre = d.code(locs.saturating_sub(0x20), 0x20);
+    let fl = d.code(locs, 16);
+    let lea = |r: &str, v: i64| format!("lea {}, [ebp {}]", r, disp(v));
+    need(&mut probs, "shrinkwrap_locs", locs, pre.last().map_or(false, |x| x.starts_with("call 0x")) && pre.iter().rev().take(3).any(|x| x == "mov ecx, esi") &&
+        pre.contains(&lea("edx", save)) && pre.contains(&lea("eax", rest)) &&
+        fl.len() >= 4 && fl[..4] == ["xor ecx, ecx", "xor edi, edi", "mov dword ptr [ebp - 0x30], ecx", "inc edi"] && wrap < locs && locs < wrap + 0x578,
+        format!("the instruction after MscShrinkWrap's call of MscSWSaveRestoreLoc (FUNC in esi, the save lists at ebp{} and the restore lists at ebp{} passed to it; then the register loop `xor edi, edi; ...; inc edi`)",
+            disp(save).replace(' ', ""), disp(rest).replace(' ', "")));
+    let w = d.code(wrap, 0xc0);
+    need(&mut probs, "shrinkwrap_locs", locs, w.contains(&format!("or dword ptr [ebx + 0x{:x}], eax", used)),
+        format!("in a MscShrinkWrap that gathers the registers it places at TLS+0x{:x}", used));
+    Ok(serde_json::json!(probs))
 }

@@ -1540,6 +1540,56 @@ def cs_text_cases():
     return n, bad
 
 
+def shrink_shape_cases():
+    """shrink_shape in Rust against the Python checks (C2SCOPE_PY=1) on cl 17.00 x86's table and altered tables."""
+    import random
+    R = random.Random(69)
+    if not C.c2_here("17.00-x86"):
+        return 0, 0
+    old = os.environ.get("C2_BUILD")
+    os.environ["C2_BUILD"] = "17.00-x86"
+    try:
+        sw0 = dict(C.c2trace.force_point("shrinkwrap") or {})
+    finally:
+        if old is None:
+            os.environ.pop("C2_BUILD", None)
+        else:
+            os.environ["C2_BUILD"] = old
+    if not sw0:
+        return 0, 0
+    n = bad = 0
+    for case in range(120):
+        sw = dict(sw0)
+        if case:
+            for _ in range(R.randint(1, 2)):
+                k = R.choice(["prolog", "gate", "locs", "can", "wrap", "tls", "glob", "lists"])
+                d = R.choice([1, 2, 3, -1, -2, 4, 8, -4, 16, R.randint(-200, 200)])
+                if k in ("tls", "glob", "lists"):
+                    v = list(sw[k])
+                    j = R.randrange(len(v))
+                    x = int(v[j], 16) + d
+                    v[j] = ("-%x" % -x) if x < 0 else "%x" % x
+                    sw[k] = v
+                else:
+                    sw[k] = "%x" % (int(sw[k], 16) + d)
+        res = []
+        for py in (True, False):
+            if py:
+                os.environ["C2SCOPE_PY"] = "1"
+            try:
+                res.append(repr(C.shrink_shape("17.00-x86", sw)))
+            except Exception as e:                  # noqa: BLE001
+                res.append("raise " + type(e).__name__)
+            finally:
+                os.environ.pop("C2SCOPE_PY", None)
+        n += 1
+        if res[0] != res[1] and not res[0].startswith("raise"):
+            bad += 1
+            if bad <= 3:
+                print("DIFF shrink_shape %r\n  py %s\n  rs %s" % ({k: v for k, v in sw.items() if sw0.get(k) != v}, res[0][:900], res[1][:900]))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1750,6 +1800,8 @@ def main():
         mn, mbad = hookchk_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = cs_text_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = shrink_shape_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

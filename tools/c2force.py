@@ -8216,6 +8216,19 @@ def shrink_shape(build, sw=None):
             os.environ.pop("C2_BUILD", None)
         else:
             os.environ["C2_BUILD"] = old
+    m = sys.modules.get("c2scope_py")
+    if m is not None and hasattr(m, "c2force") and not os.environ.get("C2SCOPE_PY"):
+        try:                                # the checks below in Rust (lib.rs, shrink_shape)
+            h = lambda x: int(x, 16)        # noqa: E731
+            at = {}
+            for k in ("prolog", "gate", "can", "locs"):
+                r = c2trace.containing(im, h(sw[k])) if rows else None
+                at[k] = dict(va=r["va"], symbol=r["symbol"], flags=r.get("flags")) if r else None
+            return json.loads(m.c2force("shrinkshape", json.dumps(dict(
+                path=path, at=at, tls=[h(x) for x in sw["tls"]], glob=[h(x) for x in sw["glob"]],
+                lists=[h(x) for x in sw["lists"]], **{k: h(sw[k]) for k in ("prolog", "gate", "locs", "can", "wrap")}))))
+        except (TypeError, ValueError, KeyError):
+            pass
     pe = pefile.PE(path, fast_load=True)
     base, img = pe.OPTIONAL_HEADER.ImageBase, pe.get_memory_mapped_image()
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_32)
