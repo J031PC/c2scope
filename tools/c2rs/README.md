@@ -17,6 +17,7 @@ cargo build --release --manifest-path tools/c2rs/Cargo.toml     # once (and afte
 | `crates/trace` | lib | reading c2trace.dll's logs: c2trace._split (the event-line tokenizer), c2regs.parse + export (`c2scope trace regs LOG --export PATH`), a JSON value with Python's key order and `json.dumps` text |
 | `crates/ncolsim` | lib | tools/ncolsim.py's NColor model (cl 17.00 x64): `prio`, `replay`, `sim`, `ilin` over c2ncol exports, with every WALK_FULL rule |
 | `crates/inlinefind` | lib | the engine of tools/inlinefind.py: machine code as values (codeflow.py), the image index, the search for inlined functions, the project library: `c2scope inlinefind index`, `lib`, `scan` |
+| `crates/neartriage` | lib | tools/neartriage.py and neartriage_cases.py, the whole tool: listing / object / image readers, the verdict, --regions, --by-case, batch, perturb, listing: `c2scope neartriage`; the Python files start it and give other tools its functions through `c2scope neartriage api` |
 | `crates/c2scope` | bins `c2scope`, `rasim` | the command line |
 | `crates/pyext` (package `c2scope-py`) | cdylib `c2scope_py` | the in-process fast paths tools/x64metrics.py and tools/c2trace.py load (pyo3, abi3) |
 
@@ -28,7 +29,7 @@ tools/c2rs/target/release/c2scope metrics lev A.txt B.txt       # one element pe
 
 ## How the Python tools use it
 
-Every tool that reads a trace log, `c2force.py`, `opsites.py`, `icount.py`'s alignment, `x64metrics.py` and `tsweep.py`'s
+`tools/neartriage.py` is only a start of the binary. Every tool that reads a trace log, `c2force.py`, `opsites.py`, `icount.py`'s alignment, `x64metrics.py` and `tsweep.py`'s
 scores (bdiff, rdiff, regdiff: every tool that ranks a variant) need the engine: without it they stop and say how to build it. The other tools below still have Python code of their own beside
 it, which runs when the engine is not built.
 

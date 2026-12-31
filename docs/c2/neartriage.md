@@ -1,5 +1,8 @@
 # Near-miss triage from two listings (`tools/neartriage.py`)
 
+The tool is Rust (tools/c2rs/crates/neartriage, `c2scope neartriage`); `uv run tools/neartriage.py` starts it, so
+the engine has to be built (tools/c2rs/README.md).
+
 The first step for any near miss, before a traced compile: read the original's listing and the draft's, say which
 kind of difference keeps them apart, and print the c2scope command to run next. It compiles nothing and takes a few
 milliseconds per function (21,492 synthetic rows in 84 s), so it sorts thousands of near misses at
@@ -55,8 +58,9 @@ other than 14.00 it carries `--c2 BUILD`.
   relocation are masked like a listing's symbols, a tail jump goes outside the function. /GL and /bigobj objects are
   refused with a message.
 - The original may be a listing or an object too (say, another build's): `--func` then names the function on both sides.
-- The readers and instruction keys are tsweep's (`orig_instrs`, `listing_instrs`, `_bside`): what bdiff, rdiff,
-  regmap and c2force score with. Relocated addresses are `A` (tsweep takes numbers up to
+- The instruction keys are bdiff's (crates/c2force score.rs, what tsweep's `bdiff` / `rdiff`, regmap and c2force
+  score with), and the listings are read as tsweep reads them (crates/neartriage listing.rs; tsweep.py still has
+  its own readers for the other tools). Relocated addresses are `A` (tsweep takes numbers up to
   0x4000000 for addresses; a higher one, up to 0xfffffff, is masked here when only the other side has a relocation for
   it: M&B's globals reach 0x8f00000. `bdiff` still counts those), call targets `T`, jump targets `L` (compared by
   place, section 3), alignment pads one `npad`. The row's `bdiff` is tsweep's.
@@ -639,12 +643,16 @@ tests/oddsyntax seed 9 (17.00 x64 and x86, 13.10.3052; 17,586 pairs of objects):
 
 ## 6. Files
 
-- `tools/neartriage.py`: the tool (`triage(orig, draft)` for scripts; `perturb()` for synthetic rows).
+- `tools/c2rs/crates/neartriage`: the tool (classify.rs the verdict, listing.rs / read.rs / coff.rs / decode.rs the
+  readers, facts.rs the frame lines, regions.rs, cases.rs, perturb.rs, cli.rs). `tools/neartriage.py` starts it and
+  gives Python scripts `read_orig`, `read_draft`, `triage`, `side` / `align` / `regions` and `perturb` through
+  `c2scope neartriage api`.
+- `tests/neartriage_saved.py`: saved verdicts, regions, by-case rows and listings (x86, x64, Xbox 360 text).
 - `tests/run_tests.py` `neartriage_tests`: a synthetic 37-instruction function against hand-made drafts, one per
   class, every perturbation kind, a /FAsc listing and a batch manifest; Mount & Blade's three points on hand-made
   functions and x86 / x64 objects the test writes (no game bytes).
-- `tools/coff.py` `Object`: the object reader (x86 and x64), with a function's cold parts.
-- `tools/jumptables.py`: the tables in a listing (shared with tsweep and c2judge); `tools/neartriage_cases.py`: `--by-case`.
+- `tools/coff.py`, `tools/jumptables.py`: the Python object and table readers other tools use.
+- `tools/neartriage_cases.py`: `run` / `structure_next` of `--by-case` for Python scripts.
 - Batch manifests: JSONL rows `{"name", "orig" | "image" + "va" + "size", "draft", "func"?, "src"?, "flags"?,
   "truth"?}`; `truth` is a class, `class/sub`, or a list of acceptable ones. A directory holds `NAME.orig.s` +
   `NAME.draft.{s,asm,cod,obj}` or `NAME/orig.s` + `NAME/draft.{s,asm,cod,obj}`.
