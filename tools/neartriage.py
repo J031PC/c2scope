@@ -2220,6 +2220,43 @@ def regions(A, B, min_lines=3, cut="all", every=1):
                 cut=cut if every <= 1 else "%s, every %d" % (cut, every))
 
 
+FLOAT_MN = re.compile(r"(?:f[a-z]+|[a-z]+s[sd]|[a-z]+p[sd]|cvt[a-z0-9]+|u?comis[sd])$")
+
+
+def float_consts(orig, read):
+    """{instruction address: ` = 0.00392157f`} for the original's float instructions that read a constant at an
+    absolute address (`mulss xmm0, dword ptr [0x13f26dc]`): 4 bytes as a float, 8 as a double, by the operand's
+    size, read from the image. Addresses the image does not hold are left out."""
+    import struct
+    out = {}
+    for va, d in zip(orig.addrs, orig.decoded):
+        if not FLOAT_MN.match(d[0]):
+            continue
+        m = re.search(r"\b(dword|qword) ptr \[(0x[0-9a-f]+)\]", d[1])
+        if not m:
+            continue
+        n = 4 if m.group(1) == "dword" else 8
+        try:
+            raw = read(int(m.group(2), 16), n)
+        except Exception:
+            raw = b""
+        if len(raw) != n:
+            continue
+        v = struct.unpack("<f" if n == 4 else "<d", raw)[0]
+        out[va] = "   ; [%s] = %s%s" % (m.group(2), "%.9g" % v if n == 4 else "%.17g" % v, "f" if n == 4 else "")
+    return out
+
+
+def annotate_consts(lines, consts):
+    """region_full's lines with the original's float constants' values appended (by the original's address column)."""
+    out = []
+    for ln in lines:
+        m = re.match(r"[=~-] (0x[0-9a-f]+)\b", ln)
+        c = consts.get(int(m.group(1), 16)) if m else None
+        out.append(ln + c if c else ln)
+    return out
+
+
 def region_full(A, B, r, k):
     """Region k side by side, every line: `=` the same instruction on both sides, `~` the same once registers, frame
     slots and targets are masked (both texts shown), `-` only in the original, `+` only in the draft."""
@@ -3326,7 +3363,13 @@ def main(argv=None):
                 print("%-24s switch: the order of the case bodies was not checked: %s" % (os.path.basename(draft),
                                                                                           cc["unread"]))
         if a.region is not None:
-            print("\n".join(region_full(A, B, rr, a.region)))
+            lines = region_full(A, B, rr, a.region)
+            if a.image and not X64:             # the original's float constants by value
+                try:
+                    lines = annotate_consts(lines, float_consts(orig, Img(a.image).read))
+                except Exception:
+                    pass
+            print("\n".join(lines))
             return 0
         show_regions(rr, a.top, a.min_lines)
         print("\none region in full, side by side: --regions --region K")

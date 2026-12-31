@@ -288,6 +288,9 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
 - The frame's size is the prologue's `sub esp, N`, or the N of `mov eax, N; call __chkstk` (`__alloca_probe`) for a
   frame over a page; a difference there is `frame-size .. (through the stack probe ..)`, and the epilogue's
   `add esp` of such a frame is its release like any other.
+- `--region K` with `--image EXE --va VA --size N` (x86): a float instruction of the original that reads a constant
+  at an absolute address gets its value after the line, 4 bytes as a float and 8 as a double by the operand's size
+  (`mulss xmm0, dword ptr [A]   ; [0x13f26dc] = 0.00392156886f`).
 - `--regions --region K` prints that region only: the function-wide `frame:` / `counts:` first lines come with the
   run without `--region`.
 - An object as the draft, without `--func`: with one function it is taken; with several, the one named after the

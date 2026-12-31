@@ -321,3 +321,26 @@ def neartriage_mul_fold_tests():
 
 
 neartriage_mul_fold_tests()
+
+
+def neartriage_float_const_tests():
+    if X64 or ARCH:
+        return
+    import struct as _st
+    import neartriage as N
+
+    class O:
+        addrs = [0x401000, 0x401008, 0x401010, 0x401018]
+        decoded = [("mulss", "xmm0, dword ptr [0x13f26dc]"), ("mulsd", "xmm1, qword ptr [0x13f26e0]"),
+                   ("mov", "eax, dword ptr [0x13f26dc]"), ("fld", "dword ptr [0x99999999]")]
+    mem = {0x13f26dc: _st.pack("<f", 1 / 255.0), 0x13f26e0: _st.pack("<d", 2.5)}
+    c = N.float_consts(O, lambda va, n: mem.get(va, b"")[:n])
+    out = N.annotate_consts(["region 0: ..", "~ 0x401000   0x0        mulss xmm0, dword ptr [A] | mulss xmm1, dword ptr [A]",
+                             "- 0x401008              mulsd xmm1, qword ptr [A]", "+            0x8        nop"], c)
+    check("neartriage --region with --image: the original's float constants by value (4 bytes a float, 8 a double); "
+          "integer reads and addresses outside the image are left alone",
+          (sorted(c), out[1].endswith("; [0x13f26dc] = 0.00392156886f"), out[2].endswith("; [0x13f26e0] = 2.5"),
+           out[3]), ([0x401000, 0x401008], True, True, "+            0x8        nop"))
+
+
+neartriage_float_const_tests()
