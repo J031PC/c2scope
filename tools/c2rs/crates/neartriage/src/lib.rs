@@ -28,6 +28,22 @@ use crate::result::{AddendRow, Class, Components, Res, ORDER};
 use crate::util::Counter;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+/// Which of the original's instructions a draft does not have: (address, more than registers and slots differs). An
+/// instruction only the draft has counts at the original's instruction before it. va: its low 32 bits are enough.
+pub fn apart(x64: bool, image: &str, va: u32, size: usize, obj: &str, func: &str) -> Result<Vec<(u32, bool)>, String> {
+    let base = read::Image::open(image)?.base as i64;
+    let orig = read::read_image(x64, image, (base & !0xffff_ffff) | i64::from(va), size, &[])?;
+    let want = read::Want { func: Some(func), va: None, osize: None, strict: false };
+    let (a, b) = sides(x64, &orig, &read::read_draft(x64, obj, &want)?.0);
+    let (pairs, missing, extra) = classify::align(&a, &b, false);
+    let at: BTreeMap<usize, usize> = pairs.iter().map(|&(i, j)| (j, i)).collect();
+    let mut out: BTreeMap<usize, bool> =
+        pairs.iter().filter(|&&(i, j)| a.x[i].key != b.x[j].key).map(|&(i, j)| (i, a.x[i].mid != b.x[j].mid)).collect();
+    out.extend(missing.into_iter().map(|i| (i, true)));
+    out.extend(extra.into_iter().map(|j| (at.range(..j).next_back().map_or(0, |(_, &i)| i), true)));
+    Ok(out.into_iter().filter_map(|(i, form)| a.x.get(i)?.va.map(|v| (v as u32, form))).collect())
+}
+
 /// The two listings as Sides with their shapes set the same way (one frame register, far addresses masked).
 pub fn sides(x64: bool, orig: &Listing, draft: &Listing) -> (Side, Side) {
     let va0 = orig.va0;

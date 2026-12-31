@@ -30,7 +30,7 @@ A line of `--drafts`: `{"va", "obj", "func", "ob0", "unit"}`. `ob0` is the unit'
 draft's *source* calls, so that a helper the source has is no lead. `{"va", "unit", "error"}` for a draft that does not compile.
 
 The tool is Rust (`tools/c2rs/crates/inlinefind`, `c2scope inlinefind`) and needs the engine built; `inlinefind.py` starts it,
-compiles the units of `lib`, and for `leads --image --drafts` aligns each draft with the original (`neartriage.py`). A LIB made
+compiles the units of `lib`. A LIB made
 by an earlier version is refused: run `lib` again.
 
 `--functions` is the image's function list: `VA SIZE [NAME]` lines, a CSV with a header, or JSONL (a `corpus.py` corpus

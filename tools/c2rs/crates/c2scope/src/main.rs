@@ -40,7 +40,7 @@ fn main() {
         "ncolsim" => std::process::exit(ncolsim::run(args)),
         "slots" => std::process::exit(slots::run(args)),
         "sched" => std::process::exit(sched::run(args)),
-        "inlinefind" => std::process::exit(inlinefind::cli::run(args)),
+        "inlinefind" => std::process::exit(inlinefind::cli::run(args, neartriage::apart)),
         "inlinefind-dump" => std::process::exit(inlinefind::dump::run(args)),
         "sched17" => std::process::exit(sched::run17(args)),
         "opsites" => std::process::exit(opsites::run(args)),

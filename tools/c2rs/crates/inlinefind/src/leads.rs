@@ -1,15 +1,12 @@
 //! `leads`: a `scan --drafts` as a list to read: the places where the original has a function's code that the draft's
 //! source does not call, or calls and the compiler left as a call, or writes in another form.
 //!
-//! Which instructions of the original a draft does not have is neartriage's alignment (tools/neartriage.py):
-//! tools/inlinefind.py runs it for `--image --drafts` and hands the result over in `--diffs`, a JSON line per row,
-//! {va, apart: [[address, more than registers differs]]} or {va, error}.
+//! Which instructions of the original a draft does not have is neartriage's alignment (`--image --drafts`).
 use crate::cli::undecorate;
 use crate::out::{DraftOf, Hit, Line, Row, Skipped, Totals};
 use crate::report::Confidence;
 use crate::text::call_share;
 use regex::Regex;
-use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// A function's line of a scan.
@@ -234,16 +231,10 @@ pub fn named_in(body: &str, names: &[&str]) -> Vec<String> {
     out
 }
 
-#[derive(Deserialize)]
-struct Diff {
-    va: String,
-    #[serde(default)]
-    apart: Vec<(u32, bool)>,
-    #[serde(default)]
-    error: Option<String>,
-}
+/// The original's instructions that a draft does not have (neartriage's alignment, `neartriage::apart`; that crate uses
+/// this one, so the command hands the function over): (x64, image, address, size, object, function).
+pub type Align = fn(bool, &str, u32, usize, &str, &str) -> Result<Vec<(u32, bool)>, String>;
 
-#[derive(Default)]
 pub struct Options {
     pub scan: String,
     pub out: String,
@@ -251,7 +242,8 @@ pub struct Options {
     pub title: Option<String>,
     pub notes: Vec<String>,
     pub drafts: Option<String>,
-    pub diffs: Option<String>,
+    pub image: Option<String>,
+    pub align: Align,
     pub source: Option<String>,
 }
 
@@ -315,6 +307,12 @@ fn line(key: &Key, x: &Lead, apart: &HashMap<String, Vec<(u32, bool)>>) -> Strin
     )
 }
 
+/// {address: its line} of a --drafts file.
+fn drafts_of(path: &str, text: &str) -> Result<HashMap<u32, DraftOf>, String> {
+    let line = |l: &str| serde_json::from_str::<DraftOf>(l).map_err(|e| format!("{path}: {e}")).and_then(|d| Ok((address(&d.va)?, d)));
+    text.lines().filter(|l| !l.trim().is_empty()).map(line).collect()
+}
+
 /// Write the list; the exit status: 3 when rows or units are missing from the scan.
 pub fn run(o: &Options) -> Result<i32, String> {
     let (rows, last) = read_scan(&o.scan)?;
@@ -322,20 +320,24 @@ pub fn run(o: &Options) -> Result<i32, String> {
     let read = |p: &str| std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"));
     // row -> its differing instructions; why a row's are not known
     let (mut apart, mut cannot) = (HashMap::new(), BTreeMap::new());
-    if let Some(f) = &o.diffs {
-        let wanted: BTreeSet<&str> = leads.keys().map(|k| k.0.as_str()).collect();
-        for ln in read(f)?.lines() {
-            let d: Diff = serde_json::from_str(ln).map_err(|e| format!("{f}: {e}"))?;
-            if !wanted.contains(d.va.as_str()) {
-                continue;
-            }
-            match d.error {
-                Some(e) => {
-                    eprintln!("inlinefind: {}: draft and original not aligned: {e}", d.va);
-                    cannot.insert(d.va, e);
+    if let (Some(image), Some(drafts)) = (&o.image, &o.drafts) {
+        let x64 = crate::image::Img::open(image)?.arch == crate::slim::Arch::X64;
+        let of = drafts_of(drafts, &read(drafts)?)?;
+        let sizes: BTreeMap<&str, u32> = leads.iter().map(|(k, x)| (k.0.as_str(), x.row.size)).collect();
+        for (va, size) in sizes {
+            let a = address(va)?;
+            let r = match of.get(&a) {
+                Some(DraftOf { obj: Some(obj), func: Some(func), .. }) => (o.align)(x64, image, a, size as usize, obj, func),
+                Some(d) => Err(d.error.clone().unwrap_or_else(|| "no object".into())),
+                None => Err(format!("{drafts} has no line for it")),
+            };
+            match r {
+                Ok(x) => {
+                    apart.insert(va.to_string(), x);
                 }
-                None => {
-                    apart.insert(d.va, d.apart);
+                Err(e) => {
+                    eprintln!("inlinefind: {va}: draft and original not aligned: {e}");
+                    cannot.insert(va.to_string(), e);
                 }
             }
         }
@@ -358,14 +360,10 @@ pub fn run(o: &Options) -> Result<i32, String> {
     let mut unread: BTreeSet<String> = BTreeSet::new();
     if let Some(dir) = &o.source {
         let drafts = o.drafts.as_ref().ok_or("--source needs --drafts")?;
-        let mut units: HashMap<u32, String> = HashMap::new();
-        for ln in read(drafts)?.lines().filter(|l| !l.trim().is_empty()) {
-            let d: DraftOf = serde_json::from_str(ln).map_err(|e| format!("{drafts}: {e}"))?;
-            units.insert(address(&d.va)?, d.unit.unwrap_or_default());
-        }
+        let units = drafts_of(drafts, &read(drafts)?)?;
         let mut texts: HashMap<String, Option<String>> = HashMap::new();
         for ((va, helper), x) in &mut leads {
-            let u = units.get(&address(va)?).cloned().unwrap_or_default();
+            let u = units.get(&address(va)?).and_then(|d| d.unit.clone()).unwrap_or_default();
             let text = texts.entry(u.clone()).or_insert_with(|| {
                 let p = std::path::Path::new(dir).join(&u);
                 (!u.is_empty() && p.is_file()).then(|| std::fs::read(&p).ok().map(|b| String::from_utf8_lossy(&b).into_owned())).flatten()

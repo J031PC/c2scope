@@ -77,7 +77,6 @@ struct Opts {
     against: Option<String>,
     title: Option<String>,
     notes: Vec<String>,
-    diffs: Option<String>,
     source: Option<String>,
     rest: Vec<String>,
 }
@@ -123,7 +122,6 @@ fn options(args: &[String]) -> Result<Opts, String> {
             "--against" => o.against = Some(v()?),
             "--title" => o.title = Some(v()?),
             "--note" => o.notes.push(v()?),
-            "--diffs" => o.diffs = Some(v()?),
             "--source" => o.source = Some(v()?),
             t if t.starts_with("--") => return Err(format!("unknown option {t}")),
             t => o.rest.push(t.to_string()),
@@ -132,7 +130,7 @@ fn options(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
-pub fn run(args: Vec<String>) -> i32 {
+pub fn run(args: Vec<String>, align: crate::leads::Align) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{HELP}");
         return 0;
@@ -147,7 +145,7 @@ pub fn run(args: Vec<String>) -> i32 {
             "index" => index(&o).map(|ix| println!("{}: {} functions", ix.path.display(), ix.len())).map(|_| 0),
             "lib" => lib(&o),
             "scan" => scan(&o),
-            "leads" => leads(&o),
+            "leads" => leads(&o, align),
             "expanded" => {
                 let out = o.out.as_deref().ok_or("expanded wants --out FILE")?;
                 let drafts = o.drafts.as_deref().ok_or("expanded wants --drafts FILE")?;
@@ -165,13 +163,10 @@ pub fn run(args: Vec<String>) -> i32 {
     }
 }
 
-fn leads(o: &Opts) -> Result<i32, String> {
+fn leads(o: &Opts, align: crate::leads::Align) -> Result<i32, String> {
     let [scan] = &o.rest[..] else { return Err("leads wants one HITS.jsonl".into()) };
     if o.source.is_some() && o.drafts.is_none() {
         return Err("--source needs --drafts".into());
-    }
-    if !o.image.is_empty() && o.drafts.is_some() && o.diffs.is_none() {
-        return Err("leads --image --drafts: run it through tools/inlinefind.py, which aligns the drafts (--diffs)".into());
     }
     crate::leads::run(&crate::leads::Options {
         scan: scan.clone(),
@@ -180,7 +175,8 @@ fn leads(o: &Opts) -> Result<i32, String> {
         title: o.title.clone(),
         notes: o.notes.clone(),
         drafts: o.drafts.clone(),
-        diffs: o.diffs.clone(),
+        image: (!o.image.is_empty()).then(|| o.image.clone()),
+        align,
         source: o.source.clone(),
     })
 }

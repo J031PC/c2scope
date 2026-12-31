@@ -28,10 +28,9 @@ much of the candidate matched and what did not, and a confidence. A match says t
 source called the function or wrote its statements out is not known: in byte-exact functions it calls it at one of three such
 places (docs/c2/inlinefind.md 5), and the report prints the share.
 
-The tool is Rust (tools/c2rs/crates/inlinefind: `c2scope inlinefind`). This program starts it and does what needs Python:
-compiling the units of `lib`, and aligning drafts with the original (neartriage) for `leads --image --drafts`.
+The tool is Rust (tools/c2rs/crates/inlinefind: `c2scope inlinefind`). This program starts it and compiles the units of `lib`.
 """
-import argparse, json, os, subprocess, sys, tempfile
+import argparse, os, subprocess, sys, tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import c2build                                             # takes --c2 out of the command line
@@ -106,62 +105,6 @@ def lib_main(own, cl):
 
 # -------------------------------------------------------------------------- leads: where draft and original differ
 
-def differing(image, base, va, size, obj, func):
-    """The original's instructions that the draft does not have (neartriage's alignment): [(address, True where more than
-    registers and slots differs)]; an instruction only the draft has counts at the original's instruction before it."""
-    import neartriage as N, tsweep
-    va |= base & ~0xffffffff                               # (a scan gives the low 32 bits)
-    a, (b, _n) = N.read_orig(image=image, va=va, size=size), N.read_draft(obj, func)
-    va0 = getattr(a, "va0", None)
-    rng = [tsweep.address_range(x, va0) for x in (b, a)]
-    rng = rng[0][:2] + (rng[0][2] | rng[1][2],)
-    A, B = N.side(a, va0, rng), N.side(b, va0, rng)
-    fr = A.frame_reg or B.frame_reg
-    if A.frame_reg != B.frame_reg:
-        N.set_shapes(A, fr), N.set_shapes(B, fr)
-    pairs, missing, extra = N.align(A, B)
-    at = {j: i for i, j in pairs}
-    out = {i: A[i].mid != B[j].mid for i, j in pairs if A[i].key != B[j].key}
-    out.update(dict.fromkeys(missing, True))
-    for j in extra:
-        k = next((at[x] for x in range(j - 1, -1, -1) if x in at), 0)
-        out[k] = True
-    return [(A[i].va & 0xffffffff, x) for i, x in sorted(out.items()) if A[i].va is not None]
-
-
-def diff_lines(scan, image, drafts):
-    """A line per row of the scan that could make a lead: {va, apart} or {va, error}."""
-    import neartriage as N
-    base = N.Img(image).base
-    ds = {int(r["va"], 16) & 0xffffffff: r for r in map(json.loads, open(drafts))}
-    for r in map(json.loads, open(scan)):
-        if not any(h["confidence"] == "high" and not h["twin"] and "draft" in h for h in r.get("hits", ())):
-            continue
-        va = int(r["va"], 16)
-        try:
-            d = ds[va & 0xffffffff]
-            yield dict(va=r["va"], apart=differing(image, base, va, r["size"], d["obj"], d["func"]))
-        except (Exception, SystemExit) as e:
-            yield dict(va=r["va"], error="%s: %s" % (type(e).__name__, e))
-
-
-def leads_main(argv):
-    ap = argparse.ArgumentParser(add_help=False)
-    ap.add_argument("scan", nargs="?")
-    ap.add_argument("--image")
-    ap.add_argument("--drafts")
-    # (the values of the other options are not the scan)
-    for o in ("--out", "--against", "--title", "--note", "--source"):
-        ap.add_argument(o, action="append")
-    a = ap.parse_known_args(argv)[0]
-    if not (a.scan and a.image and a.drafts):
-        return engine(["leads"] + argv)
-    with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as f:
-        f.write("".join(json.dumps(x) + "\n" for x in diff_lines(a.scan, a.image, a.drafts)))
-        f.flush()
-        return engine(["leads"] + argv + ["--diffs", f.name])
-
-
 def main(argv):
     own, cl = (argv[:argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     if "-h" in own or "--help" in own:
@@ -169,8 +112,6 @@ def main(argv):
         return 0
     if own[:1] == ["lib"]:
         return lib_main(own[1:], cl)
-    if own[:1] == ["leads"]:
-        return leads_main(own[1:])
     return engine(own)
 
 

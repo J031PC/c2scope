@@ -90,8 +90,7 @@ it, which runs when the engine is not built.
   `regmap` start `c2scope trace`, and c2regs.py, c2scratch.py and regmap.py get their records from its `trace_call`.
   `tools/ncolsim.py prio | replay | sim | ilin` run `c2scope ncolsim` (whatif and the il* commands are Python only).
   tests/trace_saved.py and tests/regs_saved.py hold saved answers of the first, tests/ncolsim_rs_diff.py diffs the second with its Python; docs/c2/tracer.md "Rust: the trace reader and the register reports", docs/c2/ncolor.md section 14.
-- `tools/inlinefind.py` starts `c2scope inlinefind`; in Python are only the compile of `lib`'s units and, for
-  `leads --image --drafts`, neartriage's alignment of each draft. `c2scope inlinefind-dump` prints what
+- `tools/inlinefind.py` starts `c2scope inlinefind`; in Python is only the compile of `lib`'s units. `c2scope inlinefind-dump` prints what
   `crates/inlinefind` computes; tests/inlinefind_saved.py holds saved answers of it and of every command.
 - For the tools with Python code beside the engine (slots, scheduler, ncolsim), `C2SCOPE_PY=1` picks it. The
   outputs are the same: `tests/slots_rs_diff.py` and `tests/sched_rs_diff.py` diff the two on every snapshot, export and
