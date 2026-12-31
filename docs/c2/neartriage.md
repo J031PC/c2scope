@@ -131,13 +131,18 @@ jump tables behind the code and the fill before them are left out, and only the 
 printed. Every tool that takes a draft listing takes the object directly; this is for reading the draft beside the
 original, for diffing, and for scripts that want names. Without `--func`: the object's largest function.
 
+A source file in place of the object is compiled first, with the flags after `--`: the way to try a shape (what does
+cl make of this expression with these flags?) in one command:
+
+    uv run tools/neartriage.py listing snippet.cpp --func F --c2 15.00 -- /O2 /TP /arch:SSE /fp:fast
+
 ### 1.4 Region by region (`--regions`)
 
     uv run tools/neartriage.py orig.s build/f.obj --func F --regions [--min-lines N] [--top K] [--json OUT]
 
 For a big function whose two sides have the same logic and thousands of instructions (straight-line SSE code, a
 chain of string tests), where one class says little and a raw diff is all register and slot noise. The original is
-cut into regions after each call, each jump and `ret`, and each compare that no conditional instruction follows;
+cut into regions after each call, each jump and `ret`, each square root, and each compare that no conditional instruction follows;
 the draft's instructions go to the region of the original instruction they are aligned with (one without a partner:
 the region of the nearest pair before it). Registers (by width), frame displacements and jump / call targets are
 masked, as everywhere in neartriage; member displacements and immediates are not.
@@ -158,7 +163,22 @@ differing lines, joined across up to two aligned instructions, each line masked 
         - 0x770915   movaps xmmword ptr [esp+S], R128
         + 0x93a      movss R128, dword ptr [R32+0x10]
 
-`frame:` lines (2.1) come first. Limits: the pairing is the aligner's (seqmatch over the masked shapes), so code in
+One region in full, when a row says where to look:
+
+    uv run tools/neartriage.py orig.s build/f.obj --func F --regions --region 41
+
+    region 41: original 96 instruction(s), draft 131; 80 equal, 13 equal up to registers / slots / targets (~), ...
+      original   draft
+    = 0x7708a2   0x8f1      movss xmm0, dword ptr [esi + 0x10]
+    ~ 0x7708a7   0x8f6      mulss xmm0, dword ptr [esp + 0x24]          | mulss xmm1, dword ptr [esp + 0x40]
+    - 0x7708ad              movaps xmmword ptr [esp + 0x30], xmm0
+    +            0x8fc      movss xmm2, dword ptr [eax + 0x10]
+
+Every instruction of the region with both addresses: `=` the same text, `~` the same once registers, frame slots and
+targets are masked (both texts, so the slot or register that differs can be read), `-` / `+` on one side only.
+
+Regions also end at a square root (`fsqrt`, `sqrtss`, `sqrtsd`, `sqrtps`), so straight-line vector code without calls
+is still cut into pieces (one per normalisation). `frame:` lines (2.1) come first. Limits: the pairing is the aligner's (seqmatch over the masked shapes), so code in
 another order shows as a `-` block in one region and a `+` block in another; the rows say where the two sides
 differ, not why. Test: `tests/probes/neartriage_regions.py`.
 
@@ -202,7 +222,17 @@ line was `structure` or `calls`), and it is fixed with a flag or one declaration
 | `both sides have SSE scalar code .., but the draft does N arithmetic operations on x87 .. and the original M` | SSE scalar code on both sides (so both have the flag), and one side with at least 2 more and twice as many x87 arithmetic instructions (fadd, fmul, fdiv, fsqrt ..) | a double in that side's expressions: under `/arch:SSE` only float arithmetic is SSE (x87.md 10 rule 6, crit1500-values.md T4); a `1.0` literal, `sqrt()`, a double local |
 | `slot sharing is off in the original` (or `in the draft`) | the frame at least 64 bytes and 1.5 times larger, and at least 3 more and 1.5 times as many distinct local slots whose address a `lea` takes (push depth removed, as `c2slots.py orig`) | c2 has no per-function switch; the two known causes are in slots.md 1a: class temporaries written in the function's own body (one slot each) against the same in inline helpers or as named block locals (shared), and on cl 14.00 / 15.00 one access to a volatile object anywhere in the function |
 
-The last line is a statement about counts, not a proof that no two temporaries overlap; `c2trace.py slots SRC --func F
+After them come the `counts:` lines, read from the two listings' opcode counts:
+
+- `opcode counts, original vs draft (the largest differences): movss 929 vs 675, fld 20 vs 47, divss 11 vs 2`: up to
+  eight opcodes whose counts differ by 3 or more and by a tenth, largest difference first (pads left out). The two
+  float lines above are read from the same counts.
+- `the draft has N more store(s) to frame slots and M more load(s) from them`: moves (`mov`, `movss`, `movaps`,
+  `fstp`, `fld` ..) to and from `[esp+..]` / `[ebp-..]`. A value stored and read back is an object on that side (a
+  class temporary, a by-value argument or result, a local whose address is taken) where the other side has a scalar
+  in a register; what the code says about which: docs/c2/x87.md 13.
+
+The `slot sharing` line is a statement about counts, not a proof that no two temporaries overlap; `c2trace.py slots SRC --func F
 --orig orig.s` shows the draft's colours beside the original's slots. `--json` has the lines under `frame`; with
 `--by-case` they are the first notes. Test: `tests/probes/neartriage_frame.py`.
 

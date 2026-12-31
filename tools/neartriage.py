@@ -7,8 +7,10 @@ usage: neartriage.py ORIG DRAFT [--func F] [--src SRC] [--json OUT] [-v] [-- FLA
        neartriage.py --image EXE --va VA --size N [--cold VA:SIZE,..] DRAFT [--func F] [...]
        neartriage.py ORIG DRAFT --by-case [--image EXE] [...]          one row per switch case (big switch functions)
        neartriage.py ORIG DRAFT --regions [--min-lines N] [--top K]    region by region: counts, opcodes, differing blocks
+       neartriage.py ORIG DRAFT --regions --region K                   one region in full, side by side, masked compare
        neartriage.py listing OBJ [--func F] [-o OUT.s]                 an object's function as `VA mnemonic operands`,
                                                                        relocation names in place
+       neartriage.py listing SNIPPET.cpp --func F [--c2 BUILD] -- FLAGS   the same after compiling it: try a shape
        neartriage.py batch DIR|MANIFEST.jsonl [--json OUT] [--rows] [-v]
        neartriage.py perturb ORIG.s KIND [--seed S] [-o OUT.s]       a synthetic near miss of a known class
        (any form: --c2 BUILD; x64 is --c2 17.00)
@@ -1692,7 +1694,7 @@ def regions(A, B, min_lines=3):
     reg_of, r = [], 0
     for i, x in enumerate(A):
         reg_of.append(r)
-        if x.mn == "call" or is_jump(x.mn) or x.mn in ("ret", "retn") or \
+        if x.mn == "call" or is_jump(x.mn) or x.mn in ("ret", "retn", "fsqrt", "sqrtss", "sqrtsd", "sqrtps") or \
                 x.mn in CMPS and not (i + 1 < len(A) and (is_jcc(A[i + 1].mn) or cond(A[i + 1].mn))):
             r += 1
     nreg = (reg_of[-1] + 1) if reg_of else 0
@@ -1759,7 +1761,51 @@ def regions(A, B, min_lines=3):
         out.append(dict(region=reg_of[i0] if reg_of else 0, orig_at=where(A, i0), lines=lines,
                         missing=sum(1 for m in h if m[1] == 0), extra=sum(1 for m in h if m[1] == 1)))
     return dict(rows=rows, hunks=out, n=nreg, same=nreg - len(rows), paired=len(pairs), missing=len(miss),
-                extra=len(extra), sizes=[len(A), len(B)])
+                extra=len(extra), sizes=[len(A), len(B)], reg_of=reg_of, breg=breg, pairs=pairs)
+
+
+def region_full(A, B, r, k):
+    """Region k side by side, every line: `=` the same instruction on both sides, `~` the same once registers, frame
+    slots and targets are masked (both texts shown), `-` only in the original, `+` only in the draft."""
+    ia = [i for i, q in enumerate(r["reg_of"]) if q == k]
+    jb = [j for j, q in enumerate(r["breg"]) if q == k]
+    if not ia and not jb:
+        return ["no region %d: the original has regions 0 .. %d" % (k, r["n"] - 1)]
+    text = lambda x: ("%s %s" % (x.mn, ", ".join(o.text for o in x.ops))).strip()
+    at = lambda x: ("0x%x" % x.va) if x.va is not None else ""
+    pj = {i: j for i, j in r["pairs"]}
+    out, done, j0 = [], set(), 0
+    jb_set = set(jb)
+
+    def flush(upto):                    # the draft's own lines before draft index `upto`
+        nonlocal j0
+        for j in jb:
+            if j0 <= j < upto and j not in done and j not in pj.values():
+                out.append("+ %-10s %-10s %s" % ("", at(B[j]), text(B[j])))
+                done.add(j)
+        j0 = max(j0, upto)
+    paired_b = set(pj.values())
+    for i in ia:
+        j = pj.get(i)
+        if j is None:
+            out.append("- %-10s %-10s %s" % (at(A[i]), "", text(A[i])))
+            continue
+        for q in jb:
+            if q < j and q not in done and q not in paired_b:
+                out.append("+ %-10s %-10s %s" % ("", at(B[q]), text(B[q])))
+                done.add(q)
+        ta, tb = text(A[i]), text(B[j])
+        out.append("%s %-10s %-10s %s" % ("=" if ta == tb else "~", at(A[i]), at(B[j]),
+                                          ta if ta == tb else "%-44s | %s" % (ta, tb)))
+        done.add(j)
+    for q in jb:
+        if q not in done and q not in paired_b:
+            out.append("+ %-10s %-10s %s" % ("", at(B[q]), text(B[q])))
+    n = collections.Counter(x[0] for x in out)
+    return ["region %d: original %d instruction(s), draft %d; %d equal, %d equal up to registers / slots / targets (~), "
+            "%d only in the original (-), %d only in the draft (+)" % (k, len(ia), len(jb), n["="], n["~"], n["-"],
+                                                                        n["+"]),
+            "  %-10s %-10s" % ("original", "draft")] + out
 
 
 def show_regions(r, top=30, min_lines=3):
@@ -1796,16 +1842,54 @@ X87_ARITH = re.compile(r"f(?:i?add|i?mul|i?subr?|i?divr?|addp|mulp|subr?p|divr?p
 SSE_SCALAR = re.compile(r"(?:mov|add|sub|mul|div|sqrt|min|max|u?comi|rsqrt|rcp)s[sd]$|cvt\w+$")
 
 
+FRAME_MOVE = re.compile(r"(?:mov|movs[sd]|mov[au]ps|movq|movdq[au]|fstp?|fld)$")
+FRAME_SLOT = re.compile(r"\[(?:[er]sp(?: \+ [^\]]+)?|[er]bp - [^\]]+)\]")
+
+
+def first_tag(d):
+    """A first line with its tag: `counts:` for the opcode counts, `frame:` for the rest."""
+    return ("counts: " if d.startswith("opcode counts") or " more store(s) to frame slots" in d else "frame: ") + d
+
+
+def count_lines(fa, fb):
+    """The largest per-opcode count differences, and what they say when it is plain: more values stored to and
+    reloaded from frame slots on one side (temporaries one side keeps in memory)."""
+    ca, cb = fa["mn"], fb["mn"]
+    d = sorted(((abs(ca[m] - cb[m]), m) for m in set(ca) | set(cb)
+                if abs(ca[m] - cb[m]) >= 3 and 10 * abs(ca[m] - cb[m]) >= max(ca[m], cb[m]) and
+                m not in ("nop", "int3", "npad")), reverse=True)
+    out = []
+    if d:
+        out.append("opcode counts, original vs draft (the largest differences): " +
+                   ", ".join("%s %d vs %d" % (m, ca[m], cb[m]) for _n, m in d[:8]))
+    ds, dl = fb["stores"] - fa["stores"], fb["loads"] - fa["loads"]
+    if abs(ds) >= 3 and 10 * abs(ds) >= max(fa["stores"], fb["stores"]) and (ds > 0) == (dl >= 0) or \
+            abs(dl) >= 3 and 10 * abs(dl) >= max(fa["loads"], fb["loads"]) and (dl > 0) == (ds >= 0):
+        more = "the draft" if ds + dl > 0 else "the original"
+        out.append("%s has %d more store(s) to frame slots and %d more load(s) from them (stores %d vs %d, loads %d vs "
+                   "%d, original vs draft): temporaries it keeps in memory. A value stored and read back is an "
+                   "object on that side (a class temporary, a by-value argument or result, a local whose address is "
+                   "taken) where the other side has a scalar in a register: `--regions` shows where" % (
+                       more, abs(ds), abs(dl), fa["stores"], fb["stores"], fa["loads"], fb["loads"]))
+    return out
+
+
 def frame_facts(lst):
     """What a listing says about its function's frame: gs (a /GS cookie), eh (an EH registration through fs:[0]),
     align (N of `and esp, -N` in the prologue, 0 without), frame (sub esp, N), taken / sites (distinct local slots whose
     address is taken with lea, and the lea instructions that do it; x86, None when the depth walk fails)."""
-    f = dict(gs=False, eh=False, align=0, frame=None, taken=None, sites=0, x87=0, sse=0, sse2=0, x87ops=0, sseops=0)
+    f = dict(gs=False, eh=False, align=0, frame=None, taken=None, sites=0, x87=0, sse=0, sse2=0, x87ops=0, sseops=0,
+             mn=collections.Counter(), stores=0, loads=0)
     try:
         ct = tsweep.cs_text(lst)
     except Exception:
         return f
     for k, ((mn, ops), raw) in enumerate(zip(ct, lst)):
+        f["mn"][mn] += 1
+        if FRAME_MOVE.match(mn):                # a value put into a frame slot / read back from one
+            o = ops.split(", ")
+            f["stores"] += bool(FRAME_SLOT.search(o[0])) and (len(o) > 1 or mn.startswith("fst"))
+            f["loads"] += bool(len(o) > 1 and FRAME_SLOT.search(o[1]) or mn == "fld" and FRAME_SLOT.search(o[0]))
         if X87_FLOAT.match(mn):
             f["x87"] += 1
             f["x87ops"] += bool(X87_ARITH.match(mn))
@@ -1874,7 +1958,7 @@ def frame_lines(fa, fb):
         out[-1] += ". Fix this first: every later class is measured through it"
     out += [fl] if fl and "/arch" not in fl else []
     share = sharing_line(fa, fb)
-    return out + ([share] if share else [])
+    return out + ([share] if share else []) + count_lines(fa, fb)
 
 
 def float_line(fa, fb):
@@ -1961,7 +2045,7 @@ def triage(orig_lst, draft_lst, ctx=None):
 
 def show(name, r, verbose=False):
     for d in r.get("frame") or []:          # before any class: the classes below are measured through these
-        print("%-24s frame: %s" % (name, d))
+        print("%-24s %s" % (name, first_tag(d)))
     cls = r["class"] + ("/" + r["sub"] if r.get("sub") else "")
     other = ", ".join("%s %d" % kv for kv in r["components"].items() if kv[0] != r["class"])
     print("%-24s %-28s bdiff %-4s n %d/%d%s" % (name, cls, r.get("bdiff"), r["n"][0], r["n"][1],
@@ -2490,10 +2574,29 @@ def main(argv=None):
         ap = argparse.ArgumentParser(prog="neartriage.py listing", description="one function of a COFF object in the "
                                      "orig.s form (`VA mnemonic operands`) with relocation names: a draft's listing "
                                      "without a /FAsc compile or a script of your own (neartriage.md 1.3)")
-        ap.add_argument("obj")
+        ap.add_argument("obj", help="an object, or a source file (.c .cpp .cc .cxx): compiled first with the flags "
+                        "after `--` (`listing SNIPPET.cpp --func F --c2 BUILD -- /O2 /arch:SSE`: try a shape)")
         ap.add_argument("--func", help="decorated name or a part of one (default: the largest function)")
         ap.add_argument("-o", help="write to this file instead of stdout")
+        flags = flags.split() if flags else []      # (what followed `--`, taken out above)
         a = ap.parse_args(argv[1:])
+        if a.obj.lower().endswith((".c", ".cpp", ".cc", ".cxx")):
+            import subprocess
+            d = tempfile.mkdtemp(prefix="ntlist_")
+            obj = os.path.join(d, os.path.splitext(os.path.basename(a.obj))[0] + ".obj")
+            env = dict(os.environ)
+            if c2build.table() is not None:
+                env["C2_BUILD"] = c2build.name()
+            r = subprocess.run([sys.executable, os.path.join(HERE, "msvc.py"), "cl", "/nologo", "/c"] +
+                               (flags or ["/O2"]) + ["/Fo" + obj, os.path.abspath(a.obj)], capture_output=True,
+                               text=True, env=env)
+            if not os.path.exists(obj):
+                sys.stderr.write(r.stdout[-3000:] + r.stderr[-1000:])
+                sys.stderr.write("neartriage listing: the compile failed (cl %s; flags %s)\n" % (
+                    c2build.name() if c2build.table() is not None else "14.00, the default: --c2 BUILD for another",
+                    " ".join(flags or ["/O2"])))
+                return 2
+            a.obj = obj
         lines, name = obj_listing(a.obj, a.func)
         text = "".join(x + "\n" for x in lines)
         if a.o:
@@ -2513,6 +2616,8 @@ def main(argv=None):
                     help="a big function region by region (cut at the original's calls, compares and branches): the "
                          "instruction counts and opcode differences per region, then the differing blocks with "
                          "registers, frame slots and targets masked")
+    ap.add_argument("--region", type=int, metavar="K",
+                    help="--regions: region K alone, every line side by side (= same, ~ same up to registers / slots)")
     ap.add_argument("--min-lines", type=int, default=3, help="--regions: print differing blocks of N or more lines (3)")
     ap.add_argument("--top", type=int, default=30, help="--regions: the N regions with the largest differences (30)")
     ap.add_argument("--va")
@@ -2540,7 +2645,7 @@ def main(argv=None):
         import neartriage_cases
         rows, notes, n = neartriage_cases.run(orig, lst, ctx, Img(a.image).read if a.image else None)
         notes = [x for y in (orig, lst) for x in [getattr(y, "dropped", None)] + getattr(y, "notes", []) if x] + notes
-        notes = ["frame: " + x for x in frame_lines(frame_facts(orig), frame_facts(lst))] + notes
+        notes = [first_tag(x) for x in frame_lines(frame_facts(orig), frame_facts(lst))] + notes
         if not n:
             notes.append("no switch found on both sides: the row is the function in walk order")
         neartriage_cases.show(rows, notes, a.v)
@@ -2548,12 +2653,16 @@ def main(argv=None):
             with open(a.json, "w") as fo:
                 json.dump(dict(rows=rows, notes=notes), fo, indent=1, sort_keys=True)
         return 0
-    if a.regions:
+    if a.regions or a.region is not None:
         A, B = sides(orig, lst)
         for d in frame_lines(frame_facts(orig), frame_facts(lst)):
-            print("%-24s frame: %s" % (os.path.basename(draft), d))
+            print("%-24s %s" % (os.path.basename(draft), first_tag(d)))
         rr = regions(A, B, a.min_lines)
+        if a.region is not None:
+            print("\n".join(region_full(A, B, rr, a.region)))
+            return 0
         show_regions(rr, a.top, a.min_lines)
+        print("\none region in full, side by side: --regions --region K")
         if a.json:
             with open(a.json, "w") as fo:
                 json.dump(rr, fo, indent=1, sort_keys=True)

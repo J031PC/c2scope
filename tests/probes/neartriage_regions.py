@@ -29,8 +29,35 @@ def neartriage_regions_tests():
                        capture_output=True, text=True, cwd=HERE)
     check("neartriage --regions: two equal listings have no differing region and no block",
           ("9; 9 with nothing on one side only" in r.stdout, "0 block(s)" in r.stdout), (True, True))
+    r = subprocess.run([sys.executable, nt, os.path.join(D, "alias_orig.s"), os.path.join(D, "alias_draft.s"), "--regions",
+                        "--region", "0"], capture_output=True, text=True, cwd=HERE)
+    r2 = subprocess.run([sys.executable, nt, os.path.join(D, "alias_orig.s"), os.path.join(D, "alias_draft.s"),
+                         "--region", "44"], capture_output=True, text=True, cwd=HERE)
+    check("neartriage --regions --region K: one region in full, side by side, each line = / ~ / - / + with both "
+          "addresses; a region that does not exist says which there are",
+          ("region 0: original 3 instruction(s), draft 5; 3 equal" in r.stdout,
+           [x[:1] for x in r.stdout.splitlines() if x[:2] in ("= ", "+ ", "- ", "~ ")],
+           "= 0x401003   0xa        call T" in r.stdout, "no region 44: the original has regions 0 .. 8" in r2.stdout),
+          (True, ["=", "=", "+", "+", "="], True, True))
     if lacking("rules"):
         return
+    # the first lines' opcode counts: value-returning operators against member-by-member code (x87.md 13 rule 3)
+    obj = os.path.join(d, "c.obj")
+    subprocess.run([sys.executable, os.path.join(HERE, "tools", "msvc.py"), "cl", "/nologo", "/c", "/O2", "/TP", "/GS-",
+                    "/arch:SSE", "/fp:fast", "/Fo" + obj, os.path.join(HERE, "tests", "data", "rules", "RX_ssecls.cpp")],
+                   capture_output=True, cwd=HERE)
+    for fn in ("w3", "w3b", "w1b", "w1d"):
+        subprocess.run([sys.executable, nt, "listing", obj, "--func", "?%s@@" % fn, "-o", os.path.join(d, fn + ".s")],
+                       capture_output=True, text=True, cwd=HERE)
+    r = subprocess.run([sys.executable, nt, os.path.join(d, "w3b.s"), os.path.join(d, "w3.s")], capture_output=True,
+                       text=True, cwd=HERE)
+    if VERBOSE:
+        print(r.stdout[:1500])
+    check("neartriage: the largest opcode count differences are a first line (`counts:`), and more stores to / loads "
+          "from frame slots on one side is said as temporaries kept in memory",
+          ("counts: opcode counts, original vs draft (the largest differences): mov 3 vs 9" in r.stdout,
+           "counts: the draft has 3 more store(s) to frame slots and 3 more load(s) from them" in r.stdout,
+           r.stdout.find("counts: ") < r.stdout.find("structure")), (True, True, True))
     src = os.path.join(HERE, "tests", "data", "neartriage_frame", "frame.cpp")
     obj, asm = os.path.join(d, "f.obj"), os.path.join(d, "f.asm")
     subprocess.run([sys.executable, os.path.join(HERE, "tools", "msvc.py"), "cl", "/nologo", "/c", "/O2", "/TP", "/GS-",
@@ -51,3 +78,25 @@ def neartriage_regions_tests():
 
 
 neartriage_regions_tests()
+
+
+def neartriage_listing_src_tests():
+    # `listing SNIPPET.cpp --func F -- FLAGS`: compile and print (the "try a shape" command)
+    if X64 or ARCH or lacking("rules"):
+        return
+    nt = os.path.join(HERE, "tools", "neartriage.py")
+    src = os.path.join(HERE, "tests", "data", "rules", "RX_ssecls.cpp")
+    r = subprocess.run([sys.executable, nt, "listing", src, "--func", "?w3b@@", "--", "/O2", "/TP", "/arch:SSE", "/fp:fast",
+                        "/GS-"], capture_output=True, text=True, cwd=HERE)
+    d = tempfile.mkdtemp(prefix="ntsrc_")
+    bad = os.path.join(d, "bad.cpp")
+    open(bad, "w").write("int f(int a) { return nowhere(a); }\n")
+    r2 = subprocess.run([sys.executable, nt, "listing", bad, "--func", "f"], capture_output=True, text=True, cwd=HERE)
+    check("neartriage listing SNIPPET.cpp --func F -- FLAGS: the snippet is compiled with the flags and the function "
+          "printed; a compile error is shown with the compiler it ran under",
+          (r.stdout.startswith("00000000 mov eax, dword ptr [esp + 8]"), r.stdout.count("addss"), r.stdout.count("ret"),
+           r2.returncode, "C3861" in r2.stderr, "neartriage listing: the compile failed (cl " in r2.stderr),
+          (True, 6, 1, 2, True, True))
+
+
+neartriage_listing_src_tests()
