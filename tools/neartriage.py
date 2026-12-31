@@ -1718,7 +1718,7 @@ def pick_func(path, func, va=None):
     return best
 
 
-def read_obj(path, func=None, va=None):
+def read_obj(path, func=None, va=None, osize=None, strict=False):
     """(listing_instrs-like result, symbol) of one function of a COFF object: its bytes decoded with capstone, the
     fields under a relocation masked as they are in a /FAsc listing. Jump tables are left out (kept in
     `jt` / `bt`), and so is the fill after the last instruction. A split function's cold part (coff.Object.cold: another
@@ -1737,7 +1737,27 @@ def read_obj(path, func=None, va=None):
     elif not names:
         raise SystemExit("neartriage: %s defines no function" % path)
     else:
-        name = va and named_after(names, va) or max(ob.functions, key=lambda f: f[3])[0]
+        name = va and named_after(names, va)
+        picked = None
+        if not name and strict and len(names) > 1:
+            # several functions and none asked for: the one whose size is clearly nearest the original's, said; else
+            # none (the largest was taken before, silently: another function compared, 0.6% in place)
+            by = sorted(ob.functions, key=lambda f: (abs(f[3] - osize) if osize else -f[3], f[0]))
+            d0 = abs(by[0][3] - osize) if osize else None
+            d1 = abs(by[1][3] - osize) if osize else None
+            if osize and d0 <= 0.15 * osize and d1 >= 3 * d0 + 16:
+                name = by[0][0]
+                picked = ("draft function %s (%d bytes) picked from the %d functions of %s: the nearest to the "
+                          "original's size (about %d bytes; the next nearest, %s, has %d). --func NAME picks another" % (
+                              name, by[0][3], len(names), os.path.basename(path), osize, by[1][0], by[1][3]))
+            else:
+                raise SystemExit(
+                    "neartriage: %s defines %d functions and none is clearly the original's (%s): give --func NAME. "
+                    "Nearest in size first:\n%s%s" % (
+                        path, len(names), "about %d bytes" % osize if osize else "its size is not known",
+                        "\n".join("  %6d bytes  %s" % (f[3], f[0]) for f in by[:20]),
+                        "\n  .. (%d more)" % (len(by) - 20) if len(by) > 20 else ""))
+        name = name or max(ob.functions, key=lambda f: f[3])[0]
     _n, si, start, size = next(f for f in ob.functions if f[0] == name)
     cold, warn = ob.cold(name)
     parts, base = [(si, start, start + size, 0)], (size + 15) & ~15     # (section, start, end, our address of its start)
@@ -1762,6 +1782,8 @@ def read_obj(path, func=None, va=None):
     out.decoded, out.addrs, out.relocs = [], [], True
     out.symat = None if X64 else {}
     out.notes = ["%s: warning: %s" % (os.path.basename(path), w) for w in warn]
+    if not func and locals().get("picked"):
+        out.notes.insert(0, picked)
     heads, bytetabs = set(), set()              # code addresses jumped to; other tables' addresses
     for s, lo, hi, b in parts:
         code, at, end = ob.sections[s]["data"][lo:hi], b, b + hi - lo
@@ -1892,10 +1914,10 @@ def obj_listing(path, func=None):
     return lines, name
 
 
-def read_draft(path, func=None, va=None):
+def read_draft(path, func=None, va=None, osize=None, strict=False):
     import coff
     if coff.is_object(path):
-        return read_obj(path, func, va)
+        return read_obj(path, func, va, osize, strict)
     if is_listing(path):
         f = pick_func(path, func, va)
         lst = tsweep.listing_instrs(path, f)
@@ -3246,7 +3268,16 @@ def main(argv=None):
             ap.error("--image and --cold go with one DRAFT, --va and --size (--image also with --by-case)")
         orig_path, draft = a.files
         orig = read_orig(orig_path, func=a.func)
-    lst, f = read_draft(draft, a.func, getattr(orig, "va0", None))
+    try:
+        osize = orig.addrs[-1] - orig.addrs[0] + 1 if len(orig.addrs) > 1 else None
+    except Exception:
+        osize = None
+    lst, f = read_draft(draft, a.func, getattr(orig, "va0", None), osize, True)
+    if f:                                       # the draft's function, always named (an object holds many): on
+        # stdout when the tool chose it, on stderr when --func named it (the rows' first line stays the verdict)
+        print("%-24s draft function: %s" % (os.path.basename(draft), f), file=sys.stdout if not a.func else sys.stderr)
+        for n_ in [x for x in getattr(lst, "notes", []) if x.startswith("draft function ")]:
+            print("%-24s note: %s" % (os.path.basename(draft), n_))
     ctx = dict(src=a.src, func=a.func or f, orig=orig_path or "orig.s", draft=draft, flags=flags)
     if a.by_case:
         import neartriage_cases

@@ -290,6 +290,11 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   `add esp` of such a frame is its release like any other.
 - `--regions --region K` prints that region only: the function-wide `frame:` / `counts:` first lines come with the
   run without `--region`.
+- An object as the draft, without `--func`: with one function it is taken; with several, the one named after the
+  original's address, else the one whose size is clearly nearest the original's (within 15%, the next nearest at
+  least three times as far), named on line one (`draft function: ?big@@..`) with a note; otherwise the run stops
+  and lists the functions with their sizes (`give --func NAME`). With `--func` the name goes to stderr. (Before,
+  the largest function was compared without a word.)
 - `calls (arguments)` needs one call site on both sides: the two calls are each other's pair, the instruction
   before each call's argument set-up is too, and the callees' names agree where both listings have names. Pops
   after two different calls print `the pops after two different calls were paired .. : not compared`.
