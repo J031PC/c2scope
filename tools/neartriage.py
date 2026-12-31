@@ -2191,6 +2191,7 @@ def addend_values(res, orig_lst, draft_lst):
         return
     n = len({r[1] for r in rows})
     res["addend_text"] = ("%d relocated field(s) read another offset of the same symbol than the original's "
+                          "(another member; a symbol seen at one address elsewhere: another global or constant here) "
                           "(draft against original): %s" % (n, "; ".join(
                               t.replace("against the original's", "against") for t in tsweep.addend_text(rows))))
     comp = dict(res["components"])

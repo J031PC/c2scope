@@ -911,7 +911,11 @@ bytes. The names available are listed in the script's docstring:
   the function (nothing to compare it with); our side without relocation names (a listing with no `.obj` beside it,
   two orig.s listings); x64 (rip-relative fields); c2force's `--score regions` slices; rdiff (an exchange is a register
   choice for it: rdiff 0, bdiff 2). An original that is a listing or object too is compared by its own symbol and
-  addend. Test: tests/probes/bdiff_addend.py. Validation
+  addend. A row is not always another member: where the original has another global, constant or string at that
+  place than our symbol (`__real@3d4ccccd +0 against the original's -3564`), the field also disagrees with the
+  symbol's address elsewhere in the function. On 60 Mount & Blade near-miss pairs (bdiff 2 to 1,708) it added 27
+  to the scores: float constants, a string, a global pointer's neighbour, and one exchanged pair of members (the
+  rows' text only; the listings were not read against them). Test: tests/probes/bdiff_addend.py. Validation
   (2026-11-12, 2.3k listings of 146 functions, cmpobj byte verdicts): bdiff 0 never had differing bytes, every byte
   match had bdiff 0, and on the benchmark functions bdiff ranked the byte-best variant at least as high as regdiff
   on 64 of 65 by cmpobj bytes and 66 of 66 by aligned bytes. The shift term was kept because it beat the same
