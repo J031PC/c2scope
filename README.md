@@ -129,6 +129,7 @@ Which tool works on which compiler build: [docs/c2/support-matrix.md](docs/c2/su
 | `tools/ncolsim.py` | NColor's model, offline: `replay`/`sim`, `whatif` register edits (prio/bucket/app/split), IL-only inputs. On 60 generated functions made after its last change it gives c2's register for every value (1241 of 1241 on VS2012 x64, 1263 of 1263 on VS2022 x64) | docs/c2/ncolor.md, measured in 12.8 |
 | `tools/ncolspill.py` | split/spill report of an export + frame load/store side-by-side for two listings | docs/c2/ncolor.md §13 |
 | `tools/regback.py` | the register allocator run backwards: the condition each of the original's registers needs, and which draft variables the original did not have | docs/c2/regback.md |
+| `tools/callset.py` | per callee: calls in the original against calls in the draft (which side inlines it), two listings | docs/c2/callset.md |
 | `tools/callform.py` | call census by dispatch form, two listings: missing block vs allocator in one command | docs/c2/callform.md |
 | `tools/tsweep.py` | variant sweep scored by trace numbers and aligned register diff | tracer.md |
 | `tools/helpersweep.py` | finds inline-helper rewrites that fix a colouring order without code change | tracer.md, frontend.md |

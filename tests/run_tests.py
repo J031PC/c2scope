@@ -6363,6 +6363,43 @@ def opsites_sse_nary_tests():
 opsites_sse_nary_tests()
 
 
+def callset_tests():
+    """tools/callset.py (docs/c2/callset.md): tests/data/callset/orig.cpp calls Q::mul three times and expands Q::dot;
+    draft.cpp the reverse. The original's listing gets addresses for its call targets, as a game's has."""
+    if X64 or ARCH:
+        return
+    d = tempfile.mkdtemp(prefix="callset_")
+    D = os.path.join(HERE, "tests", "data", "callset")
+    for v in ("orig", "draft"):
+        subprocess.run([sys.executable, os.path.join(HERE, "tools", "msvc.py"), "cl", "/nologo", "/c", "/O2", "/TP", "/FAsc",
+                        "/Fa" + os.path.join(d, v + ".asm"), "/Fo" + os.path.join(d, v + ".obj"), os.path.join(D, v + ".cpp")],
+                       capture_output=True, cwd=HERE)
+    import tsweep
+    lst = tsweep.listing_instrs(os.path.join(d, "orig.asm"), "?f@@YAMPBUQ@@0H@Z")
+    names, rows = {}, []
+    for a_, (mn, ops), raw in zip(lst.addrs, tsweep.cs_text(lst), lst):
+        if mn == "call":
+            ops = "0x%x" % (0x500000 + 0x1000 * names.setdefault(raw[1], len(names)))
+        rows.append("%08x %s %s\n" % (0x401000 + a_, mn, ops))
+    with open(os.path.join(d, "orig.s"), "w") as f:
+        f.writelines(rows)
+    got = []
+    for dr in ("draft.asm", "draft.obj"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "callset.py"), os.path.join(d, "orig.s"),
+                            os.path.join(d, dr), "--func", "?f@@YAMPBUQ@@0H@Z"], capture_output=True, text=True, cwd=HERE)
+        if VERBOSE:
+            print(r.stdout[-900:], r.stderr[-400:])
+        # (cl 13.10 keeps one of the three mul calls in the draft: `?mul.. = 0x500000  3  1`)
+        got.append((bool(re.search(r"0x500000(?: \(never aligned with a draft call\))?\s+3\s+[01]\s", r.stdout)),
+                    bool(re.search(r"\?dot@Q@@QBEMABU1@@Z \(never aligned\)\s+0\s+2", r.stdout)),
+                    bool(re.search(r"\?ext@@YAHH@Z = 0x501000\s+1\s+1", r.stdout))))
+    check("callset: per callee the calls of the original and of the draft, names paired through the aligned calls "
+          "(listing and object)", got, [(True, True, True)] * 2)
+
+
+callset_tests()
+
+
 def addrwhy17_tests():
     """addrwhy.py on cl 17.00 x64 (docs/c2/symkeys.md 14): tests/data/addr17/scaled.cpp (`[rax+rcx*8]`: NColor's local
     priority gives the loaded base rax first) and unscaled.cpp (`[rdi+rdx+0x10]`: the folded OPADD's sort, K25), each

@@ -1272,7 +1272,8 @@ def _next_step(res, ctx):
         "match": "",
         "structure": "%slift.py %s --func %s --asm-vs %s -- %s   (what the original computes; judge.py --listing "
                      "for equivalence)" % (u, S, F, O, FL),
-        "calls": "%scallform.py %s %s --targets" % (u, O, D),
+        "calls": "%scallset.py %s %s --func F  (per callee: calls in the original / in the draft, which side expands it "
+                 "inline); dispatch forms: %scallform.py %s %s --targets" % (u, O, D, u, O, D),
         "tail-merge": "%sc2trace.py merges %s --func %s --pairs -- %s   (then c2force --derive flow)" % (u, S, F, FL),
         "saved-set": "%sicount.py %s --func %s --asm-vs %s -- %s   (one saved register more or fewer: "
                      "c2trace.py regs)" % (u, S, F, O, FL),
