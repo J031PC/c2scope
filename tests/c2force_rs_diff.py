@@ -1455,6 +1455,41 @@ def orig_rows64_cases():
     return n, bad
 
 
+def hookchk_cases():
+    """hookchk (lib.rs) against hookchk_py on each compiler set up here: the table's point and wrong addresses."""
+    import random
+    R = random.Random(67)
+    n = bad = 0
+    m = sys.modules.get("c2scope_py")
+    old = os.environ.get("C2_BUILD")
+    for b in ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00-x86", "13.00.9466", "12.00.8966"]:
+        if not C.c2_here(b):
+            continue
+        os.environ["C2_BUILD"] = b
+        try:
+            fp = C.c2trace.force_point("reg") if C.c2trace.c2build.table() else C.c2trace.FORCE14
+            fp = fp.get("reg", fp) if fp and "at" not in fp else fp
+            path = C.c2trace.c2build.orig_c2() if C.c2trace.c2build.table() else os.path.join(C.c2trace.ROOT, "Bin", "c2.dll")
+        finally:
+            if old is None:
+                os.environ.pop("C2_BUILD", None)
+            else:
+                os.environ["C2_BUILD"] = old
+        if not fp or fp.get("kind") == "ncol" or not os.path.exists(path):
+            continue
+        at = int(fp["at"], 16)
+        for d in [0, 1, 2, 3, -1, -2] + [R.randint(-0x8000, 0x8000) for _ in range(40)]:
+            f2 = dict(fp, at="%x" % (at + d))
+            a_ = C.hookchk_py(f2, path)
+            b_ = json.loads(m.c2force("hookchk", json.dumps({"path": path, "at": at + d})))
+            n += 1
+            if a_ != b_:
+                bad += 1
+                if bad <= 3:
+                    print("DIFF hookchk %s at %x\n  py %r\n  rs %r" % (b, at + d, a_[:4], b_[:4]))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1661,6 +1696,8 @@ def main():
         mn, mbad = x64_helper_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = orig_rows64_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = hookchk_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

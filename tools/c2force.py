@@ -8512,6 +8512,18 @@ def hookchk(build):
         return ["no force point"]
     if fp.get("kind") == "ncol":            # x64 NColor (17.00, T32 M3)
         return hookchk64(fp, path)
+    m = sys.modules.get("c2scope_py")
+    if m is not None and hasattr(m, "c2force") and not os.environ.get("C2SCOPE_PY"):
+        try:                                # hookchk_py's checks in Rust (lib.rs, hookchk)
+            return json.loads(m.c2force("hookchk", json.dumps({"path": path, "at": int(fp["at"], 16)})))
+        except (TypeError, ValueError, KeyError):
+            pass
+    return hookchk_py(fp, path)
+
+
+def hookchk_py(fp, path):
+    """hookchk's checks of the x86 register point, on pefile and capstone."""
+    import capstone, pefile
     pe = pefile.PE(path, fast_load=True)
     base = pe.OPTIONAL_HEADER.ImageBase
     img = pe.get_memory_mapped_image()

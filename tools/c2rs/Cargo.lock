@@ -30,6 +30,7 @@ name = "c2force"
 version = "0.1.0"
 dependencies = [
  "c2core",
+ "iced-x86",
  "indexmap",
  "metrics",
  "regex",

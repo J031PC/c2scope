@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "hookchk" => hookchk(inp["path"].as_str().unwrap_or(""), inp["at"].as_u64().unwrap_or(0)).map(|v| v.to_string()),
         "origrows64" => orig_rows64(inp["text"].as_str().unwrap_or("")).map(|v| v.to_string()),
         "resolvepad" => Ok(resolve_pad(&inp).to_string()),
         "inlinecands" => Ok(inline_cands(&inp).to_string()),
@@ -318,4 +319,87 @@ fn orig_rows64(text: &str) -> Result<serde_json::Value, String> {
         }
     }
     Ok(json!(rows))
+}
+
+/// A PE file as pefile's get_memory_mapped_image gives it: (image base, the mapped bytes, .text's rva range).
+fn pe_image(path: &str) -> Result<(u64, Vec<u8>, usize, usize), String> {
+    let d = std::fs::read(path).map_err(|e| format!("{}: {}", path, e))?;
+    let u16at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize).ok_or("short PE file".to_string());
+    let u32at = |o: usize| d.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize).ok_or("short PE file".to_string());
+    let pe = u32at(0x3c)?;
+    if d.get(pe..pe + 4) != Some(b"PE\0\0") || u16at(pe + 24)? != 0x10b {
+        return Err("not a 32-bit PE file".to_string());
+    }
+    let (nsec, optsz) = (u16at(pe + 6)?, u16at(pe + 20)?);
+    let base = u32at(pe + 24 + 28)? as u64;
+    let hdr = u32at(pe + 24 + 60)?;
+    let mut img: Vec<u8> = d[..hdr.min(d.len())].to_vec();
+    let (mut lo, mut hi) = (0, 0);
+    for k in 0..nsec {
+        let h = pe + 24 + optsz + 40 * k;
+        let (vsize, va, rsize, raw) = (u32at(h + 8)?, u32at(h + 12)?, u32at(h + 16)?, u32at(h + 20)?);
+        if img.len() < va + vsize.max(rsize) {
+            img.resize(va + vsize.max(rsize), 0);
+        }
+        let n = rsize.min(d.len().saturating_sub(raw));
+        img[va..va + n].copy_from_slice(&d[raw..raw + n]);
+        if d.get(h..h + 8).map_or(false, |nm| nm.iter().take_while(|c| **c != 0).eq(b".text".iter())) && hi == 0 {
+            (lo, hi) = (va, va + vsize);
+        }
+    }
+    if hi == 0 {
+        return Err("no .text section".to_string());
+    }
+    Ok((base, img, lo, hi))
+}
+
+/// hookchk (c2force.py), the x86 register point at `at` in the pristine c2.dll `path`: the hooked instructions decode
+/// and are >= 5 bytes, a `mov [reg+0x10], reg` follows within 12 instructions, and no rel8 / rel32 jmp, jcc or call
+/// byte pattern in .text lands inside the displaced bytes. -> [problem]
+fn hookchk(path: &str, at: u64) -> Result<serde_json::Value, String> {
+    use iced_x86::{Code, Decoder, DecoderOptions, Instruction, OpKind, Register};
+    let (base, img, lo, hi) = pe_image(path)?;
+    let off = at.checked_sub(base).ok_or("the point is below the image base")? as usize;
+    let code = img.get(off..(off + 64).min(img.len())).ok_or("the point is outside the image")?;
+    let mut dec = Decoder::with_ip(32, code, at, DecoderOptions::NONE);
+    let mut ins: Vec<Instruction> = vec![];
+    while dec.can_decode() {
+        let i = dec.decode();
+        if i.is_invalid() {
+            break;
+        }
+        ins.push(i);
+    }
+    let (mut n, mut k, mut probs): (u64, usize, Vec<String>) = (0, 0, vec![]);
+    while n < 5 && k < ins.len() {
+        n += ins[k].len() as u64;
+        k += 1;
+    }
+    if n < 5 {
+        probs.push(format!("fewer than 5 bytes decode at {:x}", at));
+    }
+    let gp32 = |r: Register| r.is_gpr32();
+    if !ins.iter().take(12).any(|i| i.code() == Code::Mov_rm32_r32 && i.op0_kind() == OpKind::Memory && gp32(i.memory_base()) &&
+        i.memory_index() == Register::None && i.memory_displacement64() == 0x10 && i.segment_prefix() == Register::None && gp32(i.op1_register())) {
+        probs.push(format!("no `mov [gr+0x10], reg` (gr.color) within 12 instructions of {:x}", at));
+    }
+    let i32at = |o: usize| i32::from_le_bytes([img[o], img[o + 1], img[o + 2], img[o + 3]]) as i64;
+    for o in lo..hi.saturating_sub(1).min(img.len().saturating_sub(6)) {
+        let b = img[o];
+        let tg = if (b == 0xe8 || b == 0xe9) && o + 5 <= hi {
+            Some(base as i64 + o as i64 + 5 + i32at(o + 1))
+        } else if b == 0x0f && (0x80..=0x8f).contains(&img[o + 1]) && o + 6 <= hi {
+            Some(base as i64 + o as i64 + 6 + i32at(o + 2))
+        } else if (0x70..=0x7f).contains(&b) || b == 0xeb {
+            Some(base as i64 + o as i64 + 2 + (img[o + 1] as i8) as i64)
+        } else {
+            None
+        };
+        if let Some(t) = tg {
+            if (at as i64) < t && t < (at + n) as i64 {
+                probs.push(format!("{:x} may branch into the displaced bytes {:x}..{:x}", base as usize + o, at, at + n));
+            }
+        }
+    }
+    Ok(serde_json::json!(probs))
 }
