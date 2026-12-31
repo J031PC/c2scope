@@ -1843,6 +1843,40 @@ def unwind64_cases():
     return n, bad
 
 
+def spill_count_cases():
+    """spill_count (lib.rs) against spill_count_py on generated aligned listings."""
+    import random
+    if sys.modules.get("c2scope_py") is None:
+        return 0, 0
+    R = random.Random(113)
+    regs = ["eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "al", "bx", "xmm1", "st(1)"]
+    mems = ["dword ptr [esp + 0x10]", "dword ptr [ebp - 0x18]", "[esp]", "dword ptr [esi + 4]", "byte ptr [eax]",
+            "dword ptr [edi + ecx*4]", "dword ptr [ebx]"]
+    vars_ = ["_a", "_b", "s12", "t40", "k0"]
+    n = bad = 0
+    for case in range(2500):
+        def row():
+            mn = R.choice(["mov", "mov", "mov", "add", "lea", "cmp", "push", "ret", "movzx"])
+            return (mn, ", ".join(R.choice(regs + regs + mems + ["4"]) for _k in range(R.choice([0, 1, 2, 2, 2]))))
+        ours = [row() for _ in range(R.randint(1, 25))]
+        orig = [(m, ", ".join(R.choice(regs + mems) if R.random() < 0.5 else x for x in o.split(", ")) if o else o)
+                if R.random() < 0.85 else row() for m, o in ours]
+        if R.random() < 0.5:
+            orig.insert(R.randrange(len(orig) + 1), ("mov", "%s, %s" % (R.choice(regs), R.choice(mems))))
+        offs = [3 * k for k in range(len(ours))]
+        ops = {o: [(R.choice(regs), R.choice(vars_)) for _k in range(R.randint(1, 3))] for o in offs if R.random() < 0.8}
+        pairs = [(i, R.choice([i, i, i, i + 1])) for i in range(len(ours))]
+        pairs = [(i, j) for i, j in pairs if j < len(orig) and R.random() < 0.9]
+        a_ = C.spill_count_py(ours, orig, offs, ops, pairs)
+        b_ = C.spill_count(ours, orig, offs, ops, pairs)
+        n += 1
+        if a_ != b_:
+            bad += 1
+            if bad <= 3:
+                print("DIFF spill_count\n  ours %r\n  orig %r\n  ops %r\n  pairs %r\n  py %r\n  rs %r" % (ours, orig, ops, pairs, a_, b_))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -2064,8 +2098,9 @@ def main():
         n, bad = n + mn, bad + mbad
         mn, mbad = unspill_votes_cases()
         n, bad = n + mn, bad + mbad
+        mn, mbad = spill_count_cases()
+        n, bad = n + mn, bad + mbad
         mn, mbad = unwind64_cases()
-        print("unwind64 cases: %d" % mn)
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

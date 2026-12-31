@@ -5893,6 +5893,29 @@ def spill_votes(src, func, asm_vs, asm_func, cl, keep):
     offs = sorted(lst)
     ours = [regmap.norm((lst[o].split()[0], lst[o].split(None, 1)[1] if " " in lst[o] else "")) for o in offs]
     orig = [regmap.norm(x) for x in tsweep.orig_instrs(asm_vs)]
+    return spill_count(ours, orig, offs, ops, list(regmap.align(ours, orig)))
+
+
+def spill_count(ours, orig, offs, ops, pairs):
+    """spill_count_py in Rust (lib.rs, spill_count)."""
+    import regmap
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return spill_count_py(ours, orig, offs, ops, pairs)
+    try:
+        text = json.dumps({"ours": [list(x) for x in ours], "orig": [list(x) for x in orig], "offs": list(offs),
+                           "pairs": [list(x) for x in pairs],
+                           "ops": {str(o): [[r, regmap.regs_name(v)] for r, v in l] for o, l in ops.items()}})
+        if not text.isascii() or not all(type(o) is int for o in offs):
+            raise ValueError
+        return {n: (a, b) for n, a, b in json.loads(m.c2force("spillvotes", text))}
+    except (TypeError, ValueError):
+        return spill_count_py(ours, orig, offs, ops, pairs)
+
+
+def spill_count_py(ours, orig, offs, ops, pairs):
+    """The votes of spill_votes over the aligned pairs."""
+    import regmap
     mem, reg = collections.Counter(), collections.Counter()
     base_ = re.compile(r"\[(e[a-d]x|e[sd]i|ebp)(?: [+-] |\])")
 
@@ -5907,7 +5930,7 @@ def spill_votes(src, func, asm_vs, asm_func, cl, keep):
                     return reloaded(seq, q, regmap.wide(srcop))
                 return mn == "mov" and STACKMEM.match(srcop) is not None
         return False
-    for i, j in regmap.align(ours, orig):
+    for i, j in pairs:
         o = offs[i]
         if o not in ops or ours[i][0] != orig[j][0]:
             continue

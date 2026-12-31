@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "spillvotes" => spill_count(&inp).map(|v| v.to_string()),
         "unwind64" => unwind64(&inp).map(|v| v.to_string()),
         "unspillvotes" => unspill_votes(&inp).map(|v| v.to_string()),
         "hookmore" => hookmore::answer(&inp).map(|v| v.to_string()),
@@ -1134,4 +1135,91 @@ fn unwind64(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
     }
     sig.sort();
     Ok(serde_json::json!({"saved": saved, "frame": frame, "frags": frags, "sig": sig}))
+}
+
+/// spill_count_py (tools/c2force.py): the memory / register votes per value over regmap's aligned instructions.
+/// IN {ours, orig: [[mn, ops]] (normalised), offs: [offset per ours row], ops: {offset: [[register, name]]},
+/// pairs: [[i, j]]} -> [[name, memory votes, register votes]]
+fn spill_count(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    let side = |v: &serde_json::Value| -> Result<Vec<(String, String)>, String> {
+        v.as_array().ok_or("no listing")?.iter().map(|x| Ok((x[0].as_str().ok_or("mn")?.to_string(), x[1].as_str().ok_or("ops")?.to_string()))).collect()
+    };
+    let (ours, orig) = (side(&inp["ours"])?, side(&inp["orig"])?);
+    let reg = regex::Regex::new(r"^(?:\b(?:e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp|xmm[0-7]|mm[0-7])\b|\bst\(\d\))$").unwrap();
+    let stack = regex::Regex::new(r"^(?:\w+ ptr )?\[(?:esp|ebp)(?: [+-] (?:0x)?[0-9a-f]+)?\]$").unwrap();
+    let base = regex::Regex::new(r"\[(e[a-d]x|e[sd]i|ebp)(?: [+-] |\])").unwrap();
+    fn wide(r: &str) -> String {
+        let r = r.to_lowercase();
+        if r.starts_with("xmm") {
+            return r.chars().take(4).collect();
+        }
+        match r.as_str() {
+            "al" | "ah" | "ax" => "eax", "bl" | "bh" | "bx" => "ebx", "cl" | "ch" | "cx" => "ecx", "dl" | "dh" | "dx" => "edx",
+            "si" => "esi", "di" => "edi", "bp" => "ebp", x => x,
+        }.to_string()
+    }
+    let int = |r: &str| !(r.starts_with("xmm") || r.starts_with("mm") || r.starts_with("st("));
+    fn reloaded(seq: &[(String, String)], j: usize, r: &str, reg: &regex::Regex, stack: &regex::Regex) -> bool {
+        let lo = j.saturating_sub(6);
+        for q in (lo..j).rev() {
+            let (mn, ops) = &seq[q];
+            let dst = ops.split(',').next().unwrap_or("").trim();
+            if reg.is_match(dst) && wide(dst) == r {
+                let src = ops.split_once(',').map_or("", |x| x.1.trim());
+                if mn == "mov" && reg.is_match(src) {
+                    return reloaded(seq, q, &wide(src), reg, stack);
+                }
+                return mn == "mov" && stack.is_match(src);
+            }
+        }
+        false
+    }
+    let mut votes: Vec<(String, u64, u64)> = vec![];
+    let mut vote = |name: &str, mem: bool| {
+        let k = match votes.iter().position(|e| e.0 == name) {
+            Some(k) => k,
+            None => { votes.push((name.to_string(), 0, 0)); votes.len() - 1 }
+        };
+        if mem { votes[k].1 += 1 } else { votes[k].2 += 1 }
+    };
+    let offs = inp["offs"].as_array().ok_or("offs")?;
+    for p in inp["pairs"].as_array().ok_or("pairs")? {
+        let (i, j) = (p[0].as_u64().ok_or("pair")? as usize, p[1].as_u64().ok_or("pair")? as usize);
+        let (Some(a), Some(b), Some(o)) = (ours.get(i), orig.get(j), offs.get(i)) else { return Err("a pair outside the listings".to_string()) };
+        let Some(vars) = inp["ops"].get(o.to_string()).and_then(|x| x.as_array()) else { continue };
+        if a.0 != b.0 {
+            continue;
+        }
+        let (xa, xb): (Vec<&str>, Vec<&str>) = (a.1.split(',').map(|x| x.trim()).collect(), b.1.split(',').map(|x| x.trim()).collect());
+        if xa.len() != xb.len() {
+            continue;
+        }
+        for (k, x) in xa.iter().enumerate() {
+            if let (Some(ma), Some(mb)) = (base.captures(x), base.captures(xb[k])) {
+                for v in vars {
+                    let (r, name) = (v[0].as_str().ok_or("r")?, v[1].as_str().ok_or("name")?);
+                    if r == &ma[1] && int(r) {
+                        vote(name, reloaded(&orig, j, &mb[1], &reg, &stack) && !reloaded(&ours, i, r, &reg, &stack));
+                    }
+                }
+                continue;
+            }
+            if !reg.is_match(x) {
+                continue;
+            }
+            for v in vars {
+                let (r, name) = (v[0].as_str().ok_or("r")?, v[1].as_str().ok_or("name")?);
+                if r != wide(x) || !int(r) {
+                    continue;
+                }
+                if stack.is_match(xb[k]) {
+                    vote(name, true);
+                } else if reg.is_match(xb[k]) {
+                    let used = k > 0 || !["mov", "lea", "movzx", "movsx", "pop", "setne", "sete"].contains(&a.0.as_str());
+                    vote(name, used && reloaded(&orig, j, &wide(xb[k]), &reg, &stack) && !reloaded(&ours, i, r, &reg, &stack));
+                }
+            }
+        }
+    }
+    Ok(serde_json::json!(votes))
 }
