@@ -65,8 +65,15 @@ pulled in as well.
 - `<- WORSE than the source as it is` (every body found, the score above the base's): the original did not see
   this body, or saw a different one; the stand-in's gain has another cause (a register the stand-in's summary frees
   over the call, for one). `NOT reached` says look further down the chain; this says stop.
-- The declarations a pulled body needs (a global it names that the unit does not declare) are taken from the body's
-  own file or a header it includes by `"..."`: `declared for them (from the body's file): extern ..;`.
+- What a pulled body needs and the unit does not declare (C2065 / C3861 in that body, also in the callee asked for):
+  a file-scope variable of the body's own file becomes `extern ..;`; else the first header that file includes by
+  `"..."` (beside it or under an /I directory of the compile) whose text has the name is included
+  (`declared for them (from the body's file): #include "game/data/skill_cap.h"`). Not found: a line says what was
+  searched.
+- `<- NO CHANGE with the real body (every body found)`: the score is the base's; the stand-in's gain has another
+  cause. `BETTER, short of the stand-in's a / b (n of its m rdiff gained)`: JSON `gained` [n, m].
+- A helper a pulled body calls is taken from a file a body was already pulled from when it has one (file-static
+  helpers differ between files).
 - JSON, per `real` row: `rdiff`, `bdiff`, `better`, `worse`, `stand_in` [rdiff, bdiff], `bodies` (callee, file,
   line), `ends` (callee, why), `declared`.
 - `<- beats the stand-in's a / b`: the real bodies do better than the stand-in (a real body can be inlined, and its

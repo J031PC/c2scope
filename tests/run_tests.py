@@ -6256,7 +6256,7 @@ def calleevis_tests():
               int(base.group(1)), int(base.group(2))) if base else None, rows.get("all 2 at once"),
            "callee bodies matter here" in r.stdout), (True, (0, 0), True, (0, 0), True))
     outs = []
-    for sub in ("real_ok", "real_end", "real_drop", "real_decl"):
+    for sub in ("real_ok", "real_end", "real_drop", "real_decl", "real_hdr"):
         q = subprocess.run([sys.executable, os.path.join(HERE, "tools", "calleevis.py"), os.path.join(D, "base.cpp"), "--func",
                             "?f@@YAHPAUS@@H@Z", "--asm-vs", os.path.join(d, "orig.s"), "--real", os.path.join(D, sub), "--",
                             "/TP"], capture_output=True, text=True, cwd=HERE)
@@ -6276,6 +6276,10 @@ def calleevis_tests():
            bool(re.search(r"S::get\(int\): 2 real bodies", outs[3])),
            "declared for them (from the body's file): extern int g_tab[4];" in outs[3], "stays declared" in outs[3]),
           (True, True, True, True, True, False))
+    check("calleevis --real: a global of a type the unit lacks: the body's file's header that has it is included; a "
+          "missing declaration that cannot be found is said with what was searched",
+          (bool(re.search(r"S::get\(int\): 2 real bodies", outs[4])), 'declared for them (from the body\'s file): #include "tab.h"' in outs[4],
+           "no declaration of hidden_ in s.cpp or the 0 headers" in outs[2]), (True, True, True))
 
 
 calleevis_tests()

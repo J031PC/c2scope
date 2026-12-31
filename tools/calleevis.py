@@ -161,21 +161,33 @@ def find_real(files, qual, nparams):
     return [d[:3] for d in sorted(out, key=lambda d: d[3])]
 
 
+EXTRA_INC = []
+INCDIRS = []        # the compile's /I directories: where a "..." header of a pulled body's file may live
+
+
 def decl_of(f, name):
-    """`extern ..;` for the file-scope variable `name` as f, or a header f includes by "..", declares or defines it."""
-    t = _TEXT.get(f) or ""
-    fs = [f] + [os.path.join(os.path.dirname(f), h) for h in re.findall(r'(?m)^#[ \t]*include[ \t]*"([^"]+)"', t)]
-    for g in fs:
+    """What makes `name` known to a unit that pulls a body from file f: (text, None), or (None, what was searched).
+    A file-scope variable of f itself: `extern ..;`. Else the first header f includes by "..." (beside f or under
+    an /I directory) whose text has the name: that `#include` line as f writes it."""
+    def text(g):
         if g not in _TEXT:
             try:
                 _TEXT[g] = open(g, errors="replace").read()
             except OSError:
                 _TEXT[g] = ""
-        m = re.search(r"(?m)^(?:extern[ \t]+|static[ \t]+)?(?!typedef\b|return\b|using\b)([A-Za-z_][^\n;{}()=#]*?[\s*&])%s[ \t]*"
-                      r"((?:\[[^\]\n]*\])*)[ \t]*(?:=[^;]*)?;" % re.escape(name), _TEXT[g])
-        if m:
-            return "extern %s%s%s;" % (m.group(1), name, m.group(2))
-    return None
+        return _TEXT[g]
+    m = re.search(r"(?m)^(?:extern[ \t]+|static[ \t]+)?(?!typedef\b|return\b|using\b)([A-Za-z_][^\n;{}()=#]*?[\s*&])%s[ \t]*"
+                  r"((?:\[[^\]\n]*\])*)[ \t]*(?:=[^;]*)?;" % re.escape(name), text(f))
+    if m:
+        return "extern %s%s%s;" % (m.group(1), name, m.group(2)), None
+    hs = re.findall(r'(?m)^#[ \t]*include[ \t]*"([^"]+)"', text(f))
+    for h in hs:
+        for d in [os.path.dirname(f)] + INCDIRS:
+            if re.search(r"\b%s\b" % re.escape(name), text(os.path.join(d, h))):
+                if d not in INCDIRS and d not in EXTRA_INC:
+                    EXTRA_INC.append(d)            # a header beside the body's file: its directory joins the compile's
+                return '#include "%s"' % h, None
+    return None, "no declaration of %s in %s or the %d headers it includes by \"...\"" % (name, os.path.basename(f), len(hs))
 
 
 def qual_of(dec):
@@ -232,6 +244,7 @@ def main():
     ap.add_argument("-v", dest="verbose", action="store_true", help="every pair, not only those better than both members")
     a = ap.parse_args(argv)
     text = open(a.src, errors="replace").read()
+    INCDIRS[:] = [x[2:] for x in cl if x[:2] in ("/I", "-I") and len(x) > 2] + [os.path.dirname(os.path.abspath(a.src))]
     orig = tsweep.orig_instrs(a.asm_vs)
     d = a.keep or tempfile.mkdtemp(prefix="calleevis_")
     os.makedirs(d, exist_ok=True)
@@ -246,7 +259,7 @@ def main():
         p = os.path.join(vd, stem + ".cpp")
         open(p, "w").write(src_text)
         asm, obj = os.path.join(vd, stem + ".asm"), os.path.join(vd, stem + ".obj")
-        rc, out = msvc.run("cl", ["/nologo", "/c", "/O2"] + cl + ["/I" + os.path.dirname(os.path.abspath(a.src)), "/FAsc",
+        rc, out = msvc.run("cl", ["/nologo", "/c", "/O2"] + cl + ["/I" + os.path.dirname(os.path.abspath(a.src))] + ["/I" + x for x in EXTRA_INC] + ["/FAsc",
                                                                    "/Fa" + asm, "/Fo" + obj, p], capture=True)
         if rc or not os.path.exists(asm):
             raw[tag] = out or ""
@@ -343,15 +356,20 @@ def main():
             """the unit with the real bodies of roots and of what they call -> a row"""
             got, order, ends, err = {}, [], [], None      # dec -> (text, file, line); order: callers first
             dropped, tries = {}, [0]
+            notes = []
             pre, asked = [], set()               # declarations the pulled bodies need, each name asked for once
             want = list(roots)
             res_ = None
+
+            def near(defs):          # a helper's definition in the file of a body already pulled comes first
+                mine = {g[1] for g in got.values()}
+                return sorted(defs, key=lambda d: d[1] not in mine)
             while True:
                 for c in want:
                     if c in dropped:
                         continue
                     q = qual_of(c)
-                    defs = find_real(files, q[0], q[1]) if q else []
+                    defs = near(find_real(files, q[0], q[1])) if q else []
                     if not defs:
                         ends.append((c, "no body in --real's sources" if q else "no C++ name to look up"))
                     elif len(order) >= a.real_max:
@@ -368,7 +386,7 @@ def main():
                     # a body that calls a free function this unit does not declare: that function's body goes first
                     u_ = re.search(r"C3861: '(\w+)'|C2065: '(\w+)'", raw.get("real_%s_%d" % (tag, len(order)), ""))
                     u_ = u_ and (u_.group(1) or u_.group(2))
-                    defs = find_real(files, u_, None) if u_ and ("=" + u_) not in got and len(order) < a.real_max else []
+                    defs = near(find_real(files, u_, None)) if u_ and ("=" + u_) not in got and len(order) < a.real_max else []
                     if defs:
                         got["=" + u_] = defs[0] + (len(defs),)
                         order.append("=" + u_)
@@ -387,11 +405,12 @@ def main():
                     if hit and un and un.group(1) not in asked:
                         # a global the body names and this unit does not declare: its declaration from the body's file
                         asked.add(un.group(1))
-                        dc = decl_of(got[hit][1], un.group(1))
-                        if dc:
+                        dc, searched = decl_of(got[hit][1], un.group(1))
+                        if dc and dc + "\n" not in pre:
                             pre.append(dc + "\n")
                             want = []
                             continue
+                        notes.append(searched or "%s is already included and %s still unknown" % (dc, un.group(1)))
                     if hit and hit not in roots:
                         order.remove(hit)
                         del got[hit]
@@ -427,11 +446,13 @@ def main():
                                                definitions=got[c][3]) for c in order],
                        ends=[dict(callee=(il2c.undname([c])[c] if c.startswith("?") else None) or c.lstrip("="), why=w_) for c, w_ in ends])
             row["declared"] = [x.strip() for x in pre]
+            row["notes"] = notes
             if err is not None:
                 row.update(rdiff=None, error=err)
             else:
                 row.update(rdiff=res_[0], bdiff=res_[1], better=res_[:2] < base[:2], worse=res_[:2] > base[:2],
                            stand_in=list(single[roots[0]]) if len(roots) == 1 and roots[0] in single else None,
+                           gained=[base[0] - res_[0], base[0] - single[roots[0]][0]] if len(roots) == 1 and roots[0] in single else None,
                            others_changed=[il2c.undname([n])[n] or n for n, ls in ref.items()
                                            if n != name and n in res_[2] and res_[2][n] != ls and n not in got])
                 row["others"] = len(row["others_changed"])
@@ -451,12 +472,17 @@ def main():
             sb = single.get(roots[0]) if tag != "all" else None
             if r_["rdiff"] is None:
                 print("      -     -       -  %s   (%s)" % (what, r_["error"]))
+                for x in r_.get("notes") or []:
+                    print("%24s%s" % ("", x))
             else:
                 print("  %5d %5d  %6d  %s: %d real bod%s%s" % (
                     r_["rdiff"], r_["bdiff"], r_["others"], what, len(r_["bodies"]), "y" if len(r_["bodies"]) == 1 else "ies",
                     "" if not sb else "  <- the stand-in's result" if (r_["rdiff"], r_["bdiff"]) == sb else
                     "  <- beats the stand-in's %d / %d" % sb if (r_["rdiff"], r_["bdiff"]) < sb else
-                    "  <- BETTER, short of the stand-in's %d / %d" % sb if r_["better"] else
+                    "  <- BETTER, short of the stand-in's %d / %d (%d of its %d rdiff gained)" % (
+                        sb + (base[0] - r_["rdiff"], base[0] - sb[0])) if r_["better"] else
+                    "  <- NO CHANGE with the real body (every body found): the stand-in's %d / %d has another cause" % sb
+                    if (r_["rdiff"], r_["bdiff"]) == base[:2] and not r_["ends"] else
                     "  <- the stand-in's %d / %d is NOT reached" % sb if not r_["worse"] or r_["ends"] else
                     "  <- WORSE than the source as it is (%d / %d): the original did not see this body, or saw another; "
                     "the stand-in's gain has another cause" % base[:2]))
@@ -472,6 +498,8 @@ def main():
                 print("%24sdeclared for them (from the body's file): %s" % ("", x))
             for e_ in r_["ends"]:
                 print("%24sstays declared: %s (%s)" % ("", re.sub(r"^.*? (\S+\(.*)$", r"\1", e_["callee"]), e_["why"]))
+            for x in (r_.get("notes") or []) if r_["rdiff"] is not None else []:
+                print("%24s%s" % ("", x))
             if r_["rdiff"] is not None and sb and (r_["rdiff"], r_["bdiff"]) > sb and r_["ends"]:
                 if r_["worse"]:
                     print("%24sworse than the source as it is (%d / %d)" % (("",) + base[:2]))
