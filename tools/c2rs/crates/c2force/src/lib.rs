@@ -44,6 +44,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "namemap" => Ok(name_map(&inp).to_string()),
+        "hookchk64" => hookchk64(&inp).map(|v| v.to_string()),
         "hookchk" => hookchk(inp["path"].as_str().unwrap_or(""), inp["at"].as_u64().unwrap_or(0)).map(|v| v.to_string()),
         "origrows64" => orig_rows64(inp["text"].as_str().unwrap_or("")).map(|v| v.to_string()),
         "resolvepad" => Ok(resolve_pad(&inp).to_string()),
@@ -398,6 +399,94 @@ fn hookchk(path: &str, at: u64) -> Result<serde_json::Value, String> {
         if let Some(t) = tg {
             if (at as i64) < t && t < (at + n) as i64 {
                 probs.push(format!("{:x} may branch into the displaced bytes {:x}..{:x}", base as usize + o, at, at + n));
+            }
+        }
+    }
+    Ok(serde_json::json!(probs))
+}
+
+fn decode32(img: &[u8], base: u64, lo: u64, hi: u64) -> Vec<iced_x86::Instruction> {
+    use iced_x86::{Decoder, DecoderOptions};
+    let (a, b) = (lo.saturating_sub(base) as usize, (hi.saturating_sub(base) as usize).min(img.len()));
+    let mut out = vec![];
+    if lo < base || a >= b {
+        return out;
+    }
+    let mut dec = Decoder::with_ip(32, &img[a..b], lo, DecoderOptions::NONE);
+    while dec.can_decode() {
+        let i = dec.decode();
+        if i.is_invalid() {
+            break;
+        }
+        out.push(i);
+    }
+    out
+}
+
+/// hookchk64 (c2force.py): the NColor decision point of cl 17.00's c2.dll (a 32-bit image).
+/// IN {path, at, dpa, ffo, covered, best | null, nranges, func: [first, end], names: {ffo, covered, best, dpa: text}}
+fn hookchk64(inp: &serde_json::Value) -> Result<serde_json::Value, String> {
+    use iced_x86::{Code, Mnemonic, OpKind, Register};
+    let num = |k: &str| inp[k].as_u64();
+    let txt = |k: &str| inp["names"][k].as_str().unwrap_or("").to_string();
+    let (base, img, lo, hi) = pe_image(inp["path"].as_str().unwrap_or(""))?;
+    let at = num("at").ok_or("no at")?;
+    let dpa = num("dpa").ok_or("no dpa")?;
+    let mut probs: Vec<String> = vec![];
+    let callto = |i: &iced_x86::Instruction, t: u64| i.mnemonic() == Mnemonic::Call && matches!(i.op0_kind(), OpKind::NearBranch32 | OpKind::NearBranch16) && i.near_branch_target() == t;
+    if !decode32(&img, base, at - 24, at).iter().any(|i| callto(i, dpa) && i.ip() + i.len() as u64 + 16 > at) {
+        probs.push(format!("no `call {}` (NColDeterminePhysregAvail) just before {:x}", txt("dpa"), at));
+    }
+    let ins = decode32(&img, base, at, at + 32);
+    let (mut n, mut k) = (0u64, 0usize);
+    while n < 5 && k < ins.len() {
+        n += ins[k].len() as u64;
+        k += 1;
+    }
+    if n < 5 {
+        probs.push(format!("fewer than 5 bytes decode at {:x}", at));
+    }
+    let best = num("best");
+    for f in ["ffo", "covered", "best"] {
+        let Some(v) = num(f) else { if f == "best" { continue } else { return Err(format!("no {}", f)) } };
+        let a = v.checked_sub(base).ok_or("an address below the image")? as usize;
+        if img.get(a..a + 3) != Some(&[0x55, 0x8b, 0xec][..]) {
+            probs.push(format!("{} {} does not begin `push ebp; mov ebp, esp`", f, txt(f)));
+        }
+    }
+    if let Some(best) = best {
+        let body = decode32(&img, base, dpa, dpa + 0x600);
+        let ok = body.iter().enumerate().any(|(k, i)| callto(i, best) && body[k.saturating_sub(8)..k].iter().find(|x| x.mnemonic() == Mnemonic::Push)
+            .map_or(false, |x| x.code() == Code::Push_rm32 && x.op0_kind() == OpKind::Memory && x.memory_base() == Register::EBP && x.memory_index() == Register::None &&
+                x.memory_displacement64() == 0x1c && x.segment_prefix() == Register::None));
+        if !ok {
+            probs.push(format!("best: DPA ({}) does not call {} with its &benefit ([ebp+0x1c]) as &nRanges", txt("dpa"), txt("best")));
+        }
+        let pcr = decode32(&img, base, at - 0x30, at);
+        let lea = pcr.iter().any(|i| i.code() == Code::Lea_r32_m && i.op0_register() == Register::EAX && i.memory_base() == Register::ESP && i.memory_index() == Register::None &&
+            i.memory_displacement64() == 0x20 && i.segment_prefix() == Register::None);
+        if inp["nranges"].as_str() != Some("s8") || !lea {
+            probs.push(format!("best: PCR does not pass [esp+0x20] as DPA's &benefit before {:x} (nranges {})", at, inp["nranges"].as_str().unwrap_or("None")));
+        }
+    }
+    let (f0, f1) = (inp["func"][0].as_u64().ok_or("no func")?, inp["func"][1].as_u64().ok_or("no func")?);
+    let starts: std::collections::HashSet<u64> = decode32(&img, base, f0, f1).iter().map(|i| i.ip()).collect();
+    let i32at = |o: usize| i32::from_le_bytes([img[o], img[o + 1], img[o + 2], img[o + 3]]) as i64;
+    for o in lo..hi.saturating_sub(1).min(img.len().saturating_sub(6)) {
+        let b = img[o];
+        let tg = if (b == 0xe8 || b == 0xe9) && o + 5 <= hi {
+            Some(base as i64 + o as i64 + 5 + i32at(o + 1))
+        } else if b == 0x0f && (0x80..=0x8f).contains(&img[o + 1]) && o + 6 <= hi {
+            Some(base as i64 + o as i64 + 6 + i32at(o + 2))
+        } else if (0x70..=0x7f).contains(&b) || b == 0xeb {
+            Some(base as i64 + o as i64 + 2 + (img[o + 1] as i8) as i64)
+        } else {
+            None
+        };
+        let va = base + o as u64;
+        if let Some(t) = tg {
+            if (at as i64) < t && t < (at + n) as i64 && !(f0 <= va && va < f1 && !starts.contains(&va)) {
+                probs.push(format!("{:x} may branch into the displaced bytes {:x}..{:x}", va, at, at + n));
             }
         }
     }

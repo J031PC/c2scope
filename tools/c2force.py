@@ -9054,6 +9054,21 @@ def run_check64(driver, objs, keep):
 
 
 def hookchk64(fp, path):
+    """hookchk64_py in Rust (lib.rs, hookchk64)."""
+    m = sys.modules.get("c2scope_py")
+    if m is not None and hasattr(m, "c2force") and not os.environ.get("C2SCOPE_PY"):
+        try:
+            h = lambda k: int(fp[k], 16) if fp.get(k) else None      # noqa: E731
+            return json.loads(m.c2force("hookchk64", json.dumps(dict(
+                path=path, at=h("at"), dpa=h("dpa"), ffo=h("ffo"), covered=h("covered"), best=h("best"),
+                nranges=fp.get("nranges"), func=[int(x, 16) for x in fp["func"]],
+                names={k: fp.get(k) for k in ("dpa", "ffo", "covered", "best")}))))
+        except (TypeError, ValueError, KeyError):
+            pass
+    return hookchk64_py(fp, path)
+
+
+def hookchk64_py(fp, path):
     """The x64 decision point in the pristine c2.dll: `call NColDeterminePhysregAvail` right before it, >= 5 bytes of
     whole instructions there, no rel8 / rel32 branch into the displaced bytes, and the c2 functions the DLL calls
     begin as functions (push ebp; mov ebp, esp); for partial covers, that DPA hands BestCoverage its &benefit (PCR's

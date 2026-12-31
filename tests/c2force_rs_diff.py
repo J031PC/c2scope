@@ -1462,7 +1462,7 @@ def hookchk_cases():
     n = bad = 0
     m = sys.modules.get("c2scope_py")
     old = os.environ.get("C2_BUILD")
-    for b in ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00-x86", "13.00.9466", "12.00.8966"]:
+    for b in ["14.00", "15.00", "13.10.3077", "13.10.3052", "17.00", "17.00-x86", "13.00.9466", "12.00.8966"]:
         if not C.c2_here(b):
             continue
         os.environ["C2_BUILD"] = b
@@ -1475,6 +1475,26 @@ def hookchk_cases():
                 os.environ.pop("C2_BUILD", None)
             else:
                 os.environ["C2_BUILD"] = old
+        if fp and fp.get("kind") == "ncol" and os.path.exists(path):
+            at = int(fp["at"], 16)
+            for d in [0, 1, 2, 3, -1, -2, -5] + [R.randint(-0x4000, 0x4000) for _ in range(30)]:
+                f2 = dict(fp, at="%x" % (at + d))
+                if d and R.random() < 0.3:
+                    f2[R.choice(["dpa", "ffo", "covered", "best"])] = "%x" % (int(fp["dpa"], 16) + R.randint(-64, 64))
+                if R.random() < 0.1:
+                    f2["nranges"] = "s4"
+                os.environ["C2SCOPE_PY"] = "1"
+                try:
+                    a_ = C.hookchk64_py(f2, path)
+                finally:
+                    del os.environ["C2SCOPE_PY"]
+                b_ = C.hookchk64(f2, path)
+                n += 1
+                if a_ != b_:
+                    bad += 1
+                    if bad <= 3:
+                        print("DIFF hookchk64 %s %r\n  py %r\n  rs %r" % (b, f2, a_[:4], b_[:4]))
+            continue
         if not fp or fp.get("kind") == "ncol" or not os.path.exists(path):
             continue
         at = int(fp["at"], 16)
