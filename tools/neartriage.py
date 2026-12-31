@@ -1804,6 +1804,42 @@ def regions(A, B, min_lines=3, cut="all", every=1):
                     swaps.append((where(A, i), where(B, j), ox.text, oy.text))
         if x.ops and y.ops and x.ops[0].kind == "r" and y.ops[0].kind == "r" and x.mn not in ("cmp", "test", "push"):
             m[x.ops[0].reg] = y.ops[0].reg
+    # moved blocks: a run of draft-only instructions that is the code of original-only runs elsewhere (a branch body
+    # one side places at the loop's bottom). Runs of 8 or more one-sided instructions, compared as masked multisets.
+    def runs_of(idx):
+        out = []
+        for k in idx:
+            if out and k - out[-1][-1] <= 2:
+                out[-1].append(k)
+            else:
+                out.append([k])
+        return [r_ for r_ in out if len(r_) >= 8]
+    ra_, rb_ = runs_of(miss), runs_of(extra)
+    moved, used = [], set()
+    for rd in rb_:
+        cd_ = collections.Counter(mb[j] for j in rd)
+        best = None
+        for s0 in range(len(ra_)):
+            if s0 in used:
+                continue
+            acc, got = collections.Counter(), []
+            for s1 in range(s0, min(s0 + 8, len(ra_))):
+                if s1 in used:
+                    break
+                acc += collections.Counter(ma[i] for i in ra_[s1])
+                got.append(s1)
+                n_ = max(sum(acc.values()), len(rd))
+                v = sum((acc & cd_).values()) / n_
+                if v >= 0.7 and (best is None or v > best[0]):
+                    best = (v, list(got))
+        if best:
+            used |= set(best[1])
+            oi = [i for q in best[1] for i in ra_[q]]
+            moved.append(dict(draft_region=breg[rd[0]], draft_at=where(B, rd[0]), draft_n=len(rd),
+                              orig_regions=sorted({reg_of[i] for i in oi}), orig_at=where(A, oi[0]), orig_n=len(oi),
+                              common=round(best[0], 2), _a=oi, _b=list(rd)))
+    mv_a = {i for m_ in moved for i in m_["_a"]}
+    mv_b = {j for m_ in moved for j in m_["_b"]}
     rows = []
     ms, es = collections.defaultdict(list), collections.defaultdict(list)
     for i in miss:
@@ -1828,6 +1864,7 @@ def regions(A, B, min_lines=3, cut="all", every=1):
                          ends="%s %s" % (end.mn, ", ".join(o.text for o in end.ops)) if end.mn == "call" or
                          is_jump(end.mn) or end.mn in ("ret", "retn") or end.mn in CMPS else "(end)",
                          orig_only=fmt(only_a), draft_only=fmt(only_b),
+                         moved=sum(1 for i in ms[q] if i in mv_a) + sum(1 for j in es[q] if j in mv_b),
                          same_opcodes=not only_a and not only_b))
     # hunks: maximal runs of lines on one side only, joined across one paired instruction
     import bisect
@@ -1861,6 +1898,7 @@ def regions(A, B, min_lines=3, cut="all", every=1):
                         missing=sum(1 for m in h if m[1] == 0), extra=sum(1 for m in h if m[1] == 1)))
     return dict(rows=rows, hunks=out, n=nreg, same=nreg - len(rows), paired=len(pairs), missing=len(miss),
                 extra=len(extra), sizes=[len(A), len(B)], reg_of=reg_of, breg=breg, pairs=pairs, unpaired=unpaired, swaps=swaps,
+                moved=[{k: v for k, v in m_.items() if k[0] != "_"} for m_ in moved],
                 cut=cut if every <= 1 else "%s, every %d" % (cut, every))
 
 
@@ -1921,7 +1959,16 @@ def show_regions(r, top=30, min_lines=3):
         print("  %d paired address(es) have base and index exchanged (`%s` against `%s` at %s / %s%s): counted as equal "
               "here. They are the operand-order class, not structure: `addrwhy.py SRC --func F --asm-vs ORIG.s`, "
               "c2force `swap`" % (len(sw), sw[0][2], sw[0][3], sw[0][0], sw[0][1], ", .." if len(sw) > 1 else ""))
-    rows = sorted(r["rows"], key=lambda x: -(x["missing"] + x["extra"]))
+    span = lambda v: "%d" % v[0] if len(v) == 1 else "%d-%d" % (v[0], v[-1])
+    for m in r.get("moved", []):
+        print("  moved: draft region %d (%d instructions only in the draft, at %s) = original region%s %s (%d only in "
+              "the original, from %s; %d%% of the masked instructions in common). The same code at another place: "
+              "not missing or extra. The lever is the block's placement: which arm of the branch is the fall-through "
+              "(the condition's sense, `if (!c) continue;` against `if (c) { .. }`), where the body is written (a "
+              "body the original places at the loop's bottom); docs/c2/layout.md" % (
+                  m["draft_region"], m["draft_n"], m["draft_at"], "s" if len(m["orig_regions"]) > 1 else "",
+                  span(m["orig_regions"]), m["orig_n"], m["orig_at"], round(100 * m["common"])))
+    rows = sorted(r["rows"], key=lambda x: -(x["missing"] + x["extra"] - x.get("moved", 0)))
     if rows:
         print("\n  %6s %-10s %-10s %5s %5s %5s %5s  %s" % ("region", "original", "draft", "orig", "draft", "-", "+",
                                                          "opcodes only in the original / only in the draft; ends with"))
@@ -1929,7 +1976,8 @@ def show_regions(r, top=30, min_lines=3):
         print("  %6d %-10s %-10s %5d %5d %5d %5d  %s / %s; %s" % (
             x["region"], x["orig_at"], x["draft_at"], x["orig"], x["draft"], x["missing"], x["extra"],
             "(same opcodes, other operands)" if x["same_opcodes"] else x["orig_only"],
-            "" if x["same_opcodes"] else x["draft_only"], x["ends"]))
+            "" if x["same_opcodes"] else x["draft_only"], x["ends"]) + (
+                "  [%d of these moved: see `moved:`]" % x["moved"] if x.get("moved") else ""))
     if len(rows) > top:
         print("  ... %d more region(s) with smaller differences (--top N)" % (len(rows) - top))
     hs = r["hunks"]

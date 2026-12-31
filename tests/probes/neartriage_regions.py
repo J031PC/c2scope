@@ -200,3 +200,31 @@ def neartriage_member_tests():
 
 
 neartriage_member_tests()
+
+
+def neartriage_region_moved_tests():
+    # a block of three call blocks that the original has late and the draft early (neartriage_counts/moved_*.s, generated)
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    d = tempfile.mkdtemp(prefix="ntmov_")
+    js = os.path.join(d, "r.json")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "moved_orig.s"),
+                        os.path.join(D, "moved_draft.s"), "--regions", "--json", js], capture_output=True, text=True, cwd=HERE)
+    j = json.load(open(js)) if os.path.exists(js) else {}
+    m = (j.get("moved") or [{}])[0]
+    check("neartriage --regions: draft-only code that is original-only code elsewhere is one `moved:` line (draft region "
+          "= original regions, the placement named as the lever), and its rows are marked",
+          (len(j.get("moved", [])), m.get("draft_region"), m.get("orig_regions"), m.get("draft_n"), m.get("orig_n"),
+           m.get("common"), "moved: draft region 4 (45 instructions only in the draft" in r.stdout and
+           "= original regions 16-18" in r.stdout and "which arm of the branch is the fall-through" in r.stdout,
+           r.stdout.count("of these moved: see `moved:`]"), sorted(x["moved"] for x in j.get("rows", []))),
+          (1, 4, [16, 17, 18], 45, 45, 1.0, True, 4, [15, 15, 15, 45]))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "drift_orig.s"),
+                        os.path.join(D, "drift_draft.s"), "--regions", "--json", js], capture_output=True, text=True, cwd=HERE)
+    j = json.load(open(js)) if os.path.exists(js) else {}
+    check("neartriage --regions: blocks one side lacks and other blocks the other side has are not `moved`",
+          (j.get("moved"), "moved:" in r.stdout), ([], False))
+
+
+neartriage_region_moved_tests()

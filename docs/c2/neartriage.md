@@ -196,6 +196,13 @@ pair the instructions are aligned by their masked text.
     --every K        each K-th end only: a function with 695 calls has over a thousand regions with `all`;
                      `--cut calls --every 8` gives about ninety
 
+A block that only moved is said so: every run of 8 or more draft-only instructions is compared, as a multiset of
+masked instructions, with the original-only runs (one, or up to eight consecutive ones), and at 70% in common the
+header has `moved: draft region 227 (125 instructions only in the draft, at 0x..) = original regions 249-254 (..)`.
+Its rows stay in the table, marked `[N of these moved]` and ranked by what is left without the moved lines. The lever
+is the block's placement, not its contents: which arm of the branch falls through (the sense of the condition, `if
+(!c) continue;` against `if (c) { .. }`) and where the body is written (docs/c2/layout.md).
+
 An address with base and index the other way round (`[eax+ecx]` against `[ecx+eax]`, no scale) is equal under the
 mask, as any two registers are. How many paired addresses are exchanged is one line under the header (`N paired
 address(es) have base and index exchanged ..`; each side's registers are followed through the paired instructions'
