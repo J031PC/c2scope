@@ -1330,6 +1330,38 @@ def resolve_pad_cases():
     return n, bad
 
 
+def name_map_cases():
+    """name_map (lib.rs) against name_map_py: the same map, lines and exit message."""
+    import random
+    R = random.Random(43)
+    n = bad = 0
+    for case in range(4000):
+        stems = R.sample(["it", "p", "tmp", "v2", "a_b"], R.randint(1, 3))
+        groups = {st: ["_%s$%d" % (st, x) for x in sorted(R.sample(range(1, 40), R.randint(0, 3)))] for st in stems}
+        pool = [nm for g in groups.values() for nm in g]
+        names = []
+        for _ in range(R.randint(0, 6)):
+            st = R.choice(stems + ["zz"])
+            names.append(R.choice([
+                "_%s#%d" % (st, R.randint(0, 4)), "%s#%d" % (st, R.randint(1, 3)), "_%s$%d" % (st, R.randint(1, 60)),
+                "%s$%d" % (st, 100 + R.randint(1, 60)), "$T%d" % R.randint(1, 9), "tv%d" % R.randint(1, 99), "@7#1", "_%s$" % st, "_%s" % st,
+                "_%s$#2" % st, "_%s$3#%d" % (st, R.randint(1, 25)), "a#b", "x##1"] + pool))
+        res = []
+        for f in (C.name_map_py, C.name_map):
+            said = []
+            try:
+                out = ("ok", sorted(f(dict(groups), list(names), said.append).items()))
+            except SystemExit as e:
+                out = ("exit", str(e))
+            res.append(repr((out, said)))
+        n += 1
+        if res[0] != res[1]:
+            bad += 1
+            if bad <= 3:
+                print("DIFF name_map %r %r\n  py %s\n  rs %s" % (groups, names, res[0][:900], res[1][:900]))
+    return n, bad
+
+
 def greedy_lines_cases():
     """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
     import hashlib, random
@@ -1530,6 +1562,8 @@ def main():
         mn, mbad = resolve_pad_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = greedy_lines_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = name_map_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

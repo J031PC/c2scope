@@ -43,6 +43,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "report" => report::answer(&inp).map(|v| v.to_string()),
         "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
+        "namemap" => Ok(name_map(&inp).to_string()),
         "resolvepad" => Ok(resolve_pad(&inp).to_string()),
         "inlinecands" => Ok(inline_cands(&inp).to_string()),
         _ => Err(format!("unknown command {}", cmd)),
@@ -185,4 +186,89 @@ fn resolve_pad(inp: &serde_json::Value) -> serde_json::Value {
         Some((k, b, t)) => json!({"col": k, "b": b, "t": t}),
         None => json!({"none": true}),
     }
+}
+
+/// _stem (c2force.py): `_it$62639`, `_it$`, `_it`, `it` -> `it`; None for `$T123`, `tv45`, `@7`.
+fn stem(name: &str) -> Option<&str> {
+    if name.is_empty() || name.starts_with('$') || name.starts_with('@') {
+        return None;
+    }
+    if name.len() > 2 && name.starts_with("tv") && name[2..].chars().all(|c| c.is_numeric()) {
+        return None;
+    }
+    let b = name.strip_prefix('_').unwrap_or(name);
+    let (st, rest) = match b.find('$') {
+        Some(i) => (&b[..i], &b[i + 1..]),
+        None => (b, ""),
+    };
+    if st.is_empty() || st.contains('#') || !rest.chars().all(|c| c.is_numeric()) {
+        return None;
+    }
+    Some(st)
+}
+
+/// name_map (c2force.py): the frame element names of one function's directive lines as the function has them now.
+/// IN {groups: {stem: [name ..]}, names: [name ..]} -> {map: [[written, current]], say: [line], exit: message | null}
+fn name_map(inp: &serde_json::Value) -> serde_json::Value {
+    use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet, HashSet};
+    let group = |st: &str| -> Vec<&str> { inp["groups"][st].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect() };
+    let cands = |st: &str, g: &[&str]| -> String {
+        let a: Vec<String> = g.iter().enumerate().map(|(k, nm)| format!("{} (#{})", nm, k + 1)).collect();
+        let b: Vec<String> = (0..g.len()).map(|k| format!("_{}#{}", st, k + 1)).collect();
+        format!("the function's _{} elements: {}: write {}", st, if a.is_empty() { "none".to_string() } else { a.join(", ") },
+            if b.is_empty() { "another name".to_string() } else { b.join(" / ") })
+    };
+    let have: HashSet<&str> = inp["groups"].as_object().into_iter().flat_map(|o| o.values()).flat_map(|g| g.as_array().into_iter().flatten()).filter_map(|x| x.as_str()).collect();
+    let (mut map, mut say): (Vec<(String, String)>, Vec<String>) = (vec![], vec![]);
+    let mut old: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let done = |map: &Vec<(String, String)>, say: &Vec<String>, exit: Option<String>| json!({"map": map, "say": say, "exit": exit});
+    for v in inp["names"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) {
+        let sharp = match v.rfind('#') {
+            Some(i) if i > 0 && v.matches('#').count() == 1 && i + 1 < v.len() && v[i + 1..].chars().all(|c| c.is_numeric()) && !v.starts_with('@') => Some((&v[..i], &v[i + 1..])),
+            _ => None,
+        };
+        if let Some((base, num)) = sharp {
+            let st = stem(base);
+            let g = st.map(group).unwrap_or_default();
+            let k = num.parse::<usize>().unwrap_or(usize::MAX);
+            if st.is_none() || k < 1 || k > g.len() {
+                return done(&map, &say, Some(format!("c2force: no frame element {}; {}", v, cands(st.unwrap_or(base), &g))));
+            }
+            if !map.iter().any(|x| x.0 == v) {
+                let suf = match if k < 20 { k } else { k % 10 } { 1 => "st", 2 => "nd", 3 => "rd", _ => "th" };
+                say.push(format!("# {} -> {} (the {}{} of the {} _{} element(s) by scope number)", v, g[k - 1], k, suf, g.len(), st.unwrap()));
+                map.push((v.to_string(), g[k - 1].to_string()));
+            } else {
+                map.iter_mut().filter(|x| x.0 == v).for_each(|x| x.1 = g[k - 1].to_string());
+            }
+        } else if let (Some(i), Some(st)) = (v.rfind('$'), stem(v)) {
+            if i + 1 < v.len() && v[i + 1..].chars().all(|c| c.is_numeric()) {
+                old.entry(st).or_default().insert(v);
+            }
+        }
+    }
+    for (st, vs) in &old {
+        let g = group(st);
+        let mut miss: Vec<&str> = vs.iter().filter(|v| !have.contains(**v)).cloned().collect();
+        miss.sort_by_key(|v| v.rsplit('$').next().and_then(|n| n.parse::<u128>().ok()).unwrap_or(0));
+        if miss.is_empty() || g.len() < 2 {
+            continue;
+        }
+        if miss.len() == vs.len() && vs.len() == g.len() {
+            for (v, nm) in miss.iter().zip(g.iter()) {
+                match map.iter_mut().find(|x| x.0 == *v) {
+                    Some(x) => x.1 = nm.to_string(),
+                    None => map.push((v.to_string(), nm.to_string())),
+                }
+                say.push(format!("# renumbered {} -> {} (by order among the {} _{} elements; an edit before the function shifted the \
+scope numbers: update the file, or write _{}#{})", v, nm, g.len(), st, st, g.iter().position(|x| x == nm).unwrap() + 1));
+            }
+        } else {
+            for v in &miss {
+                say.push(format!("# no frame element {}; {}", v, cands(st, &g)));
+            }
+        }
+    }
+    done(&map, &say, None)
 }

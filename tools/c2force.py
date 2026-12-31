@@ -3019,6 +3019,25 @@ def _cands(st, g):
 
 
 def name_map(groups, names, say=print):
+    """name_map_py in Rust (lib.rs, name_map)."""
+    m = sys.modules.get("c2scope_py")
+    names = list(names)
+    ok = lambda x: type(x) is str and x.isascii() and "\n" not in x      # noqa: E731
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY") or not all(map(ok, names)) or \
+            not all(ok(st) and type(g) is list and all(map(ok, g)) for st, g in groups.items()):
+        return name_map_py(groups, names, say)
+    try:
+        r = json.loads(m.c2force("namemap", json.dumps({"groups": groups, "names": names})))
+    except (TypeError, ValueError):
+        return name_map_py(groups, names, say)
+    for x in r["say"]:
+        say(x)
+    if r["exit"]:
+        sys.exit(r["exit"])
+    return dict(map(tuple, r["map"]))
+
+
+def name_map_py(groups, names, say=print):
     """{name as written: the element's current name} for the frame element names of one function's directive lines.
     `STEM#k`: the k-th of its stem (a k the function lacks: exit). `stem$N` that no element has, its stem shared by
     several elements: when none of the file's names of that stem exists and they are as many as the stem's elements,
