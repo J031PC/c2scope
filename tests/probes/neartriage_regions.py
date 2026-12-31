@@ -100,3 +100,19 @@ def neartriage_listing_src_tests():
 
 
 neartriage_listing_src_tests()
+
+
+def neartriage_fold_tests():
+    # counts: operations that read a frame slot as their operand on one side only (hand-written listings)
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "fold_orig.s"),
+                        os.path.join(D, "fold_draft.s")], capture_output=True, text=True, cwd=HERE)
+    check("neartriage: per opcode, how many instances read a frame slot as their operand against a register, when the "
+          "sides differ (a `counts:` line)",
+          ("counts: operations that read a frame slot as their operand (the rest take a register), original vs draft: "
+           "shufps 4 of 4 vs 0 of 4, addps 4 of 4 vs 0 of 4" in r.stdout,), (True,))
+
+
+neartriage_fold_tests()

@@ -1848,7 +1848,8 @@ FRAME_SLOT = re.compile(r"\[(?:[er]sp(?: \+ [^\]]+)?|[er]bp - [^\]]+)\]")
 
 def first_tag(d):
     """A first line with its tag: `counts:` for the opcode counts, `frame:` for the rest."""
-    return ("counts: " if d.startswith("opcode counts") or " more store(s) to frame slots" in d else "frame: ") + d
+    return ("counts: " if d.startswith(("opcode counts", "operations that read a frame slot")) or
+            " more store(s) to frame slots" in d else "frame: ") + d
 
 
 def count_lines(fa, fb):
@@ -1862,6 +1863,15 @@ def count_lines(fa, fb):
     if d:
         out.append("opcode counts, original vs draft (the largest differences): " +
                    ", ".join("%s %d vs %d" % (m, ca[m], cb[m]) for _n, m in d[:8]))
+    ma, mb = fa["memsrc"], fb["memsrc"]
+    md = sorted(((abs(ma[m] - mb[m]), m) for m in set(ma) | set(mb)
+                 if abs(ma[m] - mb[m]) >= 4 and 5 * abs(ma[m] - mb[m]) >= max(ma[m], mb[m])), reverse=True)
+    if md:
+        out.append("operations that read a frame slot as their operand (the rest take a register), original vs draft: "
+                   + ", ".join("%s %d of %d vs %d of %d" % (m, ma[m], ca[m], mb[m], cb[m]) for _n, m in md[:6]) +
+                   ". The side with more keeps those values in memory (an object on the frame: a struct or array "
+                   "local, a by-value argument, a temporary whose address is taken) and c2 folds each load into its "
+                   "one use; the other side has them in registers (scalars or locals it could enregister)")
     ds, dl = fb["stores"] - fa["stores"], fb["loads"] - fa["loads"]
     if abs(ds) >= 3 and 10 * abs(ds) >= max(fa["stores"], fb["stores"]) and (ds > 0) == (dl >= 0) or \
             abs(dl) >= 3 and 10 * abs(dl) >= max(fa["loads"], fb["loads"]) and (dl > 0) == (ds >= 0):
@@ -1879,13 +1889,16 @@ def frame_facts(lst):
     align (N of `and esp, -N` in the prologue, 0 without), frame (sub esp, N), taken / sites (distinct local slots whose
     address is taken with lea, and the lea instructions that do it; x86, None when the depth walk fails)."""
     f = dict(gs=False, eh=False, align=0, frame=None, taken=None, sites=0, x87=0, sse=0, sse2=0, x87ops=0, sseops=0,
-             mn=collections.Counter(), stores=0, loads=0)
+             mn=collections.Counter(), memsrc=collections.Counter(), stores=0, loads=0)
     try:
         ct = tsweep.cs_text(lst)
     except Exception:
         return f
     for k, ((mn, ops), raw) in enumerate(zip(ct, lst)):
         f["mn"][mn] += 1
+        if not FRAME_MOVE.match(mn) and mn not in ("lea", "push", "pop") and "," in ops and \
+                FRAME_SLOT.search(ops.split(", ", 1)[1]):
+            f["memsrc"][mn] += 1                # an operation that reads a frame slot as its operand (a folded load)
         if FRAME_MOVE.match(mn):                # a value put into a frame slot / read back from one
             o = ops.split(", ")
             f["stores"] += bool(FRAME_SLOT.search(o[0])) and (len(o) > 1 or mn.startswith("fst"))

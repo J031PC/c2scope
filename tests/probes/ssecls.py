@@ -14,7 +14,7 @@ def ssecls_tests():
     asm = rule_compile("RX_ssecls.cpp", "/arch:SSE", "/fp:fast", "/GS-")
 
     def mn(f):
-        return [m.group(1) for m in _re.finditer(r"^\s[0-9a-f]{5}\s+(?:[0-9a-f]{2} )+\s*([a-z]\w*)", rule_proc(asm, "?%s@@" % f), _re.M)]
+        return [m.group(1) for m in _re.finditer(r"\t ([a-z][a-z0-9]*)[\t\r\n]", rule_proc(asm, "?%s@@" % f))]
 
     def has(f, *seq):                   # the mnemonics seq in this order (others between)
         it = iter(mn(f))

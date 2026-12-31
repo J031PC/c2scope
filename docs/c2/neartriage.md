@@ -227,6 +227,10 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
 - `opcode counts, original vs draft (the largest differences): movss 929 vs 675, fld 20 vs 47, divss 11 vs 2`: up to
   eight opcodes whose counts differ by 3 or more and by a tenth, largest difference first (pads left out). The two
   float lines above are read from the same counts.
+- `operations that read a frame slot as their operand .., original vs draft: shufps 100 of 180 vs 2 of 180, addps ..`:
+  per opcode, how many instances take `[esp+..]` / `[ebp-..]` as their source against a register, where the two
+  sides differ by 4 or more and a fifth. The side with more has those values in memory (objects on the frame) and the
+  load folded into the one use; the other has them in registers.
 - `the draft has N more store(s) to frame slots and M more load(s) from them`: moves (`mov`, `movss`, `movaps`,
   `fstp`, `fld` ..) to and from `[esp+..]` / `[ebp-..]`. A value stored and read back is an object on that side (a
   class temporary, a by-value argument or result, a local whose address is taken) where the other side has a scalar

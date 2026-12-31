@@ -5,6 +5,9 @@ usage: slotwant.py [--c2 BUILD] <src> --func F (--asm-vs ORIG.s | --image EXE --
                    [--max-compiles N] [--jobs J] [--depth 1|2|3] [--no-verify] [--keep DIR] [-- <cl args>]
        slotwant.py <src> --func F --diag (--asm-vs ORIG.s | --image EXE --va VA)     the derived wants only
 
+The compiler is cl 14.00 unless `--c2 BUILD` (13.10, 15.00, 17.00 ..) or C2_BUILD says otherwise: a source written
+for a later cl fails in the default one (`error C3861`, then `no log: the compile failed before c2 ran`).
+
 c2trace.py slots says why each element got its slot (the packer's tries) and replays the packer (docs/c2/slots.md).
 This tool runs the other way, in four steps:
 
