@@ -44,3 +44,18 @@ def neartriage_bias_tests():
 
 
 neartriage_bias_tests()
+
+
+def neartriage_next_flags_tests():
+    # the `next:` command carries every flag given after `--` (several /I, one with a space), quoted for the shell
+    if X64 or ARCH:
+        return
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "fold_orig.s"),
+                        os.path.join(D, "fold_draft.s"), "--src", "x.cpp", "--", "/O2", "/I", "inc1", "/Iinc2", "/I",
+                        "inc 3", "/DX=1"], capture_output=True, text=True, cwd=HERE)
+    check("neartriage: the next command has every flag after `--`, each /I, an argument with a space quoted",
+          "-- /O2 /I inc1 /Iinc2 /I 'inc 3' /DX=1 " in r.stdout, True)
+
+
+neartriage_next_flags_tests()

@@ -2711,7 +2711,9 @@ def main(argv=None):
     flags = None
     if "--" in argv:
         k = argv.index("--")
-        argv, flags = argv[:k], " ".join(argv[k + 1:])
+        import shlex                    # every flag goes into the `next:` commands, quoted where the shell needs it
+        argv, flag_args = argv[:k], argv[k + 1:]
+        flags = shlex.join(flag_args)
     if argv[:1] == ["batch"]:
         ap = argparse.ArgumentParser(prog="neartriage.py batch")
         ap.add_argument("what")
@@ -2753,7 +2755,7 @@ def main(argv=None):
                         "after `--` (`listing SNIPPET.cpp --func F --c2 BUILD -- /O2 /arch:SSE`: try a shape)")
         ap.add_argument("--func", help="decorated name or a part of one (default: the largest function)")
         ap.add_argument("-o", help="write to this file instead of stdout")
-        flags = flags.split() if flags else []      # (what followed `--`, taken out above)
+        flags = flag_args if flags else []          # (what followed `--`, taken out above)
         a = ap.parse_args(argv[1:])
         if a.obj.lower().endswith((".c", ".cpp", ".cc", ".cxx")):
             import subprocess
