@@ -43,6 +43,15 @@ Reading it:
   per helper, not an inlining difference; they stand in their own section and are not paired with a call of the
   original by position when the original has no cookie or EH frame at all (neartriage's `frame:` facts) or the names
   file names that address otherwise. Fix them first.
+- `paired by position`: an address and a name the instruction alignment never paired (the code around the calls
+  differs too much), paired through the two call sequences instead. The sequences are matched on the callees paired
+  so far; where the same number of direct calls stands between two matched calls on both sides, the k-th there is the
+  k-th here. Taken only when both have no partner yet, each is the other's most frequent partner, and the pairs cover
+  at least half of both callees' calls. It is a reading by position: `--names ADDR=NAME` confirms it, and a wrong one
+  shows as a callee paired with a name that means something else.
+- `names file: .. none of its names matches a callee of the draft`: the file names callees the original calls here,
+  and no name is a draft callee whole, without its decoration, or as a part of one (the line shows how the draft
+  spells one). The file then only labels the addresses; pairing goes by aligned call sites and by position.
 - `probably one function each`: an address and a name that were never aligned, with the same number of calls standing
   at the same places of the two call sequences. A suggestion with the `--names ADDR=NAME` to confirm it; they stay
   different callees until you do.

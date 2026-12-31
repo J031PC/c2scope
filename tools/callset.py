@@ -320,6 +320,54 @@ def main():
     for t, n, why in given:
         edges.add((t, n))
         how[(t, n)] = why
+    # callees the instruction alignment never paired (an address there, a decorated name here, and the code around
+    # the calls differs): pair them by position in the two call sequences. The sequences are matched on the callees
+    # paired so far; where the same number of direct calls stands between two matched calls on both sides, the k-th
+    # there is the k-th here. A pair is taken when both ends have no partner yet and each is the other's most
+    # frequent partner by position
+    def by_position(edges):
+        par = {}
+
+        def fnd(x):
+            while par.setdefault(x, x) != x:
+                par[x] = par[par[x]]
+                x = par[x]
+            return x
+        for t, n in edges:
+            par[fnd(("o", t))] = fnd(("d", n))
+        done_o, done_d = {t for t, _n in edges}, {n for _t, n in edges}
+        ta = [fnd(("o", t)) if t in done_o else ("o", k, t) for k, (_i, t) in enumerate(co)]
+        tb = [fnd(("d", n)) if n in done_d else ("d", k, n) for k, (_j, n) in enumerate(cd)]
+        import difflib
+        blocks = difflib.SequenceMatcher(None, ta, tb, autojunk=False).get_matching_blocks()
+        pv, pa, pb = collections.defaultdict(collections.Counter), 0, 0
+        for m in blocks:
+            ga, gb = co[pa:m.a], cd[pb:m.b]
+            if ga and len(ga) == len(gb) and not any(t in done_o for _i, t in ga) and \
+                    not any(n in done_d for _j, n in gb):
+                for (_i, t), (_j, n) in zip(ga, gb):
+                    pv[t][n] += 1
+            pa, pb = m.a + m.size, m.b + m.size
+        rv = collections.defaultdict(collections.Counter)
+        for t, v in pv.items():
+            for n, c in v.items():
+                rv[n][t] += c
+        out = []
+        for t, v in pv.items():
+            n, c = v.most_common(1)[0]
+            if rv[n].most_common(1)[0][0] == t and 2 * c >= no[t] and 2 * c >= nd[n] and not helper_note(n):
+                out.append((t, n))
+        return out
+    positional = by_position(edges)
+    for t, n in positional:
+        edges.add((t, n))
+        how[(t, n)] = "position (the k-th call between two paired calls on both sides; --names ADDR=NAME confirms it)"
+    if a.names_file and label and not any(w == "the names file" for _t, _n, w in given):
+        ex = next(iter(nd), None)
+        print("names file: it names %d of the original's callees, and none of its names matches a callee of the draft "
+              "(the draft's are spelled like `%s`; a names-file name is matched whole, without its decoration, or as "
+              "a part of the draft's name). Pairing by the aligned call sites and by position instead%s\n" % (
+                  len(label), ex, ": %d callee(s) paired by position" % len(positional) if positional else ""))
     parent = {}
 
     def find(x):

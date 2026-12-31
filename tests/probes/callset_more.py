@@ -143,3 +143,32 @@ def callset_import_tests():
 
 
 callset_import_tests()
+
+
+def callset_position_tests():
+    # pos_orig.s / pos_draft.s (written by hand): five direct calls on both sides, addresses there and decorated names
+    # here. With the instruction alignment switched off (it pairs nothing), the callees are paired by their position
+    # in the two call sequences; a names file none of whose names is a draft callee says so in one line
+    D = os.path.join(HERE, "tests", "data", "callset")
+    code = ("import sys; sys.path.insert(0, %r); import callset, neartriage as NT; real = NT.align; "
+            "NT.align = lambda A, B, *a, **k: ([],) + tuple(real(A, B, *a, **k)[1:]); "
+            "sys.argv = ['callset.py'] + sys.argv[1:]; callset.main()" % os.path.join(HERE, "tools"))
+    args = [os.path.join(D, "pos_orig.s"), os.path.join(D, "pos_draft.s"), "--names-file", os.path.join(D, "pos_nomatch.txt")]
+    out = subprocess.run([sys.executable, "-c", code] + args, capture_output=True, text=True, cwd=HERE).stdout
+    if VERBOSE:
+        print(out)
+    check("callset: callees the alignment never paired are paired by position in the two call sequences, and the row "
+          "says so; none is `never aligned`",
+          (len(re.findall(r" = 0x4021?[012]00 \[\w+(?:::\w+)?\]\s+\d\s+\d\s+paired by position", out)), "never aligned" in out,
+           bool(re.search(r"\?log@@YAXH@Z = 0x402000 \[Logger::write\]\s+3\s+3", out))), (3, False, True))
+    check("callset --names-file: no name of the file is a draft callee: one line says so, with a draft name as the "
+          "example, and the pairing goes on without the file",
+          out.startswith("names file: it names 3 of the original's callees, and none of its names matches a callee of "
+                         "the draft (the draft's are spelled like `?log@@YAXH@Z`"), True)
+    out = subprocess.run([sys.executable, os.path.join(HERE, "tools", "callset.py")] + args[:2], capture_output=True,
+                         text=True, cwd=HERE).stdout
+    check("callset: calls the instruction alignment pairs are not `paired by position`",
+          ("paired by position" in out, len(re.findall(r" = 0x402", out))), (False, 3))
+
+
+callset_position_tests()
