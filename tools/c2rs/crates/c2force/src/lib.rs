@@ -23,6 +23,7 @@ pub mod regs;
 pub mod report;
 pub mod review;
 pub mod sched;
+pub mod score;
 pub mod search;
 pub mod text;
 
@@ -40,6 +41,7 @@ pub fn call(cmd: &str, text: &str) -> Result<String, String> {
         "flow" => flow::answer(&inp).map(|v| v.to_string()),
         "text" => text::answer(&inp).map(|v| v.to_string()),
         "report" => report::answer(&inp).map(|v| v.to_string()),
+        "score" => score::answer(&inp).map(|v| v.to_string()),
         "noops" => Ok(noops(&inp).to_string()),
         "resolvepad" => Ok(resolve_pad(&inp).to_string()),
         "inlinecands" => Ok(inline_cands(&inp).to_string()),

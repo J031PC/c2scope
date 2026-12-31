@@ -1,0 +1,838 @@
+//! tools/tsweep.py's scores of two listings: bdiff and its parts (_bparts, with the addend check), rdiff and its
+//! parts (_rparts / _rscore) and regdiff. Python reads the listings (capstone text of each instruction, which
+//! fields hold a relocation, the addresses) and hands them over; the keys, the alignment and the counts are made
+//! here. tsweep.py keeps each function as `*_py`: the fallback and the reference (tests/tsweep_rs_diff.py).
+use regex::Regex;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
+
+macro_rules! rx {
+    ($p:expr) => {{
+        static R: OnceLock<Regex> = OnceLock::new();
+        R.get_or_init(|| Regex::new($p).unwrap())
+    }};
+}
+
+const X64REG: &str = r"r[abcd]x|r[sd]i|r[sb]p|r(?:[89]|1[0-5])[dwb]?|[sd]il|[sb]pl|";
+
+struct Cx {
+    x64: bool,
+    reg: Regex,      // REG
+    reg_full: Regex, // REG.fullmatch
+    rreg: Regex,     // _RREG
+    rreg_full: Regex,
+}
+
+impl Cx {
+    fn new(x64: bool) -> Cx {
+        let reg = if x64 {
+            format!(r"(?:{}e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp|st\(\d\)|[xy]mm\d+)", X64REG)
+        } else {
+            r"(?:e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp|e?sp|st\(\d\))".to_string()
+        };
+        let rreg = if x64 {
+            r"(?:r[abcd]x|e?[abcd]x|[abcd][lh]|r[sd]i|e?[sd]i|[sd]il|r[b]p|e?bp|bpl|r(?:[89]|1[0-5])[dwb]?)"
+        } else {
+            r"(?:e?[abcd]x|[abcd][lh]|e?si|e?di|e?bp)"
+        };
+        Cx {
+            x64,
+            reg: Regex::new(&format!(r"\b({})\b", reg)).unwrap(),
+            reg_full: Regex::new(&format!(r"\A\b({})\b\z", reg)).unwrap(),
+            rreg: Regex::new(&format!(r"\b({})\b", rreg)).unwrap(),
+            rreg_full: Regex::new(&format!(r"\A\b({})\b\z", rreg)).unwrap(),
+        }
+    }
+    fn regs(&self, t: &str) -> Vec<String> {
+        self.reg.captures_iter(t).map(|c| c[1].to_string()).collect()
+    }
+}
+
+/// tsweep._num: a number as the listings write it, in 32 bits; None where Python raises ValueError.
+fn num(t: &str) -> Option<i64> {
+    let t = t.trim().to_lowercase();
+    let neg = t.starts_with('-');
+    let t = t.trim_start_matches(['+', '-']).trim();
+    let v: i128 = if let Some(h) = t.strip_prefix("0x") {
+        i128::from_str_radix(h, 16).ok()?
+    } else if let Some(h) = t.strip_suffix('h') {
+        i128::from_str_radix(h, 16).ok()?
+    } else {
+        t.parse::<i128>().ok()?
+    };
+    Some(((if neg { -v } else { v }) & 0xffff_ffff) as i64)
+}
+
+fn split_ops(ops: &str) -> Vec<String> {
+    let (mut out, mut depth, mut cur) = (vec![], 0i32, String::new());
+    for ch in ops.chars() {
+        if ch == ',' && depth == 0 {
+            out.push(std::mem::take(&mut cur));
+            continue;
+        }
+        depth += (ch == '[') as i32;
+        depth -= (ch == ']') as i32;
+        cur.push(ch);
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// tsweep._key: (mnemonic, registers); ("npad", ()) for an alignment pad.
+fn key(cx: &Cx, mn: &str, ops: &str) -> (String, Vec<String>) {
+    if mn == "rep" || mn == "repe" || mn == "repne" {
+        return (mn.to_string(), vec![ops.split_whitespace().next().unwrap_or("").to_lowercase()]);
+    }
+    let low = ops.to_lowercase();
+    if rx!(r"\A(?:movs|stos|lods|scas|cmps)[bwd]\z").is_match(mn) && !low.contains("xmm") {
+        return (mn.to_string(), vec![]);
+    }
+    let mut regs = cx.regs(&rx!(r"[\w?@$]*[?@$][\w?@$]*").replace_all(ops, " ").to_lowercase());
+    if mn == "imul" && regs.len() == 2 && regs[0] == regs[1] && ops.matches(',').count() == 2 {
+        regs.truncate(1);
+    }
+    if mn == "npad"
+        || (mn == "lea" && regs.len() == 2 && regs[0] == regs[1]
+            && rx!(r"\A\s*\w+\s*,\s*(?:dword ptr\s*)?\[\s*\w+\s*(?:\+\s*0x0*0?\s*|\+\s*0\s*)?\]\s*\z").is_match(&low))
+    {
+        return ("npad".to_string(), vec![]);
+    }
+    if mn == "nop" || (mn == "mov" && regs.len() == 2 && regs[0] == "edi" && regs[1] == "edi" && !ops.contains('[')) {
+        return ("npad".to_string(), vec![]);
+    }
+    let m = match mn {
+        "fcompi" => "fcomip",
+        "fucompi" => "fucomip",
+        x => x,
+    };
+    (m.to_string(), regs)
+}
+
+struct Rng {
+    lo: i64,
+    hi: i64,
+    known: HashSet<i64>,
+}
+
+fn is_addr(v: i64, r: &Rng) -> bool {
+    r.lo <= v && v < r.hi && !r.known.contains(&v)
+}
+
+fn addr_range(va0: Option<i64>) -> (i64, i64) {
+    match va0 {
+        Some(v) if v >= 0x0400_0000 => (v & 0xff00_0000, (v & 0xff00_0000) + 0x0400_0000),
+        _ => (0x0040_0000, 0x0400_0000),
+    }
+}
+
+struct Side {
+    dec: Vec<(String, String, bool, bool)>,
+    addrs: Vec<Option<i64>>,
+    relocs: bool,
+    has_dec: bool,
+    has_addrs: bool,
+    symat: Option<HashMap<i64, (Option<String>, Option<String>)>>,
+    cs: Vec<(String, String)>,
+}
+
+fn side(v: &Value) -> Side {
+    let s = |x: &Value| x.as_str().unwrap_or("").to_string();
+    let dec: Vec<_> = v["dec"].as_array().into_iter().flatten()
+        .map(|d| (s(&d[0]), s(&d[1]), d[2].as_bool().unwrap_or(false), d[3].as_bool().unwrap_or(false))).collect();
+    let addrs: Vec<Option<i64>> = match v["addrs"].as_array() {
+        Some(a) if !a.is_empty() => a.iter().map(|x| x.as_i64()).collect(),
+        _ => vec![None; dec.len()],
+    };
+    let symat = v["symat"].as_array().map(|a| {
+        a.iter().map(|r| (r[0].as_i64().unwrap_or(0), (r[1].as_str().map(String::from), r[2].as_str().map(String::from)))).collect()
+    });
+    Side {
+        dec,
+        addrs,
+        relocs: v["relocs"].as_bool().unwrap_or(false),
+        has_dec: v["has_dec"].as_bool().unwrap_or(false),
+        has_addrs: v["addrs"].as_array().map_or(false, |a| !a.is_empty()),
+        symat,
+        cs: v["cs"].as_array().into_iter().flatten().map(|d| (s(&d[0]), s(&d[1]))).collect(),
+    }
+}
+
+fn address_range(ours: &Side, va0: Option<i64>) -> Rng {
+    let (lo, hi) = addr_range(va0);
+    let mut known = HashSet::new();
+    if ours.relocs {
+        for (mn, ops, imm_sym, mem_sym) in &ours.dec {
+            if mn == "db" || mn.starts_with('j') || mn.starts_with("call") || mn.starts_with("loop") {
+                continue;
+            }
+            let mem = rx!(r"\[(.*)\]").captures(ops).map(|c| c[1].to_string()).unwrap_or_default();
+            let rest = rx!(r"\[.*\]").replace_all(ops, "").to_string();
+            for (text, sym) in [(mem, *mem_sym), (rest, *imm_sym)] {
+                if !sym {
+                    for m in rx!(r"\b0x[0-9a-f]+\b").find_iter(&text) {
+                        if let Some(v) = num(m.as_str()) {
+                            if lo <= v && v < hi {
+                                known.insert(v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Rng { lo, hi, known }
+}
+
+fn is_number(t: &str) -> bool {
+    rx!(r"\A(?:0x[0-9a-f]+|\d+)\z").is_match(t)
+}
+
+fn bop(cx: &Cx, o: &str, mn: &str, imm_sym: bool, mem_sym: bool, rng: &Rng) -> String {
+    let o = o.trim();
+    let mut mem_sym = mem_sym;
+    if let Some(m) = rx!(r"\A((?:\w+ ptr )?(?:[cdefgs]s:)?)\[(.*)\]\z").captures(o) {
+        let (mut regs, mut disp): (Vec<String>, i64) = (vec![], 0);
+        for c in rx!(r"([+-]?)\s*([^+-]+)").captures_iter(&m[2]) {
+            let t = c[2].trim();
+            if is_number(t) {
+                let v = num(t).unwrap_or(0);
+                disp = (disp + if &c[1] == "-" { -v } else { v }) & 0xffff_ffff;
+            } else {
+                regs.push(t.replace(' ', ""));
+            }
+        }
+        let scaled = |r: &str| rx!(r"\A\w+\*\d\z").is_match(r);
+        if regs.iter().any(|r| r == "rip")
+            || regs.iter().any(|r| rx!(r"[A-Za-z_?@$][\w?@$]*").is_match(r) && !cx.reg_full.is_match(r) && !scaled(r))
+        {
+            regs.retain(|r| r != "rip" && (cx.reg_full.is_match(r) || scaled(r)));
+            mem_sym = true;
+        }
+        let d = if mem_sym || regs.is_empty() || is_addr(disp, rng) {
+            if regs.is_empty() { "A".to_string() } else { "+A".to_string() }
+        } else if disp != 0 {
+            format!("{:+}", if disp & 0x8000_0000 != 0 { disp - (1i64 << 32) } else { disp })
+        } else {
+            String::new()
+        };
+        return format!("{}[{}{}]", &m[1], regs.join("+"), d);
+    }
+    if (mn == "call" || mn == "jmp") && rx!(r"\A[A-Za-z_?@$][\w?@$:<>.]*\z").is_match(o) && !cx.reg_full.is_match(o) {
+        return "T".to_string();
+    }
+    if rx!(r"\A-?(?:0x[0-9a-f]+|\d+)\z").is_match(o) {
+        if mn == "call" {
+            return "T".to_string();
+        }
+        if mn.starts_with('j') || mn.starts_with("loop") {
+            return "L".to_string();
+        }
+        let v = num(o).unwrap_or(0);
+        return if imm_sym || is_addr(v, rng) { "A".to_string() } else { format!("{:#x}", v) };
+    }
+    o.to_string()
+}
+
+const PREFIXES: [&str; 6] = ["rep", "repe", "repne", "repz", "repnz", "lock"];
+
+fn bkey(cx: &Cx, d: &(String, String, bool, bool), rng: &Rng) -> Vec<String> {
+    let (mut mn, mut ops) = (d.0.clone(), d.1.clone());
+    if PREFIXES.contains(&mn.as_str()) && !ops.is_empty() {
+        let (w, rest) = match ops.find(' ') {
+            Some(k) => (ops[..k].to_string(), ops[k + 1..].to_string()),
+            None => (ops.clone(), String::new()),
+        };
+        mn = format!("{} {}", mn, w);
+        ops = rest;
+    }
+    if rx!(r"\A(?:rep\w* )?(?:movs|stos|lods|scas|cmps)[bwd]\z").is_match(&mn) {
+        return vec![mn];
+    }
+    let k = key(cx, &mn, &ops);
+    if (k.0 == "npad" && k.1.is_empty()) || (mn == "add" && rx!(r"\Aeax,\s*0(?:x0+)?\z").is_match(&ops)) {
+        return vec!["npad".to_string()];
+    }
+    let mut out = vec![mn.clone()];
+    out.extend(split_ops(&ops).iter().map(|o| bop(cx, o, &mn, d.2, d.3, rng)));
+    out
+}
+
+type Keys = Vec<Vec<String>>;
+
+/// tsweep._bside: (keys, {address: key index}, {key index: jump target address})
+fn bside(cx: &Cx, s: &Side, rng: &Rng) -> (Keys, BTreeMap<i64, usize>, HashMap<usize, i64>) {
+    let (mut out, mut at, mut tg): (Keys, BTreeMap<i64, usize>, HashMap<usize, i64>) = (vec![], BTreeMap::new(), HashMap::new());
+    let pad = vec!["npad".to_string()];
+    for (d, va) in s.dec.iter().zip(s.addrs.iter()) {
+        if d.0 == "db" {
+            continue;
+        }
+        let k = bkey(cx, d, rng);
+        let is_l = k.last().map_or(false, |x| x == "L");
+        if !(k == pad && out.last() == Some(&k)) {
+            out.push(k);
+        }
+        if let Some(va) = va {
+            at.entry(*va).or_insert(out.len() - 1);
+            if is_l {
+                let t = if cx.x64 {
+                    let t = d.1.trim();
+                    match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                        Some(h) => i64::from_str_radix(h, 16).ok(),
+                        None => t.parse::<i64>().ok(),
+                    }
+                } else {
+                    num(&d.1)
+                };
+                if let Some(t) = t {
+                    tg.insert(out.len() - 1, t);
+                }
+            }
+        }
+    }
+    while out.len() > 1 && out.last() == Some(&pad) {
+        out.pop();
+    }
+    (out, at, tg)
+}
+
+fn bshape(cx: &Cx, k: &[String]) -> String {
+    let mut s = k[0].clone();
+    for o in &k[1..] {
+        s.push('\x1f');
+        s.push_str(&cx.regs(o).join("\x1e"));
+    }
+    s
+}
+
+/// The matching blocks of SequenceMatcher(None, a, b, autojunk=False), without the empty one at the end.
+fn blocks(a: &[String], b: &[String]) -> Vec<(usize, usize, usize)> {
+    let (x, y) = metrics::intern(a, b);
+    metrics::opcodes(&x, &y).into_iter().filter(|o| matches!(o.0, metrics::Tag::Equal)).map(|o| (o.1, o.3, o.2 - o.1)).collect()
+}
+
+fn joined(k: &[String]) -> String {
+    k.join("\x1f")
+}
+
+fn signed(v: i64) -> i64 {
+    if v & 0x8000_0000 != 0 { v - (1i64 << 32) } else { v }
+}
+
+/// tsweep._bfields: (immediate, displacement)
+fn bfields(d: &(String, String, bool, bool)) -> [Option<i64>; 2] {
+    let (mut mn, mut ops) = (d.0.as_str(), d.1.as_str());
+    if PREFIXES.contains(&mn) && !ops.is_empty() {
+        match ops.find(' ') {
+            Some(k) => {
+                mn = &ops[..k];
+                ops = &ops[k + 1..];
+            }
+            None => {
+                mn = ops;
+                ops = "";
+            }
+        }
+    }
+    let (mut imm, mut disp) = (None, None);
+    for o in split_ops(ops) {
+        let o = o.trim();
+        if let Some(m) = rx!(r"\A(?:\w+ ptr )?(?:[cdefgs]s:)?\[(.*)\]\z").captures(o) {
+            let mut dv = 0i64;
+            for c in rx!(r"([+-]?)\s*([^+-]+)").captures_iter(&m[1]) {
+                let t = c[2].trim();
+                if is_number(t) {
+                    let v = num(t).unwrap_or(0);
+                    dv = (dv + if &c[1] == "-" { -v } else { v }) & 0xffff_ffff;
+                }
+            }
+            disp = Some(dv);
+        } else if rx!(r"\A-?(?:0x[0-9a-f]+|\d+)\z").is_match(o) && !(mn.starts_with('j') || mn.starts_with("call") || mn.starts_with("loop")) {
+            imm = num(o);
+        }
+    }
+    [imm, disp]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn addend_diffs(cx: &Cx, ours: &Side, orig: &Side, a: &Keys, b: &Keys, amap: &BTreeMap<usize, usize>, ka: &HashMap<usize, i64>,
+                kb: &HashMap<usize, i64>) -> Vec<Value> {
+    let Some(sym) = &ours.symat else { return vec![] };
+    if cx.x64 || sym.is_empty() || !ours.relocs || !orig.has_dec || !orig.has_addrs {
+        return vec![];
+    }
+    let mk = |s: &Side| -> HashMap<i64, usize> {
+        s.addrs.iter().zip(0..s.dec.len()).filter_map(|(a, k)| a.map(|a| (a, k))).collect()
+    };
+    let (da, db) = (mk(ours), mk(orig));
+    // our symbol -> [((the original's symbol, number), our va, the original's va, our field, the original's field)]
+    type Row = ((Option<String>, i64), i64, i64, i64, i64);
+    let mut names: Vec<String> = vec![];
+    let mut seen: HashMap<String, Vec<Row>> = HashMap::new();
+    for (&i, &j) in amap {
+        let (Some(&va), Some(&vb)) = (ka.get(&i), kb.get(&j)) else { continue };
+        let Some(nm) = sym.get(&va) else { continue };
+        if (nm.0.is_none() && nm.1.is_none()) || a[i] != b[j] || !da.contains_key(&va) || !db.contains_key(&vb) {
+            continue;
+        }
+        let (fa, fb) = (bfields(&ours.dec[da[&va]]), bfields(&orig.dec[db[&vb]]));
+        let nb = orig.symat.as_ref().and_then(|s| s.get(&vb)).cloned().unwrap_or((None, None));
+        for q in 0..2 {
+            let name = if q == 0 { &nm.0 } else { &nm.1 };
+            if let (Some(name), Some(x), Some(y)) = (name, fa[q], fb[q]) {
+                if !seen.contains_key(name) {
+                    names.push(name.clone());
+                }
+                let nbq = if q == 0 { nb.0.clone() } else { nb.1.clone() };
+                seen.entry(name.clone()).or_default().push(((nbq, (y - x) & 0xffff_ffff), va, vb, x, y));
+            }
+        }
+    }
+    let mut out: Vec<(i64, Value)> = vec![];
+    for name in &names {
+        let rows = &seen[name];
+        let mut count: HashMap<&(Option<String>, i64), usize> = HashMap::new();
+        for r in rows {
+            *count.entry(&r.0).or_insert(0) += 1;
+        }
+        if count.len() < 2 {
+            continue;
+        }
+        let top = *count.values().max().unwrap();
+        let base = &rows.iter().find(|r| count[&r.0] == top).unwrap().0;
+        if top == 1 && rows.iter().all(|r| r.0 .0 == rows[0].0 .0) {
+            let total: i64 = rows.iter().map(|r| r.4).sum::<i64>() - rows.iter().map(|r| signed(r.3)).sum::<i64>();
+            let n = rows.len() as i64;
+            let (d, rem) = (total.div_euclid(n), total.rem_euclid(n));
+            let mut x: Vec<i64> = rows.iter().map(|r| signed((r.4 - d) & 0xffff_ffff)).collect();
+            let mut y: Vec<i64> = rows.iter().map(|r| signed(r.3)).collect();
+            x.sort();
+            y.sort();
+            if rem == 0 && x == y {
+                for r in rows {
+                    if (r.4 - d - r.3) & 0xffff_ffff != 0 {
+                        out.push((r.1, json!([name, r.1, r.2, signed(r.3), signed((r.4 - d) & 0xffff_ffff), true])));
+                    }
+                }
+                continue;
+            }
+        }
+        for r in rows {
+            if &r.0 != base {
+                let o = if r.0 .0 == base.0 { json!(signed((r.4 - base.1) & 0xffff_ffff)) } else { Value::Null };
+                out.push((r.1, json!([name, r.1, r.2, signed(r.3), o, false])));
+            }
+        }
+    }
+    out.sort_by_key(|r| r.0);
+    out.into_iter().map(|r| r.1).collect()
+}
+
+fn bparts(cx: &Cx, ours: &Side, orig: &Side, va0: Option<i64>) -> Value {
+    let rng = address_range(ours, va0);
+    let (a, at_a, tg_a) = bside(cx, ours, &rng);
+    let (b, at_b, tg_b) = bside(cx, orig, &rng);
+    let sa: Vec<String> = a.iter().map(|k| bshape(cx, k)).collect();
+    let sb: Vec<String> = b.iter().map(|k| bshape(cx, k)).collect();
+    let bl = blocks(&sa, &sb);
+    if bl.is_empty() {
+        return json!({"n": a.len() + b.len(), "fields": 0, "jumps": 0, "shifts": 0, "moved": 0, "addends": 0, "why": []});
+    }
+    let last = bl[bl.len() - 1];
+    let matched: usize = bl.iter().map(|m| m.2).sum();
+    let n = (last.0 + last.2 - matched) + (b.len() - matched);
+    let amap: BTreeMap<usize, usize> = bl.iter().flat_map(|m| (0..m.2).map(move |k| (m.0 + k, m.1 + k))).collect();
+    let back: HashMap<usize, usize> = amap.iter().map(|(i, j)| (*j, *i)).collect();
+    let mut jumps = 0;
+    for (i, j) in &amap {
+        if let (Some(ta), Some(tb)) = (tg_a.get(i), tg_b.get(j)) {
+            if let (Some(ti), Some(tj)) = (at_a.get(ta), at_b.get(tb)) {
+                if amap.contains_key(ti) && back.contains_key(tj) && amap[ti] != *tj {
+                    jumps += 1;
+                }
+            }
+        }
+    }
+    // {key index: the lowest address with it}
+    let low = |at: &BTreeMap<i64, usize>| -> HashMap<usize, i64> {
+        let mut m = HashMap::new();
+        for (va, k) in at.iter().rev() {
+            m.insert(*k, *va);
+        }
+        m
+    };
+    let (ka, kb) = (low(&at_a), low(&at_b));
+    let (mut shifts, mut moved, mut prev): (usize, usize, Option<i64>) = (0, 0, None);
+    for (i, j) in &amap {
+        if let (Some(x), Some(y)) = (ka.get(i), kb.get(j)) {
+            let dlt = x - (y - va0.unwrap_or(0));
+            shifts += (prev.is_some() && Some(dlt) != prev) as usize;
+            moved += (dlt != 0) as usize;
+            prev = Some(dlt);
+        }
+    }
+    let rows = addend_diffs(cx, ours, orig, &a, &b, &amap, &ka, &kb);
+    let addends = rows.iter().map(|r| r[1].as_i64().unwrap_or(0)).collect::<HashSet<_>>().len();
+    let fields = amap.iter().filter(|(i, j)| a[**i] != b[**j]).count() + addends;
+    json!({"n": n + fields + jumps + shifts, "fields": fields, "jumps": jumps, "shifts": shifts, "moved": moved, "addends": addends,
+           "why": rows})
+}
+
+fn regdiff(cx: &Cx, ours: &Side, orig: &Side) -> usize {
+    let keys = |rows: &[(String, String)]| -> Vec<String> {
+        let mut out: Vec<String> = vec![];
+        for (mn, ops) in rows {
+            let k = key(cx, mn, ops);
+            let s = format!("{}\x1f{}", k.0, k.1.join("\x1e"));
+            if !(k.0 == "npad" && k.1.is_empty() && out.last() == Some(&s)) {
+                out.push(s);
+            }
+        }
+        out
+    };
+    let (a, b) = (keys(&ours.cs), keys(&orig.cs));
+    let bl = blocks(&a, &b);
+    if bl.is_empty() {
+        return a.len() + b.len();
+    }
+    let last = bl[bl.len() - 1];
+    let matched: usize = bl.iter().map(|m| m.2).sum();
+    (last.0 + last.2 - matched) + (b.len() - matched)
+}
+
+// ------------------------------------------------------------------------------------------------------------ rdiff
+
+/// A value's name in rdiff's bindings: a register family, an unscaled base + index pair, a frame slot.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+enum N {
+    R(String),
+    P(String, String),
+    S(char, i64),
+}
+
+fn nj(n: &N) -> Value {
+    match n {
+        N::R(r) => json!(r),
+        N::P(a, b) => json!([a, b]),
+        N::S(c, d) => json!([c.to_string(), d]),
+    }
+}
+
+fn rfam(cx: &Cx, r: &str) -> String {
+    let f = match r {
+        "eax" | "ax" | "al" | "ah" => "a",
+        "ecx" | "cx" | "cl" | "ch" => "c",
+        "edx" | "dx" | "dl" | "dh" => "d",
+        "ebx" | "bx" | "bl" | "bh" => "b",
+        "esi" | "si" => "si",
+        "edi" | "di" => "di",
+        "ebp" | "bp" => "bp",
+        _ => "",
+    };
+    if !f.is_empty() {
+        return f.to_string();
+    }
+    if cx.x64 {
+        let f = match r {
+            "rax" => "a",
+            "rcx" => "c",
+            "rdx" => "d",
+            "rbx" => "b",
+            "rsi" | "sil" => "si",
+            "rdi" | "dil" => "di",
+            "rbp" | "bpl" => "bp",
+            _ => "",
+        };
+        if !f.is_empty() {
+            return f.to_string();
+        }
+        return r.trim_end_matches(['d', 'w', 'b']).to_string();     // r8 .. r15 and their parts
+    }
+    r.to_string()
+}
+
+fn rwidth(cx: &Cx, r: &str) -> &'static str {
+    let (first, last) = (r.chars().next().unwrap_or(' '), r.chars().last().unwrap_or(' '));
+    let low8 = matches!(r, "sil" | "dil" | "bpl");
+    if ((last == 'l' || last == 'h') && !low8) || (last == 'b' && first == 'r') || low8 {
+        return "r8";
+    }
+    let mid = if r.len() >= 2 { &r[1..r.len() - 1] } else { "" };
+    if r.len() == 2 || (last == 'w' && first == 'r' && !mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit())) {
+        return "r16";
+    }
+    let tail = &r[1.min(r.len())..];
+    if cx.x64 && ((first == 'r' && !matches!(last, 'd' | 'w' | 'b')) || (first == 'r' && !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()))) {
+        return "r64";
+    }
+    "r"
+}
+
+struct View {
+    shape: Vec<String>,
+    wreg: Option<N>,
+    rregs: Vec<N>,
+    wslot: Option<N>,
+    slots: Vec<N>,
+    call: bool,
+}
+
+const RPURE: [&str; 6] = ["mov", "lea", "movzx", "movsx", "movsxd", "pop"];
+const RSTORE: [&str; 26] = ["mov", "fstp", "fst", "fistp", "fist", "movss", "movsd", "movq", "movd", "movaps", "movups", "movapd", "movupd",
+    "vmovss", "vmovsd", "vmovq", "vmovd", "vmovaps", "vmovups", "vmovapd", "vmovupd", "vmovdqa", "vmovdqu", "\x00", "\x00", "\x00"];
+
+fn rview(cx: &Cx, keys: &Keys) -> Vec<View> {
+    let frame = keys.iter().take(8).any(|k| k.len() >= 3 && k[0] == "mov" && ((k[1] == "ebp" && k[2] == "esp") || (k[1] == "rbp" && k[2] == "rsp")));
+    let (fp, word): (&str, i64) = if cx.x64 { ("rbp", 8) } else { ("ebp", 4) };
+    let saved = |f: &str| matches!(f, "b" | "si" | "di" | "bp") || (cx.x64 && matches!(f, "r12" | "r13" | "r14" | "r15"));
+    let rslot = rx!(r"\[(esp|ebp|rsp|rbp)([+-]\d+)?\]");
+    let (mut out, mut depth, mut written): (Vec<View>, i64, HashSet<String>) = (vec![], 0, HashSet::new());
+    for k in keys {
+        let mut slots: Vec<N> = vec![];
+        let mut ops: Vec<String> = vec![];
+        for o in &k[1..] {
+            let (mut s, mut at) = (String::new(), 0);
+            for c in rslot.captures_iter(o) {
+                let m = c.get(0).unwrap();
+                s.push_str(&o[at..m.start()]);
+                at = m.end();
+                let (base, d) = (&c[1], c.get(2).map_or(0, |x| x.as_str().parse::<i64>().unwrap_or(0)));
+                let bp = base == "ebp" || base == "rbp";
+                if bp && !frame {
+                    s.push_str(m.as_str());
+                    continue;
+                }
+                let name = if bp { ('b', d) } else { ('s', d - depth) };
+                if name.1 > 0 {
+                    s.push_str(&format!("[arg{:+}]", if bp { d } else { d - depth + word }));
+                } else {
+                    slots.push(N::S(name.0, name.1));
+                    s.push_str("[slot]");
+                }
+            }
+            s.push_str(&o[at..]);
+            ops.push(s);
+        }
+        let mn = k[0].as_str();
+        let mut shape: Vec<String> = vec![mn.to_string()];
+        for o in &ops {
+            shape.push(if frame && o == fp { o.clone() } else { cx.rreg.replace_all(o, |c: &regex::Captures| rwidth(cx, &c[1])).to_string() });
+        }
+        let mut regs: Vec<Vec<N>> = vec![];
+        for o in &ops {
+            let fams: Vec<String> = cx.rreg.captures_iter(o).map(|c| c[1].to_string()).filter(|r| !(frame && r == fp)).map(|r| rfam(cx, &r)).collect();
+            if fams.len() == 2 && !o.contains('*') && o.contains('[') {
+                regs.push(vec![N::P(fams[0].clone(), fams[1].clone())]);
+            } else {
+                regs.push(fams.into_iter().map(N::R).collect());
+            }
+        }
+        let mut wreg: Option<N> = None;
+        let m: Option<String> = ops.first().and_then(|o| cx.rreg_full.captures(o.trim()).map(|c| c[1].to_string()));
+        if let Some(r) = m.as_ref().filter(|r| !(frame && r.as_str() == fp)) {
+            let w = rwidth(cx, r);
+            if (RPURE.contains(&mn) && (w == "r" || w == "r64" || matches!(mn, "movzx" | "movsx" | "movsxd"))) || mn.starts_with("set") {
+                wreg = Some(N::R(rfam(cx, r)));
+            } else if (mn == "xor" || mn == "sub") && ops.len() == 2 && ops[0].trim() == ops[1].trim() {
+                wreg = Some(N::R(rfam(cx, r)));
+                regs.clear();
+            }
+        }
+        let mut rregs: Vec<N> = regs.iter().skip(if wreg.is_some() { 1 } else { 0 }).flatten().cloned().collect();
+        let first_saved = match rregs.first() {
+            Some(N::R(f)) => saved(f) && !written.contains(f),
+            _ => false,
+        };
+        if mn == "push" && first_saved {
+            rregs.clear();
+            shape = vec!["push".to_string(), format!("save {}", k[1])];
+        } else if cx.x64 && mn == "mov" && depth == 0 && ops.len() == 2 && shape[1].contains("[arg") && first_saved {
+            rregs.clear();
+            shape = vec!["mov".to_string(), shape[1].clone(), format!("save {}", k[2])];
+            slots.clear();
+        }
+        if let Some(r) = &m {
+            if !matches!(mn, "push" | "cmp" | "test") {
+                written.insert(rfam(cx, r));
+            }
+        }
+        let mut wslot = None;
+        if !slots.is_empty() && !ops.is_empty() && ops[0].contains("[slot]") && RSTORE.contains(&mn) && !(ops.len() > 1 && ops[1].contains("[slot]")) {
+            wslot = Some(slots.remove(0));
+        }
+        out.push(View { shape, wreg, rregs, wslot, slots, call: mn == "call" });
+        if mn == "push" {
+            depth += word;
+        } else if mn == "pop" {
+            depth -= word;
+        } else if (mn == "sub" || mn == "add") && k.len() == 3 && (k[1] == "esp" || k[1] == "rsp") && is_number(&k[2]) {
+            let v = match k[2].strip_prefix("0x") {
+                Some(h) => i64::from_str_radix(h, 16).unwrap_or(0),
+                None => k[2].parse::<i64>().unwrap_or(0),
+            };
+            depth += if mn == "sub" { v } else { -v };
+        }
+    }
+    out
+}
+
+fn rparts1(cx: &Cx, ka: &Keys, kb: &Keys, win: i64, keyed: bool) -> (Value, Vec<Value>) {
+    let (va, vb) = (rview(cx, ka), rview(cx, kb));
+    let sa: Vec<String> = va.iter().map(|x| joined(&x.shape)).collect();
+    let sb: Vec<String> = vb.iter().map(|x| joined(&x.shape)).collect();
+    let bl = if keyed {
+        blocks(&ka.iter().map(|k| bshape(cx, k)).collect::<Vec<_>>(), &kb.iter().map(|k| bshape(cx, k)).collect::<Vec<_>>())
+    } else {
+        blocks(&sa, &sb)
+    };
+    if bl.is_empty() {
+        let n = sa.len() + sb.len();
+        return (json!({"n": n, "unmatched": n, "moved": 0, "fields": 0, "reads": 0, "order": 0, "renamed": 0}), vec![]);
+    }
+    let last = bl[bl.len() - 1];
+    let mut amap: BTreeMap<usize, usize> = bl.iter().flat_map(|m| (0..m.2).map(move |k| (m.0 + k, m.1 + k))).collect();
+    let aligned_fields = amap.iter().filter(|(i, j)| sa[**i] != sb[**j]).count();
+    let keys: Vec<usize> = amap.keys().cloned().collect();
+    let first: BTreeMap<usize, usize> = amap.clone();
+    let mut ua: Vec<usize> = (0..last.0 + last.2).filter(|i| !amap.contains_key(i)).collect();
+    let taken: HashSet<usize> = amap.values().cloned().collect();
+    let mut ub: Vec<usize> = (0..sb.len()).filter(|j| !taken.contains(j)).collect();
+    let rnum = rx!(r"[+-]?(?:0x[0-9a-f]+|\d+)\b");
+    let same_fields = |x: &[String], y: &[String]| -> bool {
+        x.len() == y.len() && x[0] == y[0] && x[1..].iter().zip(y[1..].iter()).all(|(p, q)| rnum.replace_all(p, "#") == rnum.replace_all(q, "#"))
+    };
+    let mut pair = |exact: bool, ua: &mut Vec<usize>, ub: &mut Vec<usize>, amap: &mut BTreeMap<usize, usize>| -> usize {
+        let mut n = 0;
+        for i in ua.clone() {
+            let p = keys.partition_point(|x| *x < i);
+            let p = if p > 0 { first[&keys[p - 1]] as i64 } else { 0 };
+            let j = ub.iter().cloned().find(|&j| (j as i64 - p).abs() <= win
+                && if exact { sa[i] == sb[j] } else { same_fields(&va[i].shape, &vb[j].shape) });
+            if let Some(j) = j {
+                ua.retain(|x| *x != i);
+                ub.retain(|x| *x != j);
+                amap.insert(i, j);
+                n += 1;
+            }
+        }
+        n
+    };
+    let moved = pair(true, &mut ua, &mut ub, &mut amap);
+    let fields = aligned_fields + pair(false, &mut ua, &mut ub, &mut amap);
+    let (mut fw, mut bw): (HashMap<N, N>, HashMap<N, N>) = (HashMap::new(), HashMap::new());
+    fn bind(fw: &mut HashMap<N, N>, bw: &mut HashMap<N, N>, x: &N, y: &N) {
+        if let Some(v) = fw.get(x).cloned() {
+            bw.remove(&v);
+        }
+        if let Some(v) = bw.get(y).cloned() {
+            fw.remove(&v);
+        }
+        fw.insert(x.clone(), y.clone());
+        bw.insert(y.clone(), x.clone());
+    }
+    fn drop_(fw: &mut HashMap<N, N>, bw: &mut HashMap<N, N>, x: &N) {
+        if let Some(v) = fw.remove(x) {
+            bw.remove(&v);
+        }
+        if let Some(v) = bw.remove(x) {
+            fw.remove(&v);
+        }
+    }
+    let (mut reads, mut renamed, mut order) = (0usize, 0usize, 0usize);
+    let mut why = vec![];
+    let mut seq: Vec<(usize, usize)> = amap.iter().map(|(i, j)| (*i, *j)).collect();
+    seq.sort_by_key(|x| x.1);
+    let r = |s: &str| N::R(s.to_string());
+    for (i, j) in seq {
+        let (a, b) = (&va[i], &vb[j]);
+        let mut pairs: Vec<(N, N)> = vec![];
+        for (x, y) in a.rregs.iter().zip(b.rregs.iter()) {
+            match (x, y) {
+                (N::P(x0, x1), N::P(y0, y1)) => {
+                    let (mut y0, mut y1) = (y0.clone(), y1.clone());
+                    let (f0, f1) = (fw.get(&r(x0)), fw.get(&r(x1)));
+                    if f0 != Some(&r(&y0)) && (f0 == Some(&r(&y1)) || f1 == Some(&r(&y0))) {
+                        std::mem::swap(&mut y0, &mut y1);
+                        order += 1;
+                    }
+                    pairs.push((r(x0), r(&y0)));
+                    pairs.push((r(x1), r(&y1)));
+                }
+                (N::P(x0, _), N::P(..)) => pairs.push((r(x0), y.clone())),
+                (N::P(x0, _), y) => pairs.push((r(x0), y.clone())),
+                (x, N::P(y0, _)) => pairs.push((x.clone(), r(y0))),
+                (x, y) => pairs.push((x.clone(), y.clone())),
+            }
+        }
+        pairs.extend(a.slots.iter().cloned().zip(b.slots.iter().cloned()));
+        for (x, y) in &pairs {
+            if fw.get(x) == Some(y) || (x == y && !fw.contains_key(x) && !bw.contains_key(y)) {
+                fw.entry(x.clone()).or_insert_with(|| y.clone());
+                bw.entry(y.clone()).or_insert_with(|| x.clone());
+                continue;
+            }
+            reads += 1;
+            why.push(json!([i, j, nj(x), nj(y), fw.get(x).map(nj), bw.get(y).map(nj)]));
+            bind(&mut fw, &mut bw, x, y);
+        }
+        for (x, y) in [(&a.wreg, &b.wreg), (&a.wslot, &b.wslot)] {
+            if let (Some(x), Some(y)) = (x, y) {
+                renamed += (x != y) as usize;
+                bind(&mut fw, &mut bw, x, y);
+            }
+        }
+        if a.call && b.call {
+            drop_(&mut fw, &mut bw, &r("c"));
+            drop_(&mut fw, &mut bw, &r("d"));
+            bind(&mut fw, &mut bw, &r("a"), &r("a"));
+        }
+    }
+    let unmatched = ua.len() + ub.len();
+    (json!({"n": unmatched + moved + fields + reads + order, "unmatched": unmatched, "moved": moved, "fields": fields, "reads": reads,
+            "order": order, "renamed": renamed}), why)
+}
+
+/// tsweep._rscore: aligned register-blind, and as bdiff aligns: the lower score.
+fn rscore(cx: &Cx, ka: &Keys, kb: &Keys, win: i64) -> Value {
+    let (r0, w0) = rparts1(cx, ka, kb, win, false);
+    let (r1, w1) = rparts1(cx, ka, kb, win, true);
+    let (mut r, w) = if r1["n"].as_u64() < r0["n"].as_u64() { (r1, w1) } else { (r0, w0) };
+    r["why"] = json!(w);
+    r
+}
+
+/// IN {x64, va0, win, want: [b | r | reg ..], ours: SIDE, orig: SIDE} or {x64, win, ka: [[key ..]], kb} (_rscore)
+/// SIDE {dec: [[mnemonic, operands, imm_sym, mem_sym]], addrs: [..] | null, relocs, has_dec, symat: [[address, imm
+/// symbol, disp symbol]] | null, cs: [[mnemonic, operands]] (regdiff's rows)}
+pub fn answer(inp: &Value) -> Result<Value, String> {
+    let cx = Cx::new(inp["x64"].as_bool().unwrap_or(false));
+    let win = inp["win"].as_i64().unwrap_or(8);
+    if inp["ka"].is_array() {
+        let keys = |v: &Value| -> Keys {
+            v.as_array().into_iter().flatten().map(|k| k.as_array().into_iter().flatten().map(|x| x.as_str().unwrap_or("").to_string()).collect()).collect()
+        };
+        let (ka, kb) = (keys(&inp["ka"]), keys(&inp["kb"]));
+        if ka.iter().chain(kb.iter()).any(|k| k.is_empty()) {
+            return Err("an empty key".to_string());
+        }
+        return Ok(json!({"r": rscore(&cx, &ka, &kb, win)}));
+    }
+    let (ours, orig) = (side(&inp["ours"]), side(&inp["orig"]));
+    let va0 = inp["va0"].as_i64();
+    let want: Vec<&str> = inp["want"].as_array().into_iter().flatten().filter_map(|x| x.as_str()).collect();
+    let mut out = json!({});
+    if want.contains(&"b") {
+        out["b"] = bparts(&cx, &ours, &orig, va0);
+    }
+    if want.contains(&"r") {
+        let rng = address_range(&ours, va0);
+        out["r"] = rscore(&cx, &bside(&cx, &ours, &rng).0, &bside(&cx, &orig, &rng).0, win);
+    }
+    if want.contains(&"reg") {
+        out["reg"] = json!(regdiff(&cx, &ours, &orig));
+    }
+    Ok(out)
+}

@@ -528,7 +528,57 @@ def _key(ins):
     return (CS_MNEMONIC.get(ins[0], ins[0]), regs)
 
 
+def _rs_side(lst, cs=None):
+    """One listing as score.rs reads it (crates/c2force); None when it is not of the usual shape."""
+    dec = getattr(lst, "decoded", None)
+    has = dec is not None
+    if dec is None:
+        dec = [tuple(x) + (False, False) for x in lst]
+    if not all(type(d) is tuple and len(d) >= 4 and type(d[0]) is str and type(d[1]) is str for d in dec):
+        return None
+    addrs = getattr(lst, "addrs", None)
+    if addrs is not None and not all(v is None or type(v) is int for v in addrs):
+        return None
+    sym = getattr(lst, "symat", None)
+    if cs is not None and not all(len(x) >= 2 and type(x[0]) is str and type(x[1]) is str for x in cs):
+        return None
+    return dict(dec=[[d[0], d[1], bool(d[2]), bool(d[3])] for d in dec], addrs=list(addrs) if addrs else None,
+                relocs=bool(getattr(lst, "relocs", False)), has_dec=has,
+                symat=[[a_, n[0], n[1]] for a_, n in sym.items()] if sym else None,
+                cs=[[x[0], x[1]] for x in cs] if cs is not None else [])
+
+
+def _rs_score(ours, orig, want, win=8):
+    """score.rs's answer for two listings ({b: _bparts and its why rows, r: _rparts, reg: regdiff}, those in `want`),
+    or None: the engine is not built, C2SCOPE_PY=1, or a listing of another shape (the Python code runs)."""
+    import json
+    m = sys.modules.get("c2scope_py")
+    if m is None or not hasattr(m, "c2force") or os.environ.get("C2SCOPE_PY"):
+        return None
+    reg = "reg" in want
+    try:
+        a, b = _rs_side(ours, cs_text(ours) if reg else None), _rs_side(orig, list(orig) if reg else None)
+        if a is None or b is None:
+            return None
+        va0 = getattr(orig, "va0", None)
+        if va0 is not None and type(va0) is not int:
+            return None
+        return json.loads(m.c2force("score", json.dumps(dict(x64=X64, va0=va0, win=win, want=list(want), ours=a, orig=b))))
+    except (TypeError, ValueError, AttributeError):
+        return None
+
+
+def _tup(x):
+    return tuple(_tup(y) for y in x) if isinstance(x, list) else x
+
+
 def regdiff(ours, orig):
+    """regdiff_py in Rust (score.rs)."""
+    r = _rs_score(ours, orig, ("reg",))
+    return regdiff_py(ours, orig) if r is None else r["reg"]
+
+
+def regdiff_py(ours, orig):
     """Aligned difference: instructions (mnemonic + registers) not matched by a longest-common-subsequence style
     alignment, counted on both sides (a substitution counts 2, an insertion 1). Our trailing lines past the last
     match are ignored: our listing may carry EH funclets the original's function range lacks."""
@@ -806,6 +856,17 @@ def addend_text(rows, limit=4):
 
 
 def _bparts(ours, orig, why=None):
+    """_bparts_py in Rust (score.rs)."""
+    r = _rs_score(ours, orig, ("b",))
+    if r is None:
+        return _bparts_py(ours, orig, why)
+    r = r["b"]
+    if why is not None:
+        why[:] = [tuple(x) for x in r["why"]]
+    return {k: r[k] for k in ("n", "fields", "jumps", "shifts", "moved", "addends")}
+
+
+def _bparts_py(ours, orig, why=None):
     """bdiff and its parts: n (the score), fields (aligned pairs differing in a field), jumps (aligned jumps to
     another target), shifts (changes of the byte offset between aligned pairs: where the code moves), moved
     (aligned pairs at another byte offset than the original's), addends (aligned pairs whose relocated field reads
@@ -951,15 +1012,45 @@ def rdiff(ours, orig):
 
 
 def _rparts(ours, orig, win=8, why=None):
+    """_rparts_py in Rust (score.rs)."""
+    r = _rs_score(ours, orig, ("r",), win)
+    if r is None:
+        return _rparts_py(ours, orig, win, why)
+    r = r["r"]
+    if why is not None:
+        why.extend(_tup(x) for x in r["why"])
+    return {k: r[k] for k in ("n", "unmatched", "moved", "fields", "reads", "order", "renamed")}
+
+
+def _rparts_py(ours, orig, win=8, why=None):
     """rdiff and its parts: unmatched, moved, fields, reads (register and frame-slot reads that disagree with the
     value binding), renamed (aligned value definitions in another register or slot: not part of n). `why`, a list,
     gets (ours index, original index, ours name, original name, ours bound to, original bound to) per counted read."""
     va0 = getattr(orig, "va0", None)
     rng = address_range(ours, va0)
-    return _rscore(_bside(ours, va0, rng)[0], _bside(orig, va0, rng)[0], win, why)
+    return _rscore_py(_bside(ours, va0, rng)[0], _bside(orig, va0, rng)[0], win, why)
 
 
 def _rscore(ka, kb, win=8, why=None):
+    """_rscore_py in Rust (score.rs)."""
+    import json
+    m = sys.modules.get("c2scope_py")
+    r = None
+    if m is not None and hasattr(m, "c2force") and not os.environ.get("C2SCOPE_PY") and \
+            all(k and all(type(x) is str for x in k) for s_ in (ka, kb) for k in s_):
+        try:
+            r = json.loads(m.c2force("score", json.dumps(dict(x64=X64, win=win, ka=[list(k) for k in ka],
+                                                              kb=[list(k) for k in kb]))))["r"]
+        except (TypeError, ValueError):
+            r = None
+    if r is None:
+        return _rscore_py(ka, kb, win, why)
+    if why is not None:
+        why.extend(_tup(x) for x in r["why"])
+    return {k: r[k] for k in ("n", "unmatched", "moved", "fields", "reads", "order", "renamed")}
+
+
+def _rscore_py(ka, kb, win=8, why=None):
     """_rparts on two sides' bdiff keys (bkeys)."""
     best = None
     for keyed in (False, True):         # aligned register-blind, and as bdiff aligns (difflib's greedy blocks can
