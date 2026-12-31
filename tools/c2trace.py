@@ -9058,7 +9058,8 @@ def run_trace(src, hook_texts, cl, maxn=None, keep=None, exit_all=False, quiet=F
     args = ["/nologo", "/c", "/O2"] + cl + pdb + ["/FAsc", "/Fa" + asm, "/Fo" + obj] + yu + [os.path.abspath(src)]
     if ltcg_mode:
         import c2fltcg
-        args = ["LTCG", c2fltcg.prepare(src, cl)["dir"]] + args + [open(os.environ["C2TRACE_LTCG_CONV"]).read()
+        _p = c2fltcg.prepare(src, cl)   # (the link's arguments are in the key: a plan that changes is another compile)
+        args = ["LTCG", _p["dir"], " ".join(_p["args"])] + args + [open(os.environ["C2TRACE_LTCG_CONV"]).read()
                                                                    if os.environ.get("C2TRACE_LTCG_CONV") else ""]
     k = ccache.key(src, args, [open(cfg).read(), ccache.file_sha(os.path.join(TBIN, "c2.dll")),
                                ccache.file_sha(os.path.join(TBIN, "c2trace.dll")), "trace"] +

@@ -2786,6 +2786,19 @@ its MATCH rows (lur 141 of 141, tuple 203 of 203). `--ltcg` implies `--cheap ful
 /LTCG way). `--ltcg-conv FILE` adds `conv` lines (convsearch.py's) to every compile. Functions that only call
 custom-convention functions need nothing more: the whole module is built the /LTCG way.
 
+A source of another project. The stand-in callers (the link's roots) are planned from the original image's callers
+of each function the source defines (`C2TRACE_LTCG_BIN`, default c2.dll). A source none of whose functions is in
+that image has no root: linked /OPT:REF it would keep nothing, c2 would compile no function, and the run would end
+`no function matching ... was register-allocated` (for any function, static or not). c2fltcg then links with
+/OPT:NOREF and every function internal, as `tools/c2ltcg.py` does without `--export`, and says so once on stderr
+(`c2fltcg: no function of X.cpp is a function of c2.dll: linked with /OPT:NOREF, every function internal`). A
+`static` function keeps its decorated name in the trace log and in the map's static symbols, also with a single
+caller (the out-of-line copy is kept beside the inlined one), so `--func` finds it as in a plain compile. What this
+link cannot know is the convention the original's callers gave the function: every caller c2 sees is in the unit,
+so its convention is whatever those calls allow (not checked against any original here: compare the entry code with
+the original's first). Add stand-in callers to the unit, or give the callee conventions with `--ltcg-conv FILE` (`conv` lines; read them off
+the original with `ltcgstub.py callees EXE VA`).
+
 tools/c2fltcg.py is the c2force mode; tools/c2ltcg.py is the older wrapper for the report tools (its listing keeps
 addresses as numbers).
 

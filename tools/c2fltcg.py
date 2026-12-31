@@ -53,8 +53,10 @@ def prepare(src, cl):
     out = os.path.join(ROOT, "work", "ltcg", tag)
     meta = os.path.join(out, "c2ltcg.json")
     if os.path.exists(meta):
-        _PREP[key] = json.load(open(meta))
-        return _PREP[key]
+        m = json.load(open(meta))
+        if m.get("v") == 2:             # (an older plan may be the rootless /OPT:REF link that keeps nothing)
+            _PREP[key] = m
+            return m
     from image import Image
     img = Image(BIN)
     defs = {src: ltcg.parse_defs(src)}
@@ -66,7 +68,16 @@ def prepare(src, cl):
     finally:
         os.environ.update(env0)
     args = json.load(open(os.path.join(out, "link.json")))
-    r = dict(dir=out, args=[a for a in args if not re.match(r"(?i)/(OUT|MAP):", a)], flags=flags)
+    if not any(roots.values()):
+        # No definition of the source is a function of the original image (BIN; the roots are planned from its
+        # callers): a source of another project. With no root and /OPT:REF the link keeps nothing, c2 generates no
+        # function, and the caller ends `no function ... was register-allocated`. Keep every function instead, all
+        # internal (what tools/c2ltcg.py does without --export): custom conventions as in a whole-program build
+        # whose callers are all in the unit.
+        args = ["/OPT:NOREF" if a.upper() == "/OPT:REF" else a for a in args]
+        sys.stderr.write("c2fltcg: no function of %s is a function of %s: linked with /OPT:NOREF, every function "
+                         "internal (as tools/c2ltcg.py without --export)\n" % (os.path.basename(src), BIN))
+    r = dict(dir=out, args=[a for a in args if not re.match(r"(?i)/(OUT|MAP):", a)], flags=flags, v=2)
     json.dump(r, open(meta, "w"))
     _PREP[key] = r
     return r
