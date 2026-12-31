@@ -367,6 +367,64 @@ def member_tag(a, b, fr_a, fr_b):
     return []
 
 
+def _dnum(t):
+    try:
+        return int(t or "0", 0)
+    except ValueError:
+        return None
+
+
+def _mem_op(x, fr):
+    return next((o for o in x.ops if o.kind == "m" and o.regs and not is_frame(o, fr)), None)
+
+
+def _base_def(S, i, fr):
+    """The last instruction before S[i] that writes the base register of S[i]'s memory operand: (mnemonic, constant)
+    when it moves the pointer by a constant (`lea r, [x+K]`, `add r, K`, `sub r, K`), ("other", None) for any other
+    write, None when none is in sight (or a label or call comes first: another path may define it)."""
+    o = _mem_op(S[i], fr)
+    if o is None:
+        return None
+    base = fam(o.regs[0].split("*")[0])
+    for q in range(i - 1, max(i - 80, -1), -1):
+        x = S[q]
+        if x.ops and x.ops[0].kind == "r" and fam(x.ops[0].reg) == base and x.mn not in ("cmp", "test", "push"):
+            if x.mn == "lea" and len(x.ops) == 2 and x.ops[1].kind == "m":
+                return ("move", _dnum(x.ops[1].disp))
+            if x.mn in ("add", "sub") and len(x.ops) == 2 and x.ops[1].kind == "i":
+                k = _dnum(x.ops[1].text)
+                return ("move", -k if x.mn == "sub" and k is not None else k)
+            if x.mn in ("inc", "dec"):
+                return ("move", 1 if x.mn == "inc" else -1)
+            return ("other", None)
+    return None
+
+
+def member_real(m, A, B, pos, shifts, recur):
+    """False for a `member` site that another finding explains: a pointer moved by another constant before it on one
+    side (a biased pointer: `lea r, [x+K]` / `add r, K`), a displacement difference equal to a reported bias, a `lea`
+    (address arithmetic, not an access), the other side's displacement read a few instructions away (two loads in
+    another order). What is left must recur with the same displacement pair, or stand in a place that pairs in place
+    (the instructions before and after it are each other's pair)."""
+    i, j = m["i"], m["j"]
+    a, b = A[i], B[j]
+    oa, ob = _mem_op(a, A.frame_reg), _mem_op(b, B.frame_reg)
+    if oa is None or ob is None or a.mn == "lea" or b.mn == "lea":
+        return False
+    da, db = _dnum(oa.disp), _dnum(ob.disp)
+    if da is None or db is None or abs(da - db) in shifts:
+        return False
+    fa, fb = _base_def(A, i, A.frame_reg), _base_def(B, j, B.frame_reg)
+    if fa != fb and ((fa and fa[0] == "move") or (fb and fb[0] == "move")):
+        return False
+    near = lambda S, q, d, fr: any(_dnum(o.disp) == d for x in S[max(0, q - 4):q + 5] if x is not S[q]
+                                   for o in x.ops if o.kind == "m" and o.regs and not is_frame(o, fr))
+    if near(B, j, da, B.frame_reg) and near(A, i, db, A.frame_reg):
+        return False
+    in_place = (i == 0 or pos.get(i - 1) == j - 1) and (i + 1 >= len(A) or pos.get(i + 1) == j + 1)
+    return recur[(da, db)] > 1 or in_place
+
+
 def pair_diff(a, b, A, B, fr_a, fr_b):
     """[(tag, detail)] for one aligned pair: what differs between the two instructions."""
     if a.key == b.key:
@@ -1147,7 +1205,7 @@ def classify(A, B):
                     if len(det["values"]) < 4:
                         det["values"].append("%s esp %s/%s" % ((a.mn,) + tuple(d)))
             elif t == "member":
-                members.append((k, a.va, b.va, a.mn, b.mn) + tuple(d))
+                members.append(dict(k=k, i=i, j=j, t=(k, a.va, b.va, a.mn, b.mn) + tuple(d)))
             elif t == "choice":
                 comp["count"] += 1
                 det["count"].append("instruction choice %s" % d)
@@ -1196,7 +1254,7 @@ def classify(A, B):
             comp.pop("values", None)
             det.pop("values", None)
     # another member at a paired site: usually a wrong field in the source. A line of its own, first in `values`
-    members = [m for m in members if m[0] not in crossed]
+    members = [m for m in members if m["k"] not in crossed]
     try:                                # one unmatched instruction on each side of the same gap (movsx / movzx)
         nxt_a, nxt_b = {}, {}
         pa_, pb_ = sorted(i for i, _ in pairs), sorted(j for _, j in pairs)
@@ -1212,9 +1270,21 @@ def classify(A, B):
             if len(ia_) == 1 and len(jb_) == 1 and A[ia_[0]].mn[:3] == B[jb_[0]].mn[:3]:
                 x_, y_ = A[ia_[0]], B[jb_[0]]
                 for _t, d in member_tag(x_, y_, A.frame_reg, B.frame_reg):
-                    members.append((-1, x_.va, y_.va, x_.mn, y_.mn) + tuple(d))
+                    members.append(dict(k=-1, i=ia_[0], j=jb_[0], t=(-1, x_.va, y_.va, x_.mn, y_.mn) + tuple(d)))
     except Exception:
         pass
+    # only what no other finding explains (member_real): a false line here costs the reader the most
+    shifts = {int(v) for _n, text in biased for v in re.findall(r"starts (\d+) byte", text)}
+    recur = collections.Counter()
+    for m in members:
+        oa_, ob_ = _mem_op(A[m["i"]], A.frame_reg), _mem_op(B[m["j"]], B.frame_reg)
+        if oa_ is not None and ob_ is not None:
+            recur[(_dnum(oa_.disp), _dnum(ob_.disp))] += 1
+    pos_ = dict(pairs)
+    for m in members:
+        if m["k"] < 0:                  # (an unmatched pair in one gap: its neighbours are each other's pairs)
+            pos_[m["i"]] = m["j"]
+    members = [m["t"] for m in members if member_real(m, A, B, pos_, shifts, recur)]
     members.sort(key=lambda m: (m[1] is None, m[1] or 0))
     if members:
         h = lambda v: "0x%x" % v if v is not None else "?"

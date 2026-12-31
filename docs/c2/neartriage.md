@@ -288,8 +288,12 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   0x3 \`movzx word ptr [esi+0x2b4]\`; ..` (a detail line of the row, the first one): paired instructions through one
   non-frame pointer whose displacement differs and nothing else about the address, with both addresses; also one
   unmatched instruction on each side of the same gap with opcodes of one family (`movsx` / `movzx`). It is usually a
-  wrong field in the source, so read it before any motion or register class. A biased pointer (reported on its own)
-  and an exchanged base / index are not counted.
+  wrong field in the source, so read it before any motion or register class. Not listed, since another finding
+  explains them: a site whose pointer one side moved by another constant before it (`lea r, [x+K]`, `add r, K`: a
+  biased pointer, also where the `biased pointer` line did not catch it), a difference equal to a reported bias, a
+  `lea`, the other side's displacement read within four instructions (two loads in another order), an exchanged
+  base / index. What is left must recur with the same displacement pair or stand where the instructions before and
+  after it are each other's pairs.
 - `the draft has N more store(s) to frame slots and M more load(s) from them`: moves (`mov`, `movss`, `movaps`,
   `fstp`, `fld` ..) to and from `[esp+..]` / `[ebp-..]`. A value stored and read back is an object on that side (a
   class temporary, a by-value argument or result, a local whose address is taken) where the other side has a scalar

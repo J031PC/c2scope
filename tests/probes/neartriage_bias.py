@@ -135,3 +135,36 @@ def neartriage_args_tests():
           (False, True))
 
 neartriage_args_tests()
+
+
+def neartriage_member_filter_tests():
+    # what the `values (member)` line must not list (tests/data/neartriage_counts/biasloop_*.s, biasadd_*.s; by hand)
+    if X64 or ARCH:
+        return
+    import collections as _c
+    import neartriage as N
+    D = os.path.join(HERE, "tests", "data", "neartriage_counts")
+
+    def sides(name):
+        return N.side(N.read_orig(os.path.join(D, name + "_orig.s"))), N.side(N.read_orig(os.path.join(D, name + "_draft.s")))
+
+    def real(A, B, i, j, shifts=()):
+        oa, ob = N._mem_op(A[i], A.frame_reg), N._mem_op(B[j], B.frame_reg)
+        rec = _c.Counter({(N._dnum(oa.disp), N._dnum(ob.disp)): 1})
+        return N.member_real(dict(i=i, j=j, k=0), A, B, {q: q for q in range(len(A))}, set(shifts), rec)
+    A, B = sides("biasloop")
+    A2, B2 = sides("biasadd")
+    A3, B3 = sides("member")
+    check("neartriage member line: not a displacement off a pointer one side starts elsewhere (`lea r, [x+16]` against "
+          "`[x+12]`: `[esi+2]` / `[edi+6]`), nor after an `add r, 4` only one side has, nor one a reported bias "
+          "explains, nor two loads in another order; a plain other displacement in place stays",
+          (real(A, B, 5, 5), real(A2, B2, 3, 4), real(A3, B3, 7, 7, shifts=(8,)), real(A, B, 10, 10),
+           real(A3, B3, 7, 7)), (False, False, False, False, True))
+    for nm in ("biasloop", "biasadd"):
+        r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, nm + "_orig.s"),
+                            os.path.join(D, nm + "_draft.s"), "-v"], capture_output=True, text=True, cwd=HERE).stdout
+        check("neartriage %s: a biased pointer and loads in another order give no `another member` line" % nm,
+              ("another member" in r, "biased pointer" in r), (False, True))
+
+
+neartriage_member_filter_tests()
