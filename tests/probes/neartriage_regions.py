@@ -220,6 +220,16 @@ def neartriage_region_moved_tests():
            "= original regions 16-18" in r.stdout and "which arm of the branch is the fall-through" in r.stdout,
            r.stdout.count("of these moved: see `moved:`]"), sorted(x["moved"] for x in j.get("rows", []))),
           (1, 4, [16, 17, 18], 45, 45, 1.0, True, 4, [15, 15, 15, 45]))
+    check("neartriage --regions: `in place: N of M original instructions paired in place after masking` in the header "
+          "and the JSON; a moved block's instructions are not in place",
+          ((j.get("in_place"), j.get("in_place_of"), j.get("in_place_share")),
+           "in place: 301 of 346 original instructions paired in place after masking (87.0%" in r.stdout),
+          ((301, 346, 0.8699), True))
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "moved_orig.s"),
+                        os.path.join(D, "moved_orig.s"), "--regions", "--json", js], capture_output=True, text=True, cwd=HERE)
+    j = json.load(open(js)) if os.path.exists(js) else {}
+    check("neartriage --regions: a listing against itself is 100% in place", (j.get("in_place"), j.get("in_place_share")),
+          (346, 1.0))
     r = subprocess.run([sys.executable, os.path.join(HERE, "tools", "neartriage.py"), os.path.join(D, "drift_orig.s"),
                         os.path.join(D, "drift_draft.s"), "--regions", "--json", js], capture_output=True, text=True, cwd=HERE)
     j = json.load(open(js)) if os.path.exists(js) else {}

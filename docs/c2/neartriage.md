@@ -196,6 +196,15 @@ pair the instructions are aligned by their masked text.
     --every K        each K-th end only: a function with 695 calls has over a thousand regions with `all`;
                      `--cut calls --every 8` gives about ninety
 
+The header's `in place: N of M original instructions paired in place after masking (P%)` is the one figure to rank
+drafts of a big function by (`in_place`, `in_place_of`, `in_place_share` in `--json`): the original's instructions
+that have a counterpart with the same masked text at the same place of the same region pair. It is not bdiff.
+bdiff counts what differs in aligned instructions as the bytes encode it (registers, displacements, immediates,
+shifts), so a draft with the right code and other registers scores badly and one allocation ripple counts on every
+line; this figure masks registers, frame slots and targets and counts position after the region alignment, so it
+measures how much of the original's code the draft has where the original has it. Instructions of a moved block
+are not in place (the `moved:` lines say how many would be). A match is still bdiff 0.
+
 A block that only moved is said so: every run of 8 or more draft-only instructions is compared, as a multiset of
 masked instructions, with the original-only runs (one, or up to eight consecutive ones), and at 70% in common the
 header has `moved: draft region 227 (125 instructions only in the draft, at 0x..) = original regions 249-254 (..)`.

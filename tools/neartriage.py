@@ -1912,6 +1912,7 @@ def regions(A, B, min_lines=3, cut="all", every=1):
                         missing=sum(1 for m in h if m[1] == 0), extra=sum(1 for m in h if m[1] == 1)))
     return dict(rows=rows, hunks=out, n=nreg, same=nreg - len(rows), paired=len(pairs), missing=len(miss),
                 extra=len(extra), sizes=[len(A), len(B)], reg_of=reg_of, breg=breg, pairs=pairs, unpaired=unpaired, swaps=swaps,
+                in_place=len(pairs), in_place_of=len(A), in_place_share=round(len(pairs) / len(A), 4) if len(A) else 1.0,
                 moved=[{k: v for k, v in m_.items() if k[0] != "_"} for m_ in moved],
                 cut=cut if every <= 1 else "%s, every %d" % (cut, every))
 
@@ -1965,6 +1966,9 @@ def show_regions(r, top=30, min_lines=3):
           "(registers, frame slots and jump targets masked). %d instruction(s) paired, %d only in the original, %d only "
           "in the draft (original %d, draft %d)" % (r["n"], r["same"], r["paired"], r["missing"], r["extra"],
                                                     r["sizes"][0], r["sizes"][1]))
+    print("  in place: %d of %d original instructions paired in place after masking (%.1f%%; registers, frame "
+          "displacements and jump / call targets masked; a moved block's instructions are not in place). The figure "
+          "to rank two drafts by: higher is nearer" % (r["in_place"], r["in_place_of"], 100 * r["in_place_share"]))
     print("  cut: %s (--cut calls|branches|all, --every K for fewer regions); the two sides' regions are paired by "
           "content: %d of the original's and %d of the draft's have no counterpart" % (
               r.get("cut", "all"), r["unpaired"][0], r["unpaired"][1]))
