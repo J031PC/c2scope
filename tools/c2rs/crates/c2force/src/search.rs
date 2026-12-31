@@ -1005,3 +1005,56 @@ pub fn grow64<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value,
     }
     Ok(json!({"cur": cur, "moved": moved}))
 }
+
+/// greedy_lines (c2force.py): the greedy part of the spill, fpreg and constant-web searches. Each candidate line is
+/// tried on top of the given lines and the lines kept so far, in spec_scan's batches, and kept when the forced code
+/// comes closer (bdiff, then rdiff). A candidate whose `need` is the `key` of a kept one is not tried.
+/// `call` asks Python: scores ([[line ..]] -> [[bdiff, rdiff]], compiled together), out_of_time, say.
+/// IN {cands: [[line, key | null, need | null]], given: [line], best: [b, r], jobs}
+/// -> {kept: [index], alone: [[[b, r], index]], best, stopped}
+pub fn greedy_lines<E>(inp: &Value, call: &mut dyn FnMut(&str, Value) -> Result<Value, E>) -> Result<Value, E> {
+    let pair = |v: &Value| (v[0].as_i64().unwrap_or(0), v[1].as_i64().unwrap_or(0));
+    let cands: Vec<&Value> = inp["cands"].as_array().into_iter().flatten().collect();
+    let given: Vec<Value> = inp["given"].as_array().cloned().unwrap_or_default();
+    let jobs = std::cmp::max(1, inp["jobs"].as_i64().unwrap_or(1)) as usize;
+    let mut best = pair(&inp["best"]);
+    let (mut kept, mut alone, mut keys, mut stopped): (Vec<usize>, Vec<Value>, Vec<String>, bool) = (vec![], vec![], vec![], false);
+    let mut i = 0;
+    while i < cands.len() {
+        let batch: Vec<usize> = (i..std::cmp::min(cands.len(), i + jobs)).collect();
+        let mut ask: Vec<usize> = vec![];
+        for &k in &batch {
+            if cands[k][2].as_str().map_or(false, |n| keys.iter().any(|x| x == n)) {
+                continue;
+            }
+            if call("out_of_time", Value::Null)?.as_bool().unwrap_or(false) {
+                stopped = true;
+                continue;
+            }
+            ask.push(k);
+        }
+        let lists: Vec<Value> = ask.iter().map(|&k| {
+            let mut l = given.clone();
+            l.extend(kept.iter().map(|&q| cands[q][0].clone()));
+            l.push(cands[k][0].clone());
+            json!(l)
+        }).collect();
+        let scores = if lists.is_empty() { json!([]) } else { call("scores", json!(lists))? };
+        for &k in &batch {
+            i += 1;
+            let Some(p) = ask.iter().position(|&x| x == k) else { continue };
+            let sc = pair(&scores[p]);
+            if sc < best {
+                kept.push(k);
+                best = sc;
+                if let Some(key) = cands[k][1].as_str() {
+                    keys.push(key.to_string());
+                }
+                call("say", json!(format!("#   {}   (bdiff {} rdiff {})", cands[k][0].as_str().unwrap_or(""), sc.0, sc.1)))?;
+                break;
+            }
+            alone.push(json!([[sc.0, sc.1], k]));
+        }
+    }
+    Ok(json!({"kept": kept, "alone": alone, "best": [best.0, best.1], "stopped": stopped}))
+}

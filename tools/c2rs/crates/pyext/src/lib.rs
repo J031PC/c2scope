@@ -55,6 +55,19 @@ fn c2force_pair_stage(text: &str, call: Bound<'_, PyAny>) -> PyResult<String> {
     Ok(out.to_string())
 }
 
+/// c2force_greedy_lines(text, call) -> text: tools/c2force.py's greedy_lines (crates/c2force search.rs); call as for
+/// c2force_drop_worse.
+#[pyfunction]
+fn c2force_greedy_lines(text: &str, call: Bound<'_, PyAny>) -> PyResult<String> {
+    let bad = |e: serde_json::Error| pyo3::exceptions::PyValueError::new_err(e.to_string());
+    let inp: serde_json::Value = serde_json::from_str(text).map_err(bad)?;
+    let out = ::c2force::search::greedy_lines(&inp, &mut |what: &str, arg: serde_json::Value| {
+        let r: String = call.call1((what, arg.to_string()))?.extract()?;
+        serde_json::from_str(&r).map_err(bad)
+    })?;
+    Ok(out.to_string())
+}
+
 /// c2force_grow64(text, call) -> text: the greedy loop of tools/c2force.py's x64 slot and colour searches (crates/c2force search.rs); call as for
 /// c2force_drop_worse.
 #[pyfunction]
@@ -244,6 +257,7 @@ fn c2scope_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(c2force_minimize, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_drop_worse, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_pair_stage, m)?)?;
+    m.add_function(wrap_pyfunction!(c2force_greedy_lines, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_grow64, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_spec_scan, m)?)?;
     m.add_function(wrap_pyfunction!(c2force_reg_cascade, m)?)?;

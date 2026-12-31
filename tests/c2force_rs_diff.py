@@ -1313,6 +1313,54 @@ def resolve_pad_cases():
     return n, bad
 
 
+def greedy_lines_cases():
+    """greedy_lines (search.rs) against greedy_lines_py: the same trials in the same order, the same lines kept."""
+    import hashlib, random
+    R = random.Random(41)
+    n = bad = 0
+    old = (C.JOBS[0], C.pmap_trials, C.out_of_time)
+    h = lambda *x: int(hashlib.md5(repr(x).encode()).hexdigest()[:8], 16)  # noqa: E731
+    try:
+        C.pmap_trials = lambda fn, items: [fn(x) for x in items]
+        for case in range(2500):
+            seed, spread = R.randint(0, 10 ** 9), R.choice([2, 4, 30])
+            names = ["a", "b", "b#1", "b#2", "c", "k#1", "k#2"]
+            cands = []
+            for _ in range(R.randint(0, 8)):
+                v = R.choice(names)
+                mode = R.choice("sfk")
+                cands.append(("spill _f %s" % v, None, None) if mode == "s" else
+                             ("fpreg _f %s %s" % (v, R.choice(["st", "mem"])), v, v.partition("#")[0]) if mode == "f" else
+                             ("reg _f %s %s" % (v, R.choice(["esi", "edi"])), v[-1], v[-1]))
+            given = ["slot _f x -8"] * R.randint(0, 1)
+            best = (R.randint(0, spread), R.randint(0, spread))
+            C.JOBS[0] = R.choice([1, 2, 3, 8])
+            limit = R.choice([10 ** 9] * 3 + [R.randint(0, 6)])
+            res = []
+            for py in (True, False):
+                log, clock = [], [0]
+
+                def oot():
+                    clock[0] += 1
+                    return clock[0] > limit
+                C.out_of_time = oot
+
+                def score(lines):
+                    log.append(tuple(lines))
+                    return (h(seed, tuple(lines)) % spread, h(seed, 1, tuple(lines)) % spread)
+                said = []
+                out = (C.greedy_lines_py if py else C.greedy_lines)(list(cands), list(given), best, score, said.append)
+                res.append(repr((out, said, log)))
+            n += 1
+            if res[0] != res[1]:
+                bad += 1
+                if bad <= 2:
+                    print("DIFF greedy_lines case %d jobs %d\n  py %s\n  rs %s" % (case, C.JOBS[0], res[0][:1500], res[1][:1500]))
+    finally:
+        C.JOBS[0], C.pmap_trials, C.out_of_time = old
+    return n, bad
+
+
 def minimize_cases():
     """--minimize's loop (search.rs) against _minimize_py on made-up `ok` answers: the same trials in the same order,
     the same report lines, the same result and the same last kept state, also when `ok` raises. -> (cases, differing)."""
@@ -1463,6 +1511,8 @@ def main():
         mn, mbad = inline_cands_cases()
         n, bad = n + mn, bad + mbad
         mn, mbad = resolve_pad_cases()
+        n, bad = n + mn, bad + mbad
+        mn, mbad = greedy_lines_cases()
         n, bad = n + mn, bad + mbad
     print("c2force_rs_diff: %d of %d the same (%d file(s), %d log table(s))" % (n - bad, n, len(files), ln))
     return 1 if bad else 0

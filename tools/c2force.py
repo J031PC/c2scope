@@ -1090,35 +1090,10 @@ def derive_kwebs(src, cl, keep, func, fname, asm_vs, fn, given, var, say=print, 
         " ".join("%s:%d" % x for x in want.most_common()), best[0], best[1]))
     items = [(k, reg) for k in range(1, len(cols) + 1) for reg, _n in want.most_common()
              if reg != cols[k - 1]["out"]][:cap]
-    done_k, stop = set(), []
-
-    def ev_kw(c):
-        k, reg = c
-        if k in done_k:                         # a line for this colouring kept: its other registers are not tried
-            return None
-        if out_of_time():
-            stop.append(1)
-            return None
-        nm = var if len(cols) == 1 else "%s#%d" % (var, k)
-        line = "reg %s %s %s" % (fname, nm, reg)
-        return nm, line, score(list(given) + ["reg %s %s %s" % d for d in kept] + [line])
-
-    def take_kw(c, r):
-        nonlocal best
-        if r is None:
-            return False
-        k, reg = c
-        nm, line, sc = r
-        tried.append(c)
-        if sc < best:
-            kept.append((fname, nm, reg))
-            best = sc
-            done_k.add(k)
-            say("#   reg %s %s %s   (bdiff %d rdiff %d)" % (fname, nm, reg, sc[0], sc[1]))
-            return True
-        alone.append((sc, line))
-        return False
-    spec_scan(items, ev_kw, take_kw)
+    lines_, alone, best, stop = greedy_lines(
+        [("reg %s %s %s" % (fname, var if len(cols) == 1 else "%s#%d" % (var, k), reg), str(k), str(k)) for k, reg in items],
+        list(given), best, score, say)
+    kept = [tuple(x.split()[1:4]) for x in lines_]
     if stop:
         skip_for_budget("the rest of the %s web search" % var)
         return kept
@@ -5913,6 +5888,61 @@ def spill_votes(src, func, asm_vs, asm_func, cl, keep):
     return {v: (mem[v], reg[v]) for v in set(mem) | set(reg)}
 
 
+def greedy_lines(cands, given, best, score, say=print):
+    """greedy_lines_py's loop in Rust (search.rs, greedy_lines); the trial compiles are asked back here."""
+    m = sys.modules.get("c2scope_py")
+    cands = [tuple(c) for c in cands]
+    if m is None or not hasattr(m, "c2force_greedy_lines") or os.environ.get("C2SCOPE_PY") or \
+            not all(type(c[0]) is str and all(x is None or type(x) is str for x in c[1:]) for c in cands) or \
+            not all(type(x) is str for x in given) or not all(type(x) is int for x in best):
+        return greedy_lines_py(cands, given, best, score, say)
+
+    def call(q, arg):
+        arg = json.loads(arg)
+        if q == "scores":
+            return json.dumps([list(x) for x in pmap_trials(score, arg)])
+        if q == "out_of_time":
+            return json.dumps(bool(out_of_time()))
+        say(arg)
+        return "null"
+    r = json.loads(m.c2force_greedy_lines(json.dumps({"cands": [list(c) for c in cands], "given": list(given),
+                                                       "best": list(best), "jobs": JOBS[0]}), call))
+    return [cands[k][0] for k in r["kept"]], [(tuple(sc), cands[k][0]) for sc, k in r["alone"]], tuple(r["best"]), r["stopped"]
+
+
+def greedy_lines_py(cands, given, best, score, say=print):
+    """The greedy part of the spill, fpreg and constant-web searches: each candidate (line, key, need) is tried on
+    top of `given` and the lines kept so far (score(lines) -> (bdiff, rdiff)), in spec_scan's batches, and kept when
+    the forced code comes closer; a candidate whose `need` is a kept one's `key` is not tried (the plain name kept
+    covers VAR#k; one line per colouring). -> (the lines kept, [(score, line)] of those not kept, the best score,
+    whether the time ran out)."""
+    kept, alone, keys, stop = [], [], set(), []
+    box = [best]
+
+    def ev(c):
+        if c[2] is not None and c[2] in keys:
+            return None
+        if out_of_time():
+            stop.append(1)
+            return None
+        return score(list(given) + [x[0] for x in kept] + [c[0]])
+
+    def take(c, sc):
+        if sc is None:
+            return False
+        if sc < box[0]:
+            kept.append(c)
+            box[0] = sc
+            if c[1] is not None:
+                keys.add(c[1])
+            say("#   %s   (bdiff %d rdiff %d)" % (c[0], sc[0], sc[1]))
+            return True
+        alone.append((sc, c[0]))
+        return False
+    spec_scan_py(cands, ev, take)
+    return [c[0] for c in kept], alone, box[0], bool(stop)
+
+
 def derive_spill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, say=print, cap=6):
     """[(fname, VAR, "spill")]: a greedy search over the values the original keeps in memory where we have a register
     (spill_votes: any memory vote; the values with more memory than register votes first, then by memory votes),
@@ -5945,27 +5975,9 @@ def derive_spill(src, cl, keep, func, fname, asm_vs, asm_func, fn, given, say=pr
     say("# spill search: %d value(s) the original keeps in memory where we have a register (memory/register votes: %s); with the other "
         "kinds bdiff %d rdiff %d" % (len(cand), " ".join("%s:%d/%d" % (x, v[x][0], v[x][1]) for x in cand[:cap]) or "-",
                                      best[0], best[1]))
-    stop = []
-
-    def ev_sp(x):
-        if out_of_time():
-            stop.append(1)
-            return None
-        return score(list(given) + ["spill %s %s" % (fname, y) for y in kept] + ["spill %s %s" % (fname, x)])
-
-    def take_sp(x, sc):
-        nonlocal best
-        if sc is None:
-            return False
-        tried.append(x)
-        if sc < best:
-            kept.append(x)
-            best = sc
-            say("#   spill %s %s   (bdiff %d rdiff %d)" % (fname, x, sc[0], sc[1]))
-            return True
-        alone.append((sc, "spill %s %s" % (fname, x)))
-        return False
-    spec_scan(cand[:cap], ev_sp, take_sp)
+    lines_, alone, best, stop = greedy_lines([("spill %s %s" % (fname, x), None, None) for x in cand[:cap]], list(given), best,
+                                             score, say)
+    kept = [x.split()[2] for x in lines_]
     if stop:
         skip_for_budget("the rest of the spill search")
     more, best = search_pairs("spill search", [(x,) for _sc, x in sorted(alone, key=lambda t: t[0])],
@@ -6348,31 +6360,9 @@ def derive_fpreg(src, cl, keep, func, fname, asm_vs, fn, given, say=print, cap=1
     say("# fpreg search: %d x87 value(s) c2 left off the stack or cut (st: %s), %d it kept there (mem: %s); with the other "
         "kinds bdiff %d rdiff %d" % (nst, " ".join(v for v, w in cand if w == "st") or "-", len(cands) - nst,
                                      " ".join(v for v, w in cand if w == "mem") or "-", best[0], best[1]))
-    stop = []
-
-    def ev_fp(c):
-        v, w = c
-        if any(x == v.partition("#")[0] for x, _ in kept):     # the plain name kept: it covers VAR#k already
-            return None
-        if out_of_time():
-            stop.append(1)
-            return None
-        return score(list(given) + ["fpreg %s %s %s" % (fname, x, y) for x, y in kept] + ["fpreg %s %s %s" % (fname, v, w)])
-
-    def take_fp(c, sc):
-        nonlocal best
-        v, w = c
-        if sc is None:
-            return False
-        tried.append(v)
-        if sc < best:
-            kept.append((v, w))
-            best = sc
-            say("#   fpreg %s %s %s   (bdiff %d rdiff %d)" % (fname, v, w, sc[0], sc[1]))
-            return True
-        alone.append((sc, "fpreg %s %s %s" % (fname, v, w)))
-        return False
-    spec_scan(cand, ev_fp, take_fp)
+    lines_, alone, best, stop = greedy_lines([("fpreg %s %s %s" % (fname, v, w), v, v.partition("#")[0]) for v, w in cand],
+                                             list(given), best, score, say)
+    kept = [tuple(x.split()[2:4]) for x in lines_]
     if stop:
         skip_for_budget("the rest of the fpreg search")
     # two values that only go on the stack (or into memory) together; one value's two lines never pair
