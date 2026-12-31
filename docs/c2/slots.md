@@ -121,6 +121,25 @@ Not causes, checked on 15.00 **[M]**: the number of temporaries, braces around t
 they are told apart by the prologue. `neartriage.py` prints both causes under `frame-size` when one side's frame
 is much larger and it has about as many address-taken slots as places that take a slot's address (neartriage.md).
 
+### 1b. One-byte temporaries of an empty class **[C]**
+
+Compiled 2026-12-31 with cl 14.00 and 15.00, `/O2 /EHsc /TP` (the same layout on both; not in the suite). A function
+makes four temporaries of an empty class `A`, each the argument of one call (`f(t[k], A())`), between three
+temporaries of a class with a destructor (`use(S(1));`):
+
+- Each empty temporary is a frame element of size 1 and is written before its call (`mov byte ptr [T], bl`, bl the
+  zero), its address pushed.
+- The four did not share one byte. Two got bytes of their own (-18 and -17 below the 4-byte `S` temporary at -16);
+  the other two shared one slot, the dead parameter's home at +8, which two of the three `S` temporaries shared as
+  well. The frame was 8 bytes.
+- The same layout, element for element, in all four spellings: the temporary as a default argument (`void f(const
+  T&, const A& = A());` called `f(t[k])`), written at the call (`g(t[k], A())`), and each of the two through an
+  inline helper around the call (`inline void fi(const T& t) { f(t); }`).
+
+So the form of the temporary (default argument, written out, inside an inline helper) did not change the slots here.
+Which temporaries share is the packer's ordinary rule (section 1) on their lifetimes; this probe says nothing about
+longer functions.
+
 ## 2. Probe addresses per build (hooks key `slots`)
 
 `c2trace.py slots` uses 18 hooks, in the order of `c2slots.ROLES`; 14.00's are `c2slots.HOOKS`, the others are
