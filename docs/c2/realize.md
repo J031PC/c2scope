@@ -49,6 +49,13 @@ sections 2.5, 2.6 and 2.8 were measured on all four builds: probes `work/scratch
    initialisation. All with identical code in the probe on 14.00 and 15.00 (13.10: the unnamed temporary
    changed code). **[C: p4]** A reference or pointer local is +1 but changed the x87 code on 14.00 and 15.00.
    There is no construct for the optimiser's hash-class keys (2.6).
+   Reported by a user project, not reproduced here **[I]**: an unused local with an initialiser inside an inlined
+   helper (`float lengthSquared = Dot(axis, axis);`, never read) changed which values c2 keeps in registers over
+   152 instructions of one cl 15.00 `/arch:SSE /fp:fast` function. Three small probes of that shape (15.00, `/O2
+   /arch:SSE /fp:fast`: the helper inlined twice in a loop; its vector by reference and by value; `Dot` through a
+   by-value temporary) compiled to the same bytes with and without the local, so the effect needs more than the
+   local alone (a key that shifts an operand sort or a priority tie in that function); try the line when a
+   helper's source is a guess and the registers are the difference.
 7. **What has no code-neutral realisation here**: a copy partner on its own, a register preference without the
    references of the statement that carries it (rule 8: equal arms around a fastcall call add one `pref:` event
    and S's references), a reference at a block that has no register-local assignment or call statement to wrap

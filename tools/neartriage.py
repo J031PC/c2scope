@@ -2880,6 +2880,8 @@ def addend_values(res, orig_lst, draft_lst):
         by[r[0]].append(r)
     order_only = {n for n, rs in by.items() if all(r[4] is not None for r in rs) and
                   collections.Counter(r[3] for r in rs) == collections.Counter(r[4] for r in rs)}
+    if res["class"] == "match":             # nothing else differs: the same instructions read the two fields the
+        order_only = set()                  # other way round, which is a wrong member, not an order of loads
     if order_only:
         res["addends_order_only"] = sorted(order_only)
         rows = [r for r in rows if r[0] not in order_only]

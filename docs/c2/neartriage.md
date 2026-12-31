@@ -377,7 +377,8 @@ After them come the `counts:` lines, read from the two listings' opcode counts:
   over the whole function (the same fields in another order: `[ebp+0x34]` against `[ebp+0x2c]` where both sides
   read 0x2c, 0x30 and 0x34 once each; a wrong field is an offset one side never reads, or reads another number of
   times), an exchanged base / index. The same for a symbol's relocated fields: when its rows read the same offsets
-  on both sides at other places, a `note:` names the symbol and nothing counts as `values`. What is left must recur with the same displacement pair or stand where the instructions before and
+  on both sides at other places and something else differs too, a `note:` names the symbol and nothing counts as
+  `values`; when nothing else differs (the same instructions, two fields exchanged) it is `values` as before. What is left must recur with the same displacement pair or stand where the instructions before and
   after it are each other's pairs.
 - `the draft has N more store(s) to frame slots and M more load(s) from them`: moves (`mov`, `movss`, `movaps`,
   `fstp`, `fld` ..) to and from `[esp+..]` / `[ebp-..]`. A value stored and read back is an object on that side (a
