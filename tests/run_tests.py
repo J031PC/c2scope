@@ -544,7 +544,8 @@ def symkeys_export_tests():
     with tempfile.TemporaryDirectory() as d:
         client = os.path.join(d, "client.py")
         with open(client, "w") as f:
-            f.write("import os\nopen(os.environ['MB_RC_TRACE_LOG'], 'w').write('# c2trace base 1 hooks 2\\n' + os.environ['SAYS'] + '# end seq 0\\n')\n")
+            f.write("import os\nopen(os.environ['MB_RC_TRACE_LOG'], 'w').write('# fename 1\\n# fpdump 1\\n# gdump 1\\n'\n"
+                    "    '# c2trace base 1 hooks 2\\n' + os.environ['SAYS'] + '# end seq 0\\n')\n")
         code = ("import sys; sys.path.insert(0, 'tools'); import c2trace as c\n"
                 "for by in (None, ('f', 0, 1), ('f', 0, 1)):\n"
                 "    r = c.run_trace('tests/data/eh_helpers.cpp', ['@Lower@4', '@Encode@4'], ['/TP'], quiet=True, func=False, byfunc=by)\n"
