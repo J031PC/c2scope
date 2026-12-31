@@ -95,6 +95,15 @@ sides as control flow and compares one row per case:
 - The table is one line per row, then `batch`'s summary and the next command per class; `-v` prints the details, `--json` both.
 - Notes name what is not compared: a switch of one side only, a table that is not known, cases that only leave the switch,
   instructions no path reaches.
+- The first note, when it applies, is the order of the case bodies: `the case bodies are laid out in another order`, then
+  the original's order and the draft's (the rows' names, by the address each body starts at) and each body's position on
+  both sides. cl emits the bodies in the order of the `case` labels in the source, so write the labels in the original's
+  order first: the rows pair the cases whatever their order, but the function's size, its jump encodings and every
+  whole-function comparison stay off until then (Spore 0x010b48b0, cl 13.10, 24 cases: bdiff 4,598 to 2,362 and the exact
+  size). Bodies that only leave the switch have no place and are left out; a switch compiled to compares (no table) is
+  not read.
+- A `structure` row's next step names, beside the function's own (lift.py, callset.py), the variant search for one case's
+  statements: `rwsweep.py`, and `tsweep.py` for spellings you write.
 
 Limits: a jump the walk writes where it meets code it had written is `block-order`, never `count`. A row that matches but
 leaves to another place than the original's is `block-order`; the place is compared by the next six mnemonics only. `bdiff`

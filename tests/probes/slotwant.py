@@ -78,7 +78,12 @@ def slotwant_compile_tests():
             continue
         o = orig_from_listing(asm, func, os.path.join(d, orig + ".s"))
         r = subprocess.run(sw + [os.path.join(D, ours), "--func", func, "--asm-vs", o, "--keep", os.path.join(d, ours),
-                                 "--jobs", "4", "--", "/O2"], capture_output=True, text=True, cwd=HERE).stdout
+                                 "--jobs", "4", "--", "/O2"], capture_output=True, text=True, cwd=HERE)
+        pr = re.findall(r"^slotwant: \[[\d.]+ s\] (base compile|original|wants|model search|levers)", r.stderr, re.M)
+        check("slotwant %s: a progress line on stderr per phase (base compile, original, wants, model search, levers), "
+              "none on stdout" % ours, (sorted(set(pr)), "slotwant: [" in r.stdout),
+              (["base compile", "levers", "model search", "original", "wants"], False))
+        r = r.stdout
         if VERBOSE:
             print(r[-4000:])
         top = re.findall(r"^  \[\d+\] (\S+)\s+(WANT|better|no|worse)", r, re.M)

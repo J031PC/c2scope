@@ -239,6 +239,29 @@ def spell(values, width=30):
     return text
 
 
+def case_order(name, A, B, s, t, groups):
+    """A note when the case bodies of one switch lie in another order in the original than in the draft, else None.
+    groups: [(label, row of A, row of B)], one per case body both sides have. cl emits the bodies of a switch in the
+    order of the `case` labels in the source (blocks a later pass moves aside), so the original's order is the
+    source's. Bodies that only leave the switch (their head is what follows it) have no place and are left out."""
+    g = [(l, A.addrs[h], B.addrs[m]) for l, h, m in groups if h not in s.join and m not in t.join]
+    oa = [x[0] for x in sorted(g, key=lambda x: (x[1], x[2]))]
+    ob = [x[0] for x in sorted(g, key=lambda x: (x[2], x[1]))]
+    if oa == ob:
+        return None
+    k = next(i for i, (x, y) in enumerate(zip(oa, ob)) if x != y)
+    off = sum(x != y for x, y in zip(oa, ob))
+    posb = {l: i for i, l in enumerate(ob)}
+    where = "; ".join("%s: %d. in the original, %d. in the draft" % (l, i + 1, posb[l] + 1)
+                      for i, l in enumerate(oa) if posb[l] != i)
+    return ("%sthe case bodies are laid out in another order (%d of %d at another position, the first difference at "
+            "position %d): reorder the `case` labels in the source to the original's order, the "
+            "compiler emits the bodies in source order. Until then the rows above pair the cases by value, but the "
+            "function's size, its jumps and a whole-function comparison stay off\n"
+            "    original: %s\n    draft:    %s\n    moved:    %s" % (
+                name and name + ": ", off, len(oa), k + 1, ", ".join(oa), ", ".join(ob), where))
+
+
 def rows(orig, draft, read=None):
     """([dict(name, values, orig piece, draft piece, note)], [note]) of two sides (tsweep Instrs)."""
     import neartriage as N
@@ -260,7 +283,7 @@ def rows(orig, draft, read=None):
             c.switches.remove(s)
             notes.append("%s: the switch at %#x (%s) has no counterpart on the other side" % (
                 side, c.addrs[s.row], spell(s.cases)))
-    out, empty = [], 0
+    out, empty, orders = [], 0, []
 
     def case_of(q, e):
         """The least switch value whose case starts at row e of the side q belongs to, None at another place."""
@@ -293,12 +316,18 @@ def rows(orig, draft, read=None):
         dflt = (s.default, t.default)
         if None not in dflt:
             groups.setdefault(dflt, [])
+        both = []
         for (h, g), vs in sorted(groups.items(), key=lambda x: (x[0] == dflt, x[1])):
             name = pre + ("default" if (h, g) == dflt else "case " + spell(vs))
             if h is None or g is None:
                 notes.append("%s: only the %s has it" % (name, "draft" if h is None else "original"))
                 continue
             add(name, vs, h, s, g, t)
+            both.append((name[len(pre):].replace("case ", "", 1), h, g))
+        order = case_order(pre.strip(), A, B, s, t, both)
+        if order:
+            orders.append(order)
+    notes[:0] = orders                  # first: it explains most of what the rows and the other notes say
     if empty:
         notes.append("%d case(s) do nothing but leave the switch on both sides: no row" % empty)
     for side, c in (("original", A), ("draft", B)):
@@ -309,6 +338,21 @@ def rows(orig, draft, read=None):
     return out, notes, len(pairs)
 
 
+def structure_next(text, ctx):
+    """The `structure` next step of a row: the function's own (lift, judge, callset) and, for one case's body, the
+    variant search. A case is a few statements: spellings of them compiled and scored find what no diff names."""
+    S, F, O = ctx.get("src") or "SRC", ctx.get("func") or "F", ctx.get("orig") or "orig.s"
+    D, FL = ctx.get("draft") or "my.s", ctx.get("flags") or "FLAGS"
+    D = "my.s" if D.lower().endswith((".obj", ".o")) else D
+    O = "orig.s" if O.lower().endswith((".obj", ".o")) else O
+    u = "uv run tools/"
+    if "callset.py" not in text:
+        text += "   (which callees one side expands inline: %scallset.py %s %s --func F)" % (u, O, D)
+    return text + ("   (one case's statements: the variant search, %srwsweep.py %s --func %s --asm-vs %s -- %s; your own "
+                   "spellings of them: %stsweep.py with {{a<|>b}}; `--by-case -v` prints each row's evidence)" % (
+                       u, S, F, O, FL, u))
+
+
 def run(orig, draft, ctx, read=None):
     """(triaged rows, notes, switches paired): neartriage's result per case."""
     import neartriage as N
@@ -317,6 +361,8 @@ def run(orig, draft, ctx, read=None):
     for r in got:
         t = N.triage(r["orig"], r["draft"], ctx)
         t["name"], t["values"] = r["name"], r["values"]
+        if t["class"] == "structure" and t.get("next") is not None:
+            t["next"] = structure_next(t["next"], ctx)
         if r["note"]:
             t["detail"].append(r["note"])
             if t["class"] == "match":

@@ -51,7 +51,7 @@ printed as the model's answer only.
 
 Variants live in work/slotwant/<stem>-<hash>/v<k>/ (the variant's source, its listing, snapshot and trace log).
 """
-import argparse, collections, concurrent.futures as cf, hashlib, itertools, json, os, re, shutil, sys
+import argparse, collections, concurrent.futures as cf, hashlib, itertools, json, os, re, shutil, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import c2trace          # noqa: F401  (takes --c2 / --unit out of argv; the traced compile)
 import c2slots as CS
@@ -62,6 +62,31 @@ BUILTIN = {"char", "signed", "unsigned", "short", "int", "long", "float", "doubl
            "BYTE", "BOOL", "size_t"}
 KEYWORDS = {"return", "if", "else", "while", "for", "do", "switch", "case", "default", "break", "continue", "goto",
             "delete", "new", "throw", "try", "catch", "sizeof", "typedef", "using", "namespace"}
+
+
+# ================================================================ progress
+T0 = time.time()
+QUIET = True        # main() turns the lines on: a tool that imports search() prints none
+
+
+def progress(text):
+    """One line on stderr per phase, with the time since the start: a big frame (hundreds of elements, a function of
+    thousands of instructions) spends minutes in the base compile, the alignments and the model search."""
+    if not QUIET:
+        sys.stderr.write("slotwant: [%.1f s] %s\n" % (time.time() - T0, text))
+        sys.stderr.flush()
+
+
+class Ticker:
+    """progress() at most once every `every` seconds, for a loop of many steps."""
+
+    def __init__(self, what, total, every=10.0):
+        self.what, self.total, self.every, self.last = what, total, every, time.time()
+
+    def step(self, k):
+        if time.time() - self.last >= self.every:
+            self.last = time.time()
+            progress("%s: %d of %d" % (self.what, k, self.total))
 
 
 # ================================================================ element identity across compiles
@@ -447,23 +472,32 @@ def search_rust(s, wants, cands, frame0, ofr, depth, pool, top):
     req = dict(snap=dict({k: v for k, v in s.items() if k != "_bad"}, _order=list(s["elems"])), cands=cands, frame0=frame0, ofr=ofr, depth=depth,
                pool=pool, top=top, orig_part=[[i, o] for i, o in ORIG_PART.items()],
                wants=[dict(kind=w.kind, a=w.a, b=w.b, val=w.val, w=w.w) for w in wants])
-    rc, out = CS.run_rust(["wantsearch", "-"], stdin=json.dumps(req), capture=True)
+    text = json.dumps(req)
+    progress("model search: c2scope slots wantsearch takes over (%d candidate edits, depth %d, pool %d; request %d KB)" % (
+        len(cands), depth, pool, len(text) // 1024))
+    rc, out = CS.run_rust(["wantsearch", "-"], stdin=text, capture=True)
     if rc:
+        progress("model search: c2scope slots wantsearch failed (exit %s): the Python search runs instead" % rc)
         return None
     r = json.loads(out)
     return tuple(r["base"]), [(tuple(x["sc"]), x["ed"], None, x["fr"]) for x in r["rows"]]
 
 
 def search(s, res, wants, frame0, ofr, focus, depth=2, pool=40, top=12):
+    cands = model_edits(s, res, wants, focus)
+    progress("model search: %d candidate edits for %d focus element(s) of %d, %d want(s)" % (
+        len(cands), len(focus), len(s["elems"]), len(wants)))
     if CS.rust_engine():
-        got = search_rust(s, wants, model_edits(s, res, wants, focus), frame0, ofr, depth, pool, top)
+        got = search_rust(s, wants, cands, frame0, ofr, depth, pool, top)
         if got is not None:
             return got
     sz0 = {i: x["size"] for i, x in s["elems"].items()}
     base_s = score(wants, res["offs"], frame0, res["offs"], ofr, sz0)
     rows = []
     singles = []
-    for ed in model_edits(s, res, wants, focus):
+    tick = Ticker("model search (Python): single edits replayed", len(cands))
+    for k, ed in enumerate(cands):
+        tick.step(k)
         r = run_model(s, ed)
         if r is None:
             continue
@@ -474,7 +508,11 @@ def search(s, res, wants, frame0, ofr, focus, depth=2, pool=40, top=12):
     rows += [x for x in singles if x[0][:2] > base_s[:2]]
     if depth >= 2:
         pl = [x for x in singles if x[0][:2] != base_s[:2]][:pool]
-        for (s1, e1, _, _), (s2, e2, _, _) in itertools.combinations(pl, 2):
+        progress("model search (Python): %d single edits replayed, %d change the score; %d pairs of the best %d" % (
+            len(singles), sum(1 for x in singles if x[0][:2] != base_s[:2]), len(pl) * (len(pl) - 1) // 2, len(pl)))
+        tick = Ticker("model search (Python): pairs replayed", len(pl) * (len(pl) - 1) // 2)
+        for k, ((s1, e1, _, _), (s2, e2, _, _)) in enumerate(itertools.combinations(pl, 2)):
+            tick.step(k)
             ed = e1 + e2
             r = run_model(s, ed)
             if r is None:
@@ -487,6 +525,8 @@ def search(s, res, wants, frame0, ofr, focus, depth=2, pool=40, top=12):
     if depth >= 3:                       # greedy: the best pairs with one more edit of the pool
         pl = [x for x in singles if x[0][:2] != base_s[:2]][:pool]
         more = []
+        progress("model search (Python): depth 3, up to %d replays (the %d best rows, each with one more of %d edits)" % (
+            len(rows[:10]) * len(pl), len(rows[:10]), len(pl)))
         for sc0, ed0, _, _ in rows[:10]:
             for s3, e3, _, _ in pl:
                 if e3[0] in ed0:
@@ -547,6 +587,8 @@ class Source:
         self.text = open(path, errors="replace").read()
         self.m = mask_text(self.text)
         self.lstart = [0] + [k + 1 for k, c in enumerate(self.text) if c == "\n"]
+        self._blocks, self._sts = {}, {}        # blocks() / statements() by (o, c): the text never changes, and
+        # find_decl asks for every block's statements once per element (223 elements: the same scan 223 times)
 
     def line_of(self, pos):
         import bisect
@@ -575,6 +617,8 @@ class Source:
 
     def blocks(self, o, c):
         """[(open, close)] of every brace pair inside (o, c), o's pair first."""
+        if (o, c) in self._blocks:
+            return list(self._blocks[o, c])
         out, st = [(o, c)], []
         for k in range(o + 1, c):
             ch = self.m[k]
@@ -582,10 +626,13 @@ class Source:
                 st.append(k)
             elif ch == "}" and st:
                 out.append((st.pop(), k))
+        self._blocks[o, c] = tuple(out)
         return out
 
     def statements(self, o, c):
         """[(start, end)] of the statements directly in the block (o, c): end is the position after the `;` or `}`."""
+        if (o, c) in self._sts:
+            return list(self._sts[o, c])
         m, out, k = self.m, [], o + 1
 
         def skip_ws(k):
@@ -624,6 +671,7 @@ class Source:
                     prev = ch
                 k += 1
             out.append((st, k))
+        self._sts[o, c] = tuple(out)
         return out
 
     def ident_at(self, name, a, b):
@@ -849,7 +897,14 @@ def levers_for(src, body, s, model_rows, wants, focus, addr=None):
     after them, the catalogue applied to the elements of the wants."""
     E = s["elems"]
 
+    decls = {}
+
     def decl(i):
+        if i not in decls:
+            decls[i] = decl_(i)
+        return decls[i]
+
+    def decl_(i):
         L = s["listing"].get(i) or {}
         nm = L.get("lname") or ""
         if nm.startswith("$") or nm.startswith("tv") or not L.get("line"):
@@ -913,7 +968,7 @@ def levers_for(src, body, s, model_rows, wants, focus, addr=None):
 
 
 # ================================================================ compiles
-def trace_one(src, func, cl, keep):
+def trace_one(src, func, cl, keep, note=None):
     """(dict(s, res, bad, asm, frame, func), None) for one traced compile, or (None, reason). Thread-safe: nothing is
     printed (c2slots.trace writes the compiler's output to stdout on an error)."""
     os.makedirs(keep, exist_ok=True)
@@ -923,6 +978,8 @@ def trace_one(src, func, cl, keep):
         img, hk, rc, out, log = c2trace.run_trace(src, hooks, cl, keep=keep, quiet=True)
     except SystemExit as e:
         return None, "compile failed: %s" % e
+    if note:
+        note("base compile: done (cl rc %s, trace log %d KB); reading the stack packer's events" % (rc, len(log) // 1024))
     funcs = [F for F in CS.parse(log, info) if c2trace.func_match(func, F["name"] or "")]
     funcs.sort(key=lambda F: (F["name"] or "").strip('"') != func)
     asm = os.path.join(keep, os.path.splitext(os.path.basename(src))[0] + ".asm")
@@ -937,6 +994,8 @@ def trace_one(src, func, cl, keep):
         except KeyError:
             pass
     s = CS.snapshot(F, info, lst)
+    if note:
+        note("base compile: %d frame elements; the packer replayed in the model and checked against the trace" % len(s["elems"]))
     res = CS.model_of(s).run(CS.base_order(s), record=True)
     bad = CS.check(s, res)
     return dict(s=s, res=res, bad=bad, asm=asm, frame=our_frame(asm, F["name"]) if os.path.exists(asm) else None,
@@ -1004,6 +1063,12 @@ def main(argv=None):
     ap.add_argument("--keep")
     ap.add_argument("--top", type=int, default=12)
     a = ap.parse_args(argv)
+    global QUIET, T0
+    QUIET, T0 = False, time.time()
+    try:                                # a pipe or a file: each line when it is printed, so a run that is stopped
+        sys.stdout.reconfigure(line_buffering=True)     # (a shell timeout) leaves what it had found
+    except (AttributeError, ValueError):
+        pass
     src_path = os.path.abspath(a.src)
     cl = cl + ["/I" + os.path.dirname(src_path)]
     h = hashlib.sha1((open(src_path, "rb").read() + repr((a.func, cl, os.environ.get("C2_BUILD"))).encode())).hexdigest()[:10]
@@ -1011,7 +1076,8 @@ def main(argv=None):
     os.makedirs(wd, exist_ok=True)
     print("# slotwant %s --func %s  (work dir %s)" % (c2trace.c2build.relpath(src_path), a.func, c2trace.c2build.relpath(wd, HERE)))
 
-    base, err = trace_one(src_path, a.func, cl, os.path.join(wd, "base"))
+    progress("base compile: %s traced with the stack packer's hooks (c2 %s)" % (os.path.basename(src_path), c2trace.c2build.name()))
+    base, err = trace_one(src_path, a.func, cl, os.path.join(wd, "base"), progress)
     if base is None:
         sys.exit("slotwant: the base compile: " + err)
     s, res, frame0 = base["s"], base["res"], base["frame"]
@@ -1029,15 +1095,20 @@ def main(argv=None):
                 for va, mn, ops in ins:
                     f.write("%08x %s %s\n" % (va, mn, ops))
         ofr = frame_alloc([(mn, ops) for _, mn, ops in ins])
+        progress("original: %d instructions aligned with our listing (which of its slots each of our %d elements has)" % (
+            len(ins), len(s["elems"])))
         om, oi = orig_keys(s, base["asm"], ins, CS.image_callee_pop(a.image) if a.image else None)
         if not CS.is_x64() and not s["fn"].get("ebp"):
+            progress("original: %d element(s) seen; aligned once more with our push depth" % len(om))
             om = merge_orig(om, orig_keys_ourdepth(s, base["asm"], ins))
+        progress("original: %d element(s) seen in its code" % len(om))
         agree = sum(1 for i, (o, n, t) in om.items() if res["offs"].get(i) == o)
         print("# original: frame %s (ours %s, %+d), %d of our elements seen in its code, %d at our offset; bdiff %s" % (
             ofr, frame0, (frame0 or 0) - (ofr or 0), len(om), agree, bdiff_of(base["asm"], func, orig_path)))
 
     wants = [parse_want(s, w) for w in a.want]
     if not wants and om:
+        progress("wants: derived from the original's slots (pairs of %d element(s))" % len(om))
         if ofr is not None and ofr != frame0:
             wants.append(Want("frame", val=ofr, w=4))
         dw, used = derive_auto(s, res, om, a.min_size)
@@ -1128,6 +1199,7 @@ def main(argv=None):
     if not rows:
         print("  no single edit or pair of the model's edits meets more of the wants")
 
+    progress("model search: done, %d row(s); source levers for %d focus element(s)" % (len(rows), len(focus)))
     func_line = func_first_line(base["asm"], func)
     src = Source(src_path)
     if func_line is None:
@@ -1145,7 +1217,10 @@ def main(argv=None):
         return 0
 
     rest, lev = lev[a.max_compiles:], lev[:a.max_compiles]
+    progress("levers: %d of %d compiled with the slots trace, %d at once (--max-compiles, --jobs)" % (
+        len(lev), len(lev) + len(rest), max(1, a.jobs)))
     km0 = keymap(s)
+    ik0 = {i: k for k, i in km0.items()}        # ikey(s, i) for every i at once (ikey builds the map per call)
     results = [None] * len(lev)
 
     def job(k):
@@ -1184,6 +1259,8 @@ def main(argv=None):
                     k, lev[k][0].name, "" if v else ": " + err[:100]))
 
     print("\n## verified (each lever compiled with the slots trace)")
+    progress("levers: %d compiled (%d failed); each one's packing and code compared with the base and the original" % (
+        len(lev), sum(1 for r_ in results if r_[0] is None)))
     table = []
     for k, (ed, why) in enumerate(lev):
         v, err = results[k]
@@ -1216,7 +1293,7 @@ def main(argv=None):
         new = [CS.ename(v["s"], j) for j in v["s"]["elems"] if inv.get(j) not in km0]
         regroup = partition_changes(s, res, v["s"], v["res"], km0, km)
         at_o = sum(1 for i, (o, n, tt) in om.items() if n >= 2 and 2 * n > tt and
-                   km.get(ikey(s, i)) is not None and v["res"]["offs"].get(km[ikey(s, i)]) == o)
+                   km.get(ik0.get(i)) is not None and v["res"]["offs"].get(km[ik0.get(i)]) == o)
         bd = bdiff_of(v["asm"], func, orig_path)
         cc = code_change(base["asm"], v["asm"], func)
         table.append(((mw, -abs((v["frame"] or 0) - (ofr if ofr is not None else (v["frame"] or 0))),

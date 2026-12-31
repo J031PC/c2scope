@@ -1798,9 +1798,28 @@ def neartriage_split_checks(d, emit):
     o1, o2 = sw("ABCED", body, name="s1.s"), sw("DECBA", other, inv=True, name="s2.s")
     rs, notes, n = NC.run(N.read_orig(o1), N.read_draft(o2)[0], {})
     check("neartriage --by-case: rows by case value, shared cases together, whatever the order and the jcc's polarity",
-          ({r["name"]: name(r) for r in rs}, notes, n),
+          ({r["name"]: name(r) for r in rs}, [x for x in notes if "another order" not in x], n),
           ({"outside": "match", "case 3": "values", "case 4,6": "match", "case 5": "registers/scratch", "case 7": "match",
             "default": "match"}, [], 1))
+    # the bodies' order: the original's A B C E D (cases 3, 4+6, 5, 7, default) against the draft's D E C B A
+    od = [x for x in notes if "another order" in x]
+    check("neartriage --by-case: case bodies laid out in another order: one note, first, the original's order beside the "
+          "draft's and the advice to reorder the `case` labels",
+          (len(od), notes[:1] == od, [l.strip() for l in od[0].split("\n")[1:3]] if od else None,
+           "reorder the `case` labels" in od[0] if od else None, "3: 1. in the original, 5. in the draft" in od[0] if od else None),
+          (1, True, ["original: 3, 4,6, 5, 7, default", "draft:    default, 7, 5, 4,6, 3"], True, True))
+    rs2, notes2, _n = NC.run(N.read_orig(o1), N.read_draft(sw("ABCED", other, inv=True, name="s5.s"))[0], {})
+    check("neartriage --by-case: the same order on both sides (other registers, a branch inverted): no order note",
+          [x for x in notes2 if "another order" in x], [])
+    rs2, notes2, _n = NC.run(N.read_orig(o1), N.read_draft(sw("ACBED", body, name="s6.s"))[0], {})
+    check("neartriage --by-case: two neighbouring bodies exchanged and nothing else: every row a match, the order note names "
+          "the two",
+          ({name(r) for r in rs2}, [x.split("moved:")[1].strip() for x in notes2 if "another order" in x]),
+          ({"match"}, ["4,6: 2. in the original, 3. in the draft; 5: 3. in the original, 2. in the draft"]))
+    st = dict(N.triage(N.read_orig(o1), N.read_draft(o2)[0], {}), **{"class": "structure"})
+    nx = NC.structure_next(N.next_step(st, {}), {})
+    check("neartriage --by-case: a `structure` row's next step names lift, callset and the variant search (rwsweep, tsweep)",
+          [w in nx for w in ("lift.py", "callset.py", "rwsweep.py", "tsweep.py")] + [nx.count("callset.py")], [True] * 4 + [1])
     buf, js = io.StringIO(), os.path.join(d, "bc.json")
     with contextlib.redirect_stdout(buf):
         N.main([o1, o2, "--by-case", "--json", js])
@@ -7062,6 +7081,10 @@ def symkeys17_rs_tests():
     m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
     check("symkeys: c2scope symkeys prints what symkeys.py prints (fixture cases)",
           (m.group(1) == m.group(2) and int(m.group(2)) > 100) if m else None, True)
+    r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "opsites_rs_diff.py")], capture_output=True, text=True, cwd=HERE)
+    m = re.search(r"^(\d+)/(\d+) cases agree", r.stdout, re.M)
+    check("opsites: c2scope opsites gives opsites.py's records, specs, tally and report (saved bundles: 13.10, 14.00, "
+          "15.00 x86, 17.00 x64)", (m.group(1) == m.group(2) and int(m.group(2)) > 150) if m else None, True)
     r = subprocess.run([sys.executable, os.path.join(HERE, "tests", "x64metrics_rs_diff.py"), "--pairs", "20"],
                        capture_output=True, text=True, cwd=HERE)
     m = re.search(r"^(\d+) pairs .*: lev (\d+)/\d+, opcodes (\d+)/\d+, metrics\(\) (\d+)/\d+ equal", r.stdout, re.M)
