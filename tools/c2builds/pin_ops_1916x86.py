@@ -21,14 +21,15 @@ print('passes:', ' '.join('%s(%d)' % (h, len(t)) for h, t in passes))
 first, last = {}, {}
 for h, tups in passes:
     for tid, op, nd, ns, txt in tups:
-        if op.startswith('op') and tid not in first: first[tid] = (op, nd, ns, txt)
-        if not op.startswith('op') and not op.startswith('OP'): last[tid] = op
+        pseudo = op.startswith('op') or op.startswith('OP')
+        if pseudo and tid not in first: first[tid] = (op, nd, ns, txt)
+        if not pseudo: last[tid] = op
 by = collections.defaultdict(lambda: [collections.Counter(), collections.Counter(), []])
 for tid, (op, nd, ns, txt) in first.items():
     by[op][0][last.get(tid, '(gone)')] += 1
     by[op][1]['%dd%ds' % (nd, ns)] += 1
     if len(by[op][2]) < 2: by[op][2].append(txt)
-for op in sorted(by, key=lambda o: int(o[2:], 16)):
+for op in sorted(by, key=lambda o: int(o[2:], 16) if o.startswith('op') else sum(by[o][0].values())):
     m, sh, ex = by[op]
     print('%s n=%4d  lowers to: %-40s shapes: %-22s e.g. %s' % (op, sum(m.values()), ' '.join('%s:%d' % kv for kv in m.most_common(4)),
           ' '.join('%s:%d' % kv for kv in sh.most_common(3)), ' | '.join(ex)))

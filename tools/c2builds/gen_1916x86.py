@@ -72,7 +72,13 @@ dllk.update({'regname': '%x' % pub['?RegName@@3QBQBDB'], 'opname': opname_va, 'o
 hooks = json.loads(json.dumps(base27054['hooks']).replace('t' + old_cf + '>', 't' + CURFUNC + '>'))
 for k in ('ehop', 'ulabop'):
     dllk[k] = '%x' % (int(base27054['dll'][k], 16) + shift)
-opnames = {'%x' % (int(k, 16) + shift): v for k, v in base27054['opnames'].items()}
+# Pseudo-opcode numbers: x86 = x64 + shift, except the OPARG..OPSPADJUST stretch (x64 6bc..700), which is x64 + shift - 1.
+# That is the pattern measured between the two pinned 17.00 tables (x86 - x64 = +0x49 for leaves and from OPCALL on,
+# +0x48 from OPARG to OPSPADJUST), and it is what the first 19.16 x86 dump shows: OPARG 718 (push), OPASSIGN 71b (mov),
+# OPLOAD 71d, OPENTERLOAD 723, OPRET 733, OPADD 737 (all +0x5c) against OPBRANCH 75f / OPGOTO 760 (+0x5d).
+def x86_op(n):
+    return n + shift - (1 if 0x6bc <= n <= 0x700 else 0)
+opnames = {'%x' % x86_op(int(k, 16)): v for k, v in base27054['opnames'].items()}
 
 t = {
     'version': '19.16.27030-x86',
@@ -97,7 +103,7 @@ t = {
              '[C] sha256, patch (pe_campos_1916x86.py), RegName (%d entries) and Opcode_name (%d = 0x%x entries, _last = 0x%x) read off the '
              'image; functions (%d of %d; sizes = gap to the next public) and globals from Microsoft\'s public PDB of this exact build. '
              '[C] _CurFunc = TLS+0x%s (stored by dop2_GetInitialTuples at 10199045). '
-             '[I] dll offsets, kinds, and opnames/ehop/ulabop shifted by +0x%x (the x86 machine opcode table is longer than '
+             '[I] dll offsets, kinds, and opnames/ehop/ulabop shifted by +0x%x (OPARG..OPSPADJUST by one less, the 17.00 x86/x64 pattern; OPARG, OPASSIGN, OPLOAD, OPENTERLOAD, OPRET, OPADD, OPBRANCH, OPGOTO seen live) (the x86 machine opcode table is longer than '
              'x64\'s) are carried from 19.16.27054-x64 and must be pinned live (C2TRACE_ILRAW) before trusting them; absent_functions: '
              '%d names with no public symbol in x86 (NColMd*, MdmAlignmentWins, Lsra*) or x64-only (PData, AVX-512 upper regs, Schmd*).'
              % (len(regnames), opcount, opcount, opcount - 1, len(functions), len(base27054['functions']), CURFUNC, shift, len(set(absent)))),
