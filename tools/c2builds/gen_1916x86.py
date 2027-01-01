@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Generate tools/c2builds/19.16.27030-x86.json for cl 19.16.27030.1 x86 (Visual C++ 2017 15.9.11, toolset 14.16.27023,
+Hostx86/x86) from: the 19.16.27054-x64 table (same compiler family, both PE32 DLLs), Microsoft's public PDB of our
+c2.dll (names.tsv: VA, decorated, undecorated), and the image itself (pe_campos_1916x86.py / tablas_1916x86.py).
+Every value carries its origin in "note": [C] read off the image or the PDB, [I] inferred from 27054 and to be pinned live.
+usage: gen_1916x86.py <c2.dll> <nombres.tsv> <out.json>"""
+import json, os, struct, subprocess, sys, hashlib, re
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+dll, nombres, out = sys.argv[1:4]
+base27054 = json.load(open(os.path.join(HERE, '19.16.27054-x64.json')))
+d = open(dll, 'rb').read()
+sha = hashlib.sha256(d).hexdigest()
+assert sha.startswith('bc04836023312b8a'), sha
+
+# --- PDB publics: VA (base 10000000) -> decorated name; sizes = gap to the next public in .text
+pub = {}
+for l in open(nombres, encoding='utf-8', errors='replace'):
+    p = l.rstrip('\n').split('\t')
+    if len(p) >= 2 and re.fullmatch(r'[0-9a-f]{8}', p[0]):
+        pub.setdefault(p[1], int(p[0], 16))
+addrs = sorted(set(pub.values()))
+import bisect
+def size_of(va):
+    i = bisect.bisect_right(addrs, va)
+    return (addrs[i] - va) if i < len(addrs) else 16
+
+BASE = 0x10000000
+functions, absent = {}, list(base27054.get('absent_functions', []))
+for k, v in base27054['functions'].items():
+    dec = v[3]
+    va = pub.get(dec) or pub.get(k)
+    if va is None:
+        absent.append(re.sub(r'^[@?_]|@.*$', '', dec) if dec.startswith('@') else dec)
+        continue
+    functions[k] = ['%x' % (va - BASE), size_of(va), 'pdb', dec]
+
+# --- globals: C++-decorated in the x86 PDB (no leading underscore)
+gl = {}
+for k in base27054['globals']:
+    bare = k.lstrip('_')
+    cands = [k, '?%s@@3QBQBDB' % bare, '?%s@@3QBKB' % bare, '?%s@@3QBHB' % bare, '?%s@@3PAUtag%s@@A' % (bare, bare)]
+    va = next((pub[c] for c in cands if c in pub), None)
+    if va is None:
+        va = next((v for n, v in pub.items() if n.startswith('?%s@@3' % bare)), None)
+    if va is not None:
+        gl[k] = '%x' % va
+gl['?tlsContext@@3UCContext@@A'] = '%x' % pub['?tlsContext@@3UCContext@@A']
+gl['__tls_index'] = '%x' % pub['__tls_index']
+
+# --- tables read off the image
+tab = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'tablas_1916x86.py'), dll, '%x' % pub['?RegName@@3QBQBDB']],
+                     capture_output=True, text=True).stdout
+regnames = eval(tab.split('REGNAMES_JSON', 1)[1].strip().splitlines()[0])
+m = re.search(r'Opcode_name start ([0-9a-f]+) count (\d+) \(0x([0-9a-f]+)\)', tab)
+opname_va, opcount = m.group(1), int(m.group(2))        # _last = opcount-1; pseudo (IL) opcodes follow
+shift = opcount - int(base27054['dll']['opcount'], 16)  # x86 machine table is longer than x64's: 0x702 vs 0x6a5
+
+pe = subprocess.run([sys.executable, '-I', os.path.join(HERE, 'pe_campos_1916x86.py'), dll], capture_output=True, text=True).stdout
+g = lambda rx: re.search(rx, pe).group(1)
+patch = {'cave_rva': g(r'cave_rva ([0-9a-f]+)'), 'text_vsize': g(r'text_vsize ([0-9a-f]+)'), 'entry_rva': g(r'entry_rva ([0-9a-f]+)'),
+         'iat_loadlibrarya': g(r'iat LoadLibraryW ([0-9a-f]+)'), 'file_delta': g(r'file_delta ([0-9a-f]+)'),
+         'nsec': int(g(r'nsec (\d+)')), 'loadlib': 'w'}
+
+dllk = dict(base27054['dll'])
+dllk.update({'regname': '%x' % pub['?RegName@@3QBQBDB'], 'opname': opname_va, 'opcount': '%x' % opcount,
+             'tlsidx': '%x' % pub['__tls_index'], 'fx86': '1'})
+for k in ('ehop', 'ulabop'):
+    dllk[k] = '%x' % (int(base27054['dll'][k], 16) + shift)
+opnames = {'%x' % (int(k, 16) + shift): v for k, v in base27054['opnames'].items()}
+
+t = {
+    'version': '19.16.27030-x86',
+    'c2_sha256': sha,
+    'image_base': '10000000',
+    'patch': patch,
+    'dll_build': None,
+    'arch': 'x86',
+    'gen17': True,
+    'partial': True,
+    'setup': {'from': '../lab-clwine/msvc_27030', 'sdk': '../../../Library/Application Support/CrossOver/Bottles/labclwine/drive_c/Program Files (x86)/Windows Kits/10', 'sal': ''},
+    'dll': dllk,
+    'globals': gl,
+    'functions': functions,
+    'hooks': base27054['hooks'],
+    'regnames': regnames,
+    'absent_functions': sorted(set(absent)),
+    'kinds': base27054['kinds'],
+    'tls': base27054['tls'],
+    'opnames': opnames,
+    'note': ('cl 19.16.27030.1 x86 (VS 2017 15.9.11, toolset 14.16.27023, Hostx86/x86), the compiler of the ro-lab reconstruction. '
+             '[C] sha256, patch (pe_campos_1916x86.py), RegName (%d entries) and Opcode_name (%d = 0x%x entries, _last = 0x%x) read off the '
+             'image; functions (%d of %d; sizes = gap to the next public) and globals from Microsoft\'s public PDB of this exact build. '
+             '[I] dll offsets, kinds, tls _CurFunc, and opnames/ehop/ulabop shifted by +0x%x (the x86 machine opcode table is longer than '
+             'x64\'s) are carried from 19.16.27054-x64 and must be pinned live (C2TRACE_ILRAW) before trusting them; absent_functions: '
+             '%d names with no public symbol in x86 (NColMd*, MdmAlignmentWins, Lsra*) or x64-only (PData, AVX-512 upper regs, Schmd*).'
+             % (len(regnames), opcount, opcount, opcount - 1, len(functions), len(base27054['functions']), shift, len(set(absent)))),
+}
+json.dump(t, open(out, 'w'), indent=1)
+print('wrote', out, 'functions', len(functions), 'absent', len(set(absent)), 'regnames', len(regnames), 'opcount 0x%x shift +0x%x' % (opcount, shift))
+print('globals', gl); print('patch', patch)

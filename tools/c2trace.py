@@ -270,12 +270,18 @@ def install():
         env = {"C2_BUILD": db} if db else None
         cl = ["/nologo", "/O2", "/MT", "/LD", "/W2", src, "/Fo" + os.path.join(d, "c2trace.obj"),
               "/Fe" + os.path.join(d, "c2trace.dll")]
+        if (db or c2build.name()).startswith("19."):
+            # a 19.x cl builds the DLL with its own UCRT, whose inline stdio helpers leave two statics
+            # (__local_stdio_printf_options / _scanf_options) in .bss that check_statics rejects: keep them out of line
+            cl.insert(1, "/D_NO_CRT_STDIO_INLINE")
         inc = c2build.tcpath(root, "SDK", "Include")
         if not any(os.path.isfile(c2build.tcpath(inc, *w)) for w in (("windows.h",), ("um", "windows.h"))):
             cl.insert(1, "/DC2T_NOSDK")       # VC++ 2012 from the ISO alone: DLL_SRC declares what it uses
         k32 = kernel32_lib(root, cl, env, d)
         if k32:
             cl += ["/link", "/NODEFAULTLIB:kernel32.lib", k32]
+        if "/D_NO_CRT_STDIO_INLINE" in cl:     # the out-of-line sprintf/sscanf/vsnprintf of a 19.x UCRT live here
+            cl += ([] if "/link" in cl else ["/link"]) + ["legacy_stdio_definitions.lib"]
         rc, out = run_tool(cl, trace=False, extra_env=env)
         if rc:
             sys.exit(out)
