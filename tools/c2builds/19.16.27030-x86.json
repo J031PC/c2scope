@@ -25,7 +25,7 @@
   "brcc": "f",
   "casen": "10",
   "casenx": "4",
-  "curfunctls": "e408",
+  "curfunctls": "e3ec",
   "ehop": "7b7",
   "ext": "3c",
   "extin": "50",
@@ -1885,7 +1885,7 @@
  },
  "hooks": {
   "default": [
-   "@NColor@4=te408>0>0>4$"
+   "@NColor@4=te3ec>0>0>4$"
   ],
   "il_default": [
    "@dop2_PreLowerGlobalOpts@4",
@@ -1906,7 +1906,7 @@
    "@dop2_EncodeAndRelated@4",
    "@EncEmitFunc@4"
   ],
-  "il_spec": "=te408>0>0>4$,te408>0>8>0>0x1c%"
+  "il_spec": "=te3ec>0>0>4$,te3ec>0>8>0>0x1c%"
  },
  "regnames": {
   "0": "noreg",
@@ -2298,7 +2298,7 @@
   "f": "10"
  },
  "tls": {
-  "_CurFunc": "e408"
+  "_CurFunc": "e3ec"
  },
  "opnames": {
   "719": "OPARG",
@@ -2345,5 +2345,5 @@
   "7d9": "OPINLINE",
   "7dd": "OPUSERLABEL"
  },
- "note": "cl 19.16.27030.1 x86 (VS 2017 15.9.11, toolset 14.16.27023, Hostx86/x86), the compiler of the ro-lab reconstruction. [C] sha256, patch (pe_campos_1916x86.py), RegName (239 entries) and Opcode_name (1794 = 0x702 entries, _last = 0x701) read off the image; functions (302 of 350; sizes = gap to the next public) and globals from Microsoft's public PDB of this exact build. [I] dll offsets, kinds, tls _CurFunc, and opnames/ehop/ulabop shifted by +0x5d (the x86 machine opcode table is longer than x64's) are carried from 19.16.27054-x64 and must be pinned live (C2TRACE_ILRAW) before trusting them; absent_functions: 117 names with no public symbol in x86 (NColMd*, MdmAlignmentWins, Lsra*) or x64-only (PData, AVX-512 upper regs, Schmd*)."
+ "note": "cl 19.16.27030.1 x86 (VS 2017 15.9.11, toolset 14.16.27023, Hostx86/x86), the compiler of the ro-lab reconstruction. [C] sha256, patch (pe_campos_1916x86.py), RegName (239 entries) and Opcode_name (1794 = 0x702 entries, _last = 0x701) read off the image; functions (302 of 350; sizes = gap to the next public) and globals from Microsoft's public PDB of this exact build. [C] _CurFunc = TLS+0xe3ec (stored by dop2_GetInitialTuples at 10199045). [I] dll offsets, kinds, and opnames/ehop/ulabop shifted by +0x5d (the x86 machine opcode table is longer than x64's) are carried from 19.16.27054-x64 and must be pinned live (C2TRACE_ILRAW) before trusting them; absent_functions: 117 names with no public symbol in x86 (NColMd*, MdmAlignmentWins, Lsra*) or x64-only (PData, AVX-512 upper regs, Schmd*)."
 }

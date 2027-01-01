@@ -62,9 +62,14 @@ patch = {'cave_rva': g(r'cave_rva ([0-9a-f]+)'), 'text_vsize': g(r'text_vsize ([
          'iat_loadlibrarya': g(r'iat LoadLibraryW ([0-9a-f]+)'), 'file_delta': g(r'file_delta ([0-9a-f]+)'),
          'nsec': int(g(r'nsec (\d+)')), 'loadlib': 'w'}
 
+# _CurFunc in the TLS block [C]: dop2_GetInitialTuples (10198f47) allocates the FUNC (call 100cd370 -> edi) and stores it
+# at 10199045 `mov [esi+0xe3ec],edi`, esi = TLS block ([fs:2c][__tls_index*4]); 27054 x64 has it at e408, 17.00 x86 at dcc0.
+CURFUNC = 'e3ec'
+old_cf = base27054['tls']['_CurFunc']
 dllk = dict(base27054['dll'])
 dllk.update({'regname': '%x' % pub['?RegName@@3QBQBDB'], 'opname': opname_va, 'opcount': '%x' % opcount,
-             'tlsidx': '%x' % pub['__tls_index'], 'fx86': '1'})
+             'tlsidx': '%x' % pub['__tls_index'], 'curfunctls': CURFUNC, 'fx86': '1'})
+hooks = json.loads(json.dumps(base27054['hooks']).replace('t' + old_cf + '>', 't' + CURFUNC + '>'))
 for k in ('ehop', 'ulabop'):
     dllk[k] = '%x' % (int(base27054['dll'][k], 16) + shift)
 opnames = {'%x' % (int(k, 16) + shift): v for k, v in base27054['opnames'].items()}
@@ -82,19 +87,20 @@ t = {
     'dll': dllk,
     'globals': gl,
     'functions': functions,
-    'hooks': base27054['hooks'],
+    'hooks': hooks,
     'regnames': regnames,
     'absent_functions': sorted(set(absent)),
     'kinds': base27054['kinds'],
-    'tls': base27054['tls'],
+    'tls': {'_CurFunc': CURFUNC},
     'opnames': opnames,
     'note': ('cl 19.16.27030.1 x86 (VS 2017 15.9.11, toolset 14.16.27023, Hostx86/x86), the compiler of the ro-lab reconstruction. '
              '[C] sha256, patch (pe_campos_1916x86.py), RegName (%d entries) and Opcode_name (%d = 0x%x entries, _last = 0x%x) read off the '
              'image; functions (%d of %d; sizes = gap to the next public) and globals from Microsoft\'s public PDB of this exact build. '
-             '[I] dll offsets, kinds, tls _CurFunc, and opnames/ehop/ulabop shifted by +0x%x (the x86 machine opcode table is longer than '
+             '[C] _CurFunc = TLS+0x%s (stored by dop2_GetInitialTuples at 10199045). '
+             '[I] dll offsets, kinds, and opnames/ehop/ulabop shifted by +0x%x (the x86 machine opcode table is longer than '
              'x64\'s) are carried from 19.16.27054-x64 and must be pinned live (C2TRACE_ILRAW) before trusting them; absent_functions: '
              '%d names with no public symbol in x86 (NColMd*, MdmAlignmentWins, Lsra*) or x64-only (PData, AVX-512 upper regs, Schmd*).'
-             % (len(regnames), opcount, opcount, opcount - 1, len(functions), len(base27054['functions']), shift, len(set(absent)))),
+             % (len(regnames), opcount, opcount, opcount - 1, len(functions), len(base27054['functions']), CURFUNC, shift, len(set(absent)))),
 }
 json.dump(t, open(out, 'w'), indent=1)
 print('wrote', out, 'functions', len(functions), 'absent', len(set(absent)), 'regnames', len(regnames), 'opcount 0x%x shift +0x%x' % (opcount, shift))
