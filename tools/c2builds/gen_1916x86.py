@@ -76,9 +76,22 @@ for k in ('ehop', 'ulabop'):
 # That is the pattern measured between the two pinned 17.00 tables (x86 - x64 = +0x49 for leaves and from OPCALL on,
 # +0x48 from OPARG to OPSPADJUST), and it is what the first 19.16 x86 dump shows: OPARG 718 (push), OPASSIGN 71b (mov),
 # OPLOAD 71d, OPENTERLOAD 723, OPRET 733, OPADD 737 (all +0x5c) against OPBRANCH 75f / OPGOTO 760 (+0x5d).
+# Refined on the first dump (pin_ops_1916x86.py, what each tuple lowers to): OPARG..OPMUL (x64 6bc..6dd) +0x5c;
+# OPSHL..OPCMP (6e1..6f9) +0x5d (73e lowers to shl, 73f to and, 742 to divss/shr/sar, 743 to div/and, 744 two results,
+# 745 to shr, 756 to cmp/test); OPCALL on (701..) +0x5e (75f lowers to call, 760 to jcc with a cc source, 761 to jmp,
+# 76d to an intrinsic call, 7c0 writes the EH state local).
 def x86_op(n):
-    return n + shift - (1 if 0x6bc <= n <= 0x700 else 0)
+    if n < 0x6bc: return n + shift
+    if n <= 0x6dd: return n + shift - 1
+    if n <= 0x700: return n + shift
+    return n + shift + 1
 opnames = {'%x' % x86_op(int(k, 16)): v for k, v in base27054['opnames'].items()}
+opnames.update({'%x' % x86_op(0x6da): 'OPINLINEARGS',    # `<- 0 0 _tex`: the arguments of an inlined call (17.00 order: RET, PHI, RHO, INLINEARGS, ADD)
+                '%x' % x86_op(0x6e7): 'OPDIVREM'})       # two results `q r <- a b`, lowers to div
+for i, nm in enumerate(('OPEQ', 'OPNE', 'OPLT', 'OPGT', 'OPLE', 'OPGE')):   # 17.00 order after OPCMP; value-producing compares [I]
+    opnames.setdefault('%x' % (x86_op(0x6f9) + 1 + i), nm)
+for k in ('ehop', 'ulabop'):
+    dllk[k] = '%x' % x86_op(int(base27054['dll'][k], 16))
 
 t = {
     'version': '19.16.27030-x86',
